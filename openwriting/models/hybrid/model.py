@@ -405,7 +405,7 @@ class MotorHybridModel(nn.Module):
         """Generate a Contract-v1.0-compliant MotorIR via X = T_theta + P_G * delta_phi.
 
         Guarantees all 9 Frozen Contract v1.0 invariants, C0-welded topology-safe
-        residuals (<= 0.060 * glyph_size), natural human casualness modulation, and
+        residuals (<= 0.048 * glyph_size), natural human casualness modulation, and
         bit-exact fixed-seed determinism.
         """
         was_training = self.training

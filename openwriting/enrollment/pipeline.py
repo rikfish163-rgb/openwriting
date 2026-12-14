@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import random
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Tuple, Union
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -23,6 +24,10 @@ from openwriting.enrollment.adapt import (
     AdaptationReport,
     LoRAAdapterGroup,
     adapt_writer,
+    adapt_writer_closed_loop,
+    adapt_writer_posterior,
+    load_profile,
+    save_profile,
 )
 from openwriting.enrollment.material_estimator import MaterialEstimator
 from openwriting.enrollment.motor_dictionary import MotorDictionary
@@ -174,6 +179,27 @@ class EnrollmentPipeline(nn.Module):
             return_details=return_details,
         )
 
+    def save_profile(
+        self,
+        path: Union[str, Path],
+        writer: WriterPosterior,
+        material: Optional[MaterialPosterior] = None,
+        *,
+        extra_metadata: Optional[Mapping[str, Any]] = None,
+    ) -> Path:
+        """Save a reusable ``< 50 KB`` personal ``.owprofile.pt`` profile."""
+        return save_profile(path, writer, material, extra_metadata=extra_metadata)
+
+    def load_profile(
+        self,
+        path: Union[str, Path],
+        *,
+        device: Optional[Union[str, torch.device]] = None,
+    ) -> Tuple[WriterPosterior, Optional[MaterialPosterior]]:
+        """Load a personal ``.owprofile.pt`` profile onto this pipeline's device."""
+        target_dev = device if device is not None else next(self.parameters()).device
+        return load_profile(path, device=target_dev)
+
     def forward(
         self,
         reference: Union[ReferenceBatch, ImageLike],
@@ -277,4 +303,8 @@ __all__ = [
     "EnrollmentPipeline",
     "encode",
     "adapt",
+    "adapt_writer_closed_loop",
+    "adapt_writer_posterior",
+    "save_profile",
+    "load_profile",
 ]

@@ -73,7 +73,7 @@ def test_hybrid_full_preset_parameter_budget() -> None:
 
 
 def test_bounded_c0_residual_adversarial_stress_and_zero_ink_air_moves() -> None:
-    """Under 50x saturated adversarial residuals: <=0.045*glyph_size, C0<=1e-5mm, 0 locked drift."""
+    """Under 50x saturated adversarial residuals: <=0.048*glyph_size, C0<=1e-5mm, 0 locked drift."""
     torch.manual_seed(17)
     graph = compile_physics_lab_report()
     writer = make_sample_writer_posterior(batch_size=1, seed=17, as_torch=True)
@@ -97,11 +97,11 @@ def test_bounded_c0_residual_adversarial_stress_and_zero_ink_air_moves() -> None
         operation=base_ir.operation,
         glyph_size_mm=glyph_size,
         safety_gate=safety_gate,
-        max_residual_ratio=0.060,
+        max_residual_ratio=0.048,
         residual_scale=1.5,
     )
 
-    assert stats["max_ratio"] <= 0.060 + 1e-6, f"Residual ratio exceeded 0.060: {stats}"
+    assert stats["max_ratio"] <= 0.048 + 1e-6, f"Residual ratio exceeded 0.048: {stats}"
     assert stats["max_c0_gap_mm"] <= 1e-5, f"C0 knot tear detected: {stats}"
     assert np.all(new_dur >= 5.0)
 
@@ -150,7 +150,7 @@ def test_motorhybrid_generate_invariants_determinism_and_full_physics_report() -
     rep_s = validate(sample_g, ir_a)
     assert rep_s.passed, f"Sample graph failed invariants:\n{rep_s.summary()}"
     assert ir_a.metadata["route"] == "motorhybrid"
-    assert ir_a.metadata["residual_max_ratio"] <= 0.060 + 1e-6
+    assert ir_a.metadata["residual_max_ratio"] <= 0.048 + 1e-6
 
     # 2. Full 586-node university physics lab report
     full_g = compile_full_physics_lab_report()
@@ -161,7 +161,7 @@ def test_motorhybrid_generate_invariants_determinism_and_full_physics_report() -
     assert ir_f1.equals(ir_f2), "Full-report MotorHybrid generate() must be bit-exact deterministic!"
     assert ir_base.metadata["residual_max_ratio"] == 0.0
     assert ir_f1.metadata["residual_max_ratio"] > 0.0
-    assert ir_f1.metadata["residual_max_ratio"] <= 0.060 + 1e-6
+    assert ir_f1.metadata["residual_max_ratio"] <= 0.048 + 1e-6
     assert ir_f1.metadata["residual_max_c0_gap_mm"] <= 1e-5
 
     rep_f = validate(full_g, ir_f1)
@@ -170,6 +170,20 @@ def test_motorhybrid_generate_invariants_determinism_and_full_physics_report() -
     assert rep_f.metrics["table_cell_assignment_rate"] == 1.0
     assert rep_f.metrics["max_plot_anchor_error_ticks"] <= 0.05
     assert rep_f.metrics["pen_up_nonzero_pressure_count"] == 0
+
+    # 3. Phase 3 12-run multi-writer x multi-casualness stress check -> strictly 12/12 (100.0%) pass
+    passed_12 = 0
+    for w_seed in (11, 27, 63, 94):
+        w_i = make_sample_writer_posterior(batch_size=1, seed=w_seed, as_torch=True)
+        for cas in (0.0, 1.0, 1.8):
+            ir_i = model.generate(full_g, w_i, seed=w_seed + 100, ode_steps=4, casualness=cas)
+            rep_i = validate(full_g, ir_i)
+            assert rep_i.passed, (
+                f"MotorHybrid failed 9/9 contract at w_seed={w_seed}, cas={cas}:\n{rep_i.summary()}"
+            )
+            assert ir_i.metadata["residual_max_ratio"] <= 0.048 + 1e-6
+            passed_12 += 1
+    assert passed_12 == 12
 
 
 def test_motorhybrid_strict_observation_measured_loss_masking() -> None:
@@ -378,16 +392,18 @@ def test_train_hybrid_colab_smoke_end_to_end() -> None:
     assert summary["validation"]["val_vertical_slice_passed"] == 1.0
     assert summary["validation"]["val_full_report_passed"] == 1.0
     assert summary["validation"]["val_max_anchor_err_ticks"] <= 0.05
-    assert summary["validation"]["val_max_residual_ratio"] <= 0.060 + 1e-5
+    assert summary["validation"]["val_max_residual_ratio"] <= 0.048 + 1e-5
     assert summary["peak_vram_mb"] <= summary["vram_limit_gb"] * 1024.0
     assert summary["resume_verified"] is True
     assert "final_loss_repeat_var" in summary
+    assert summary["final_loss_cycle_style"] > 0.0
 
-    # Verify CLI defaults for Phase 2 Human-vs-AI critic knobs
+    # Verify CLI defaults for Phase 2/3 Human-vs-AI critic & Cycle-Style knobs
     default_cfg = mod.parse_args([])
     assert default_cfg.human_loss_weight == 0.80
     assert default_cfg.human_critic_warmup_steps == 150
     assert default_cfg.repeat_var_weight == 0.25
+    assert default_cfg.cycle_style_weight == 0.40
 
     # If verifier's HumanVsAICritic is present, verify live critic guidance ran in --smoke
     if summary.get("human_critic_status", "").startswith("loaded:"):
@@ -431,7 +447,7 @@ def test_motorhybrid_casualness_dial_repeat_var_and_diff_rollout_grads() -> None
     assert ir_c0.metadata["residual_max_ratio"] == 0.0
     assert ir_c1.metadata["residual_mean_ratio"] > 0.0
     assert ir_c2.metadata["residual_mean_ratio"] >= ir_c1.metadata["residual_mean_ratio"]
-    assert ir_c2.metadata["residual_max_ratio"] <= 0.060 + 1e-6
+    assert ir_c2.metadata["residual_max_ratio"] <= 0.048 + 1e-6
     assert ir_c2.metadata["residual_max_c0_gap_mm"] <= 1e-5
     assert validate(graph, ir_c2).passed
 
@@ -487,4 +503,33 @@ def test_motorhybrid_casualness_dial_repeat_var_and_diff_rollout_grads() -> None
         p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum().item() > 0
         for p in model.residual_flow.parameters()
     ), "Critic authenticity_loss gradients must flow through R0 strip back into ResidualFlowDiT!"
+    assert all(p.grad is None for p in model.backbone.parameters())
+
+    # 5. Phase 3 Leak-free Frozen-Enrollment Cycle-Style loss gradients into ResidualFlowDiT
+    from openwriting.enrollment.pipeline import EnrollmentPipeline
+
+    en = EnrollmentPipeline(preset="tiny").eval()
+    for p in en.parameters():
+        p.requires_grad_(False)
+    model.zero_grad(set_to_none=True)
+    rollout_cyc = model.rollout_differentiable_residual(
+        s_graph, s_ir, s_writer, ode_steps=2, casualness=1.0, seed=79
+    )
+    pred_rb = mod.render_differentiable_reference_batch(
+        s_graph,
+        rollout_cyc["bezier_mm"],
+        rollout_cyc["pressure"],
+        rollout_cyc["operation"],
+        rollout_cyc["node_id"],
+        max_patches=4,
+    )
+    assert pred_rb is not None
+    l_cyc, cyc_cos = mod.compute_cycle_style_loss(en, pred_rb, s_writer)
+    assert torch.isfinite(l_cyc) and -1.01 <= cyc_cos <= 1.01
+    l_cyc.backward()
+    assert any(
+        p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum().item() > 0
+        for p in model.residual_flow.parameters()
+    ), "Cycle-style loss gradients must flow through frozen EnrollmentPipeline into ResidualFlowDiT!"
+    assert all(p.grad is None for p in en.parameters()), "Frozen EnrollmentPipeline must keep 0 grads!"
     assert all(p.grad is None for p in model.backbone.parameters())

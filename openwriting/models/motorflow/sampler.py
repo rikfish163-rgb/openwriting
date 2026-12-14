@@ -316,15 +316,105 @@ def project_motor_ir_constraints(motor_ir: Any, graph: Any) -> Any:
             # Keep structural bars/ticks accurately bounded
             bez[seg_idx] = project_box_bounds(bez[seg_idx], box, margin_ratio=0.0)
         elif nt_name in ("GLYPH", "RADICAL", "LABEL", "ANNOTATION", "SUPERSCRIPT", "SUBSCRIPT"):
-            # Keep glyph/math/table strokes cleanly inside their allocated physical box
-            # (with slight organic breathing room only if box is non-degenerate)
-            if (box[2] - box[0]) > 0.1 and (box[3] - box[1]) > 0.1:
+            # Free prose GLYPHs inside a LINE may breathe naturally (slant, airy spacing, AR(1) wander)
+            # within their parent LINE box + page bounds; all structured/table/math/locked nodes stay strictly boxed.
+            strict_box = True
+            if nt_name == "GLYPH":
+                try:
+                    from openwriting.contracts.document_graph import ConstraintFlag, NodeType
+
+                    flags_i = int(graph.constraints[nid])
+                    is_locked = bool(
+                        flags_i
+                        & (
+                            int(ConstraintFlag.LOCK_BOX)
+                            | int(ConstraintFlag.LOCK_ANCHOR)
+                            | int(ConstraintFlag.TEMPLATE_LOCKED)
+                            | int(ConstraintFlag.PRESERVE_NUMERIC)
+                        )
+                    )
+                    if not is_locked:
+                        cur_p = int(graph.parent_id[nid])
+                        line_pid = -1
+                        in_struct = False
+                        for _ in range(6):
+                            if not (0 <= cur_p < n_nodes):
+                                break
+                            pnt = int(graph.node_type[cur_p])
+                            if pnt in (
+                                int(NodeType.TABLE),
+                                int(NodeType.CELL),
+                                int(NodeType.PLOT),
+                                int(NodeType.FORMULA),
+                                int(NodeType.FRACTION),
+                                int(NodeType.ROOT),
+                                int(NodeType.SUPERSCRIPT),
+                                int(NodeType.SUBSCRIPT),
+                                int(NodeType.MATRIX),
+                            ):
+                                in_struct = True
+                                break
+                            if pnt == int(NodeType.LINE) and line_pid < 0:
+                                line_pid = cur_p
+                            cur_p = int(graph.parent_id[cur_p])
+                        if line_pid >= 0 and not in_struct:
+                            strict_box = False
+                            lbox = np.asarray(graph.box_xyxy_mm[line_pid], dtype=np.float32)
+                            page_w = float(graph.metadata.get("page_width_mm", 210.0)) if isinstance(graph.metadata, dict) else 210.0
+                            page_h = float(graph.metadata.get("page_height_mm", 297.0)) if isinstance(graph.metadata, dict) else 297.0
+                            bh = max(float(box[3] - box[1]), 1.0)
+                            breath_box = np.array(
+                                [
+                                    max(1.0, float(lbox[0]) - 0.5),
+                                    max(1.0, float(lbox[1]) - 0.25 * bh),
+                                    min(page_w - 1.0, float(lbox[2]) + 1.0),
+                                    min(page_h - 1.0, float(lbox[3]) + 0.25 * bh),
+                                ],
+                                dtype=np.float32,
+                            )
+                            bez[seg_idx] = project_box_bounds(bez[seg_idx], breath_box, margin_ratio=0.0)
+                except Exception:
+                    strict_box = True
+            if strict_box and (box[2] - box[0]) > 0.1 and (box[3] - box[1]) > 0.1:
                 bez[seg_idx] = project_box_bounds(bez[seg_idx], box, margin_ratio=0.0)
 
-    # Check explicit edge-based math relations (NUMERATOR_OF / DENOMINATOR_OF / ABOVE / BELOW)
+    # Enforce strict CELL containment for any descendant contact strokes inside a TABLE CELL
     try:
-        from openwriting.contracts.document_graph import EdgeType
+        from openwriting.contracts.document_graph import ConstraintFlag, EdgeType, NodeType
 
+        parent_id = np.asarray(graph.parent_id, dtype=np.int32)
+        node_types = np.asarray(graph.node_type, dtype=np.int32)
+        children_map: Dict[int, list[int]] = {i: [] for i in range(n_nodes)}
+        for i in range(n_nodes):
+            p = int(parent_id[i])
+            if 0 <= p < n_nodes:
+                children_map[p].append(i)
+
+        def _subtree_segs(root: int) -> np.ndarray:
+            stack = [root]
+            seen: set[int] = set()
+            nids: list[int] = []
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                nids.append(cur)
+                stack.extend(children_map.get(cur, ()))
+            return np.where(np.isin(node_ids, nids) & contact_mask)[0]
+
+        for nid in range(n_nodes):
+            if int(node_types[nid]) != int(NodeType.CELL):
+                continue
+            if int(graph.constraints[nid]) & int(ConstraintFlag.TEMPLATE_LOCKED):
+                continue
+            cell_box = np.asarray(graph.box_xyxy_mm[nid], dtype=np.float32)
+            if (cell_box[2] - cell_box[0]) > 0.2 and (cell_box[3] - cell_box[1]) > 0.2:
+                c_segs = _subtree_segs(nid)
+                if len(c_segs) > 0:
+                    bez[c_segs] = project_box_bounds(bez[c_segs], cell_box, margin_ratio=0.01)
+
+        # Enforce explicit math spatial relations (subtree-aware ABOVE/BELOW/FRACTION/SCRIPT_OF)
         edge_index = np.asarray(graph.edge_index)
         edge_type = np.asarray(graph.edge_type)
         if edge_index.ndim == 2 and edge_index.shape[0] == 2:
@@ -333,23 +423,107 @@ def project_motor_ir_constraints(motor_ir: Any, graph: Any) -> Any:
                 dst = int(edge_index[1, e_idx])
                 et = int(edge_type[e_idx])
                 if et in (int(EdgeType.NUMERATOR_OF), int(EdgeType.ABOVE)):
-                    # src must be strictly above dst (smaller y in +Y down coordinates)
                     dst_box = graph.box_xyxy_mm[dst]
-                    # For FRACTION parent, use bar y (midpoint or payload bar_y_mm)
-                    dst_payload = graph.payload[dst] if dst < len(graph.payload) and isinstance(graph.payload[dst], dict) else {}
-                    y_split = float(dst_payload.get("bar_y_mm", 0.5 * (dst_box[1] + dst_box[3])))
-                    src_segs = np.where((node_ids == src) & contact_mask)[0]
+                    dst_payload = (
+                        graph.payload[dst]
+                        if dst < len(graph.payload) and isinstance(graph.payload[dst], dict)
+                        else {}
+                    )
+                    if et == int(EdgeType.NUMERATOR_OF):
+                        y_split = float(
+                            dst_payload.get("bar_y_mm", 0.5 * (dst_box[1] + dst_box[3]))
+                        )
+                    else:
+                        dst_segs = _subtree_segs(dst)
+                        y_split = (
+                            float(0.5 * (bez[dst_segs, :, 1].min() + bez[dst_segs, :, 1].max()))
+                            if len(dst_segs) > 0
+                            else float(0.5 * (dst_box[1] + dst_box[3]))
+                        )
+                    src_segs = _subtree_segs(src)
                     if len(src_segs) > 0:
-                        bez[src_segs, :, 1] = np.minimum(bez[src_segs, :, 1], y_split - 0.15)
+                        src_cy = float(0.5 * (bez[src_segs, :, 1].min() + bez[src_segs, :, 1].max()))
+                        if src_cy >= y_split - 0.15:
+                            bez[src_segs, :, 1] -= (src_cy - (y_split - 0.20))
                 elif et in (int(EdgeType.DENOMINATOR_OF), int(EdgeType.BELOW)):
                     dst_box = graph.box_xyxy_mm[dst]
-                    dst_payload = graph.payload[dst] if dst < len(graph.payload) and isinstance(graph.payload[dst], dict) else {}
-                    y_split = float(dst_payload.get("bar_y_mm", 0.5 * (dst_box[1] + dst_box[3])))
-                    src_segs = np.where((node_ids == src) & contact_mask)[0]
+                    dst_payload = (
+                        graph.payload[dst]
+                        if dst < len(graph.payload) and isinstance(graph.payload[dst], dict)
+                        else {}
+                    )
+                    if et == int(EdgeType.DENOMINATOR_OF):
+                        y_split = float(
+                            dst_payload.get("bar_y_mm", 0.5 * (dst_box[1] + dst_box[3]))
+                        )
+                    else:
+                        dst_segs = _subtree_segs(dst)
+                        y_split = (
+                            float(0.5 * (bez[dst_segs, :, 1].min() + bez[dst_segs, :, 1].max()))
+                            if len(dst_segs) > 0
+                            else float(0.5 * (dst_box[1] + dst_box[3]))
+                        )
+                    src_segs = _subtree_segs(src)
                     if len(src_segs) > 0:
-                        bez[src_segs, :, 1] = np.maximum(bez[src_segs, :, 1], y_split + 0.15)
+                        src_cy = float(0.5 * (bez[src_segs, :, 1].min() + bez[src_segs, :, 1].max()))
+                        if src_cy <= y_split + 0.15:
+                            bez[src_segs, :, 1] += ((y_split + 0.20) - src_cy)
+                elif et == int(EdgeType.SCRIPT_OF):
+                    s_segs = _subtree_segs(src)
+                    b_segs = _subtree_segs(dst)
+                    if len(s_segs) > 0:
+                        s_type = int(node_types[src])
+                        b_box = (
+                            np.array(
+                                [
+                                    bez[b_segs, :, 0].min(),
+                                    bez[b_segs, :, 1].min(),
+                                    bez[b_segs, :, 0].max(),
+                                    bez[b_segs, :, 1].max(),
+                                ],
+                                dtype=np.float32,
+                            )
+                            if len(b_segs) > 0
+                            else np.asarray(graph.box_xyxy_mm[dst], dtype=np.float32)
+                        )
+                        sx = float(0.5 * (bez[s_segs, :, 0].min() + bez[s_segs, :, 0].max()))
+                        sy = float(0.5 * (bez[s_segs, :, 1].min() + bez[s_segs, :, 1].max()))
+                        by = float(0.5 * (b_box[1] + b_box[3]))
+                        if sx < float(b_box[0]) + 0.05:
+                            bez[s_segs, :, 0] += (float(b_box[0]) + 0.10 - sx)
+                        if s_type == int(NodeType.SUPERSCRIPT) and sy >= by - 0.10:
+                            bez[s_segs, :, 1] -= (sy - (by - 0.15))
+                        elif s_type == int(NodeType.SUBSCRIPT) and sy <= by + 0.10:
+                            bez[s_segs, :, 1] += ((by + 0.15) - sy)
     except Exception:
         pass
+
+    # Guarantee non-degenerate DRAW/RETRACE/CROSS_OUT polygon length (> 1e-3 mm) after box clamping
+    for i in range(len(ops)):
+        if int(ops[i]) in (OP_DRAW, OP_RETRACE, OP_CROSS_OUT):
+            poly_len = float(np.sum(np.linalg.norm(np.diff(bez[i], axis=0), axis=-1)))
+            if not np.isfinite(poly_len) or poly_len <= 1e-3:
+                nid = int(np.clip(node_ids[i], 0, max(n_nodes - 1, 0)))
+                b = np.asarray(graph.box_xyxy_mm[nid], dtype=np.float32)
+                cx = 0.5 * float(b[0] + b[2])
+                cy = 0.5 * float(b[1] + b[3])
+                dx = max(0.20 * float(b[2] - b[0]), 0.12)
+                p0 = np.array([cx - dx, cy], dtype=np.float32)
+                p3 = np.array([cx + dx, cy], dtype=np.float32)
+                bez[i] = np.stack(
+                    [p0, p0 + (p3 - p0) / 3.0, p0 + 2.0 * (p3 - p0) / 3.0, p3],
+                    axis=0,
+                )
+
+    # Re-snap pen-up AIR_MOVE endpoints to updated adjacent stroke tips
+    for i in range(len(ops)):
+        if int(ops[i]) == OP_AIR_MOVE:
+            p0 = bez[i - 1, 3] if i > 0 else bez[i, 0]
+            p3 = bez[i + 1, 0] if i + 1 < len(ops) else bez[i, 3]
+            bez[i] = np.stack(
+                [p0, p0 + (p3 - p0) / 3.0, p0 + 2.0 * (p3 - p0) / 3.0, p3],
+                axis=0,
+            )
 
     dur, tw, press = enforce_physical_dynamics(
         motor_ir.duration_ms,

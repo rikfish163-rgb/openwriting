@@ -502,6 +502,15 @@ class MotorFieldModel(nn.Module):
         )
         bio_neatness = float(bio_preview["neatness"].detach().item())
 
+        cursiveness_scores: List[List[float]] = []
+        for nid, cands in zip(writable_nodes, candidates):
+            nt = int(graph.node_type[nid])
+            if nt in (int(NodeType.GLYPH), int(NodeType.LABEL), int(NodeType.ANNOTATION), int(NodeType.RADICAL)):
+                ch = graph.content_of(nid)
+                cursiveness_scores.append(self.stroke_bank.get_cursiveness_vector(ch, len(cands)))
+            else:
+                cursiveness_scores.append([0.0] * len(cands))
+
         selected_k, variant_logits = self.variant_selector.select(
             w_node_emb,
             w_state_emb,
@@ -511,6 +520,7 @@ class MotorFieldModel(nn.Module):
             temperature=temperature,
             force_canonical=force_canonical,
             neatness=bio_neatness,
+            cursiveness_scores=cursiveness_scores,
         )
         chosen_protos = [candidates[i][k] for i, k in enumerate(selected_k)]
 

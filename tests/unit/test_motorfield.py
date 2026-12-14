@@ -1277,6 +1277,327 @@ def test_human_critic_r0_strip_differentiable_backward(tmp_path: Path) -> None:
     assert all(p.grad is None for p in critic.parameters()), "HumanVsAICritic must remain frozen during generator step"
 
 
+def test_phase3_stroke_bank_cursiveness_and_neatness_variant_matching(tmp_path: Path) -> None:
+    """Phase 3: Geometric cursiveness_score, .npz cache compat, anti-cursive-trap, & neatness variant matching."""
+    from openwriting.models.shared.stroke_bank import (
+        StrokePrototype,
+        compute_prototype_cursiveness,
+    )
+
+    # 1. Build a StrokeBank with a real MakeMeAHanzi canonical `测` (6 neat strokes)
+    mmh_dir = tmp_path / "mmh"
+    mmh_dir.mkdir()
+    mmh_entry = {
+        "character": "测",
+        "strokes": [],
+        "medians": [
+            [[140, 800], [220, 720]],
+            [[120, 500], [220, 420]],
+            [[130, 120], [240, 320]],
+            [[340, 760], [340, 220]],
+            [[340, 760], [600, 760], [600, 220]],
+            [[840, 820], [840, 60]],
+        ],
+    }
+    (mmh_dir / "graphics.txt").write_text(json.dumps(mmh_entry, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    bank = StrokeBank(num_variants=4)
+    assert bank.load_makemeahanzi(mmh_dir / "graphics.txt") == 1
+    canon = bank.get_variants("测")[0]
+    assert compute_prototype_cursiveness(canon, canon) == 0.0
+
+    # Construct a slightly lively (clean) variant vs a heavily merged/looped cursive variant
+    clean_bez = canon.bezier.copy()
+    clean_bez[:, 1, 0] = np.clip(clean_bez[:, 1, 0] + 0.055, 0.02, 0.98)
+    clean_bez[:, 2, 1] = np.clip(clean_bez[:, 2, 1] - 0.045, 0.02, 0.98)
+    clean_proto = StrokePrototype(
+        bezier=clean_bez.astype(np.float32),
+        operation=canon.operation.copy(),
+        stroke_id=canon.stroke_id.copy(),
+        component_id=canon.component_id.copy(),
+        gesture_family=canon.gesture_family.copy(),
+        variant_id=0,
+    )
+
+    # Messy cursive CASIA-like cluster: merges 6 strokes into 4 chained/looped strokes that stay
+    # within the character's overall footprint (so it passes basic sanitation just like real CASIA!)
+    # while exhibiting high stroke merging, multi-segment chaining, tortuosity, and bbox overlap.
+    c_bez = canon.bezier.copy()
+    s0 = c_bez[0].copy()  # water radical top
+    s1 = c_bez[1].copy()  # water radical mid
+    s2 = c_bez[2].copy()  # water radical bottom
+    # Chain water radical's 3 dots into 1 continuous hooked/looped cursive stroke (stroke 0)
+    w_chain_a = np.array([s0[0], [0.28, 0.25], [0.06, 0.44], s1[3]], dtype=np.float32)
+    w_chain_b = np.array([s1[3], [0.28, 0.56], [0.08, 0.72], s2[3]], dtype=np.float32)
+    w_chain_c = np.array([s2[3], [0.35, 0.60], [0.16, 0.30], [0.33, 0.22]], dtype=np.float32)
+    # Chain middle vertical + box top-right into 1 cursive sweeping loop (stroke 1)
+    m_chain_a = np.array([c_bez[3][0], [0.58, 0.32], [0.24, 0.62], c_bez[3][3]], dtype=np.float32)
+    m_chain_b = np.array([c_bez[3][3], [0.26, 0.35], [0.70, 0.18], c_bez[4][3]], dtype=np.float32)
+    # Curved inner stroke (stroke 2) + bowed right vertical with trailing hook (stroke 3)
+    r_chain_a = np.array([c_bez[5][0], [0.42, 0.45], [0.74, 0.55], c_bez[5][3]], dtype=np.float32)
+    r_chain_b = np.array([c_bez[5][3], [0.68, 0.25], [0.92, 0.68], [0.74, 0.86]], dtype=np.float32)
+    r_chain_c = np.array([c_bez[-1][0], [0.64, 0.40], [0.92, 0.58], c_bez[-1][3]], dtype=np.float32)
+    loop_segs = np.stack(
+        [w_chain_a, w_chain_b, w_chain_c, m_chain_a, m_chain_b, r_chain_a, r_chain_b, r_chain_c],
+        axis=0,
+    ).astype(np.float32)
+    cursive_proto = StrokePrototype(
+        bezier=loop_segs,
+        operation=np.full((8,), int(Operation.DRAW), dtype=np.uint8),
+        stroke_id=np.array([0, 0, 0, 1, 1, 2, 2, 3], dtype=np.int32),
+        component_id=np.zeros((8,), dtype=np.int32),
+        gesture_family=np.zeros((8,), dtype=np.int32),
+        variant_id=1,
+    )
+
+    c_clean = compute_prototype_cursiveness(clean_proto, canon)
+    c_cursive = compute_prototype_cursiveness(cursive_proto, canon)
+    assert 0.0 < c_clean < 0.25, f"Clean variant cursiveness should be low, got {c_clean:.4f}"
+    assert c_cursive >= 0.50, f"Messy merged/looped variant cursiveness should be high, got {c_cursive:.4f}"
+    assert c_cursive > c_clean + 0.35
+
+    # Register cursive first, then clean; get_variants must sort neat -> cursive!
+    bank.register_real_cluster("测", [cursive_proto, clean_proto])
+    v_list = bank.get_variants("测")
+    scores = bank.get_cursiveness_vector("测")
+    assert len(scores) == len(v_list)
+    assert all(scores[i] <= scores[i + 1] + 1e-6 for i in range(len(scores) - 1)), f"Unsorted scores: {scores}"
+    assert scores[-1] >= 0.50, f"Expected messy cursive cluster retained at high end, got {scores}"
+    assert bank.get_variant_cursiveness("测", 0) == pytest.approx(scores[0], abs=1e-6)
+
+    # Verify existing .npz cache round-trip computes identical cursiveness_score without changing .npz schema!
+    npz_path = tmp_path / "stroke_bank_compat.npz"
+    bank.save_cache(npz_path)
+    bank_reloaded = StrokeBank(num_variants=4)
+    stats_reloaded = bank_reloaded.load_cache(npz_path)
+    assert stats_reloaded["real_cluster_chars"] >= 1
+    assert bank_reloaded.get_cursiveness_vector("测") == pytest.approx(scores, abs=1e-5)
+
+    # Anti-cursive-trap: if ALL CASIA clusters for a MakeMeAHanzi char are messy (> 0.20),
+    # canonical k=0 (cursiveness=0.0) MUST remain preserved as the neatest option!
+    bank_trap = StrokeBank(num_variants=4)
+    bank_trap.load_makemeahanzi(mmh_dir / "graphics.txt")
+    bank_trap.register_real_cluster("测", [cursive_proto, cursive_proto, cursive_proto, cursive_proto])
+    trap_scores = bank_trap.get_cursiveness_vector("测")
+    assert trap_scores[0] == 0.0, f"Expected canonical k=0 rescued against all-cursive trap, got {trap_scores}"
+    assert trap_scores[-1] >= 0.50
+
+    # 2. Verify MotorField VariantSelector neatness matching & hard-masking against cursive variants
+    model = MotorFieldModel(MotorFieldConfig.from_preset("tiny"), stroke_bank=bank_trap).eval()
+    long_graph = _make_repeated_char_graph("测", count=20)
+    base_wp = make_sample_writer_posterior(batch_size=1, seed=42)
+
+    def _wp_neat(neat_val: float) -> WriterPosterior:
+        return WriterPosterior(
+            global_mean=base_wp.global_mean,
+            global_logvar=base_wp.global_logvar,
+            gesture_mean=base_wp.gesture_mean,
+            gesture_logvar=base_wp.gesture_logvar,
+            gesture_evidence=base_wp.gesture_evidence,
+            rhythm=base_wp.rhythm,
+            constraint_style=base_wp.constraint_style,
+            quality=base_wp.quality,
+            metadata={"biometrics": {"neatness_index": neat_val, "evidence_gate": 1.0}},
+        )
+
+    ir_neat = model.generate(long_graph, _wp_neat(0.75), seed=42)
+    ir_curs = model.generate(long_graph, _wp_neat(0.08), seed=42)
+    assert validate(long_graph, ir_neat).passed
+    assert validate(long_graph, ir_curs).passed
+
+    sel_neat = ir_neat.metadata["selected_variants"]
+    sel_curs = ir_curs.metadata["selected_variants"]
+    mean_curs_neat = float(np.mean([trap_scores[k] for k in sel_neat]))
+    mean_curs_curs = float(np.mean([trap_scores[k] for k in sel_curs]))
+    # High neatness (0.75 -> target=0.1375, hard mask > 0.4875) MUST completely exclude the messy cursive cluster!
+    assert max(trap_scores[k] for k in sel_neat) <= 0.49, (
+        f"Neat writer (0.75) leaked into messy cursive variant: selected={sel_neat}, scores={trap_scores}"
+    )
+    assert mean_curs_curs > mean_curs_neat + 0.35, (
+        f"Cursive writer should pick higher cursiveness than neat writer: {mean_curs_curs:.3f} vs {mean_curs_neat:.3f}"
+    )
+
+
+def test_phase3_airy_user_spacing_transfer_and_margin_safety() -> None:
+    """Phase 3: Direct user spacing_ratio transfer widens airy prose lines while strictly obeying <= 196mm & table locks."""
+    model = MotorFieldModel(MotorFieldConfig.from_preset("tiny")).eval()
+    base_wp = make_sample_writer_posterior(batch_size=1, seed=42)
+
+    # 1. Build a 12-char poem line ("床前明月光，疑是地上霜。") with plenty of right-side slack
+    poem = "床前明月光，疑是地上霜。"
+    b = DocumentGraphBuilder(metadata={"title": "jingyesi_spacing_test"})
+    page = b.add_node(NodeType.PAGE, [0.0, 0.0, 210.0, 297.0], parent_id=-1)
+    line = b.add_node(NodeType.LINE, [18.0, 30.0, 192.0, 42.0], parent_id=page, content=poem)
+    glyph_ids: list[int] = []
+    prev = None
+    for i, ch in enumerate(poem):
+        x0 = 20.0 + i * 9.5
+        nid = b.add_node(
+            NodeType.GLYPH,
+            [x0, 31.0, x0 + 7.5, 40.0],
+            parent_id=line,
+            content=ch,
+            constraints=ConstraintFlag.MANDATORY | ConstraintFlag.HANDWRITTEN,
+        )
+        if prev is not None:
+            b.add_edge(prev, nid, EdgeType.NEXT)
+        prev = nid
+        glyph_ids.append(nid)
+    poem_graph = b.build()
+
+    def _wp_spacing(sp_ratio: float) -> WriterPosterior:
+        return WriterPosterior(
+            global_mean=base_wp.global_mean,
+            global_logvar=base_wp.global_logvar,
+            gesture_mean=base_wp.gesture_mean,
+            gesture_logvar=base_wp.gesture_logvar,
+            gesture_evidence=base_wp.gesture_evidence,
+            rhythm=base_wp.rhythm,
+            constraint_style=base_wp.constraint_style,
+            quality=base_wp.quality,
+            metadata={"biometrics": {"spacing_ratio": sp_ratio, "neatness_index": 0.72, "evidence_gate": 1.0}},
+        )
+
+    ir_tight = model.generate(poem_graph, _wp_spacing(0.12), seed=42, imperfections={"force_canonical": True})
+    ir_airy = model.generate(poem_graph, _wp_spacing(0.60), seed=42, imperfections={"force_canonical": True})
+    assert validate(poem_graph, ir_tight).passed
+    assert validate(poem_graph, ir_airy).passed
+
+    def _mean_pitch_and_max_x(ir: MotorIR) -> tuple[float, float]:
+        cxs = []
+        for nid in glyph_ids:
+            segs = np.flatnonzero((ir.node_id == nid) & ir.is_contact_mask())
+            pts = ir.bezier_mm[segs].reshape(-1, 2)
+            cxs.append(float(pts[:, 0].mean()))
+        max_x = float(ir.bezier_mm[ir.is_contact_mask()][..., 0].max())
+        return float(np.mean(np.diff(cxs))), max_x
+
+    pitch_tight, max_x_tight = _mean_pitch_and_max_x(ir_tight)
+    pitch_airy, max_x_airy = _mean_pitch_and_max_x(ir_airy)
+    assert pitch_airy > pitch_tight + 0.8, (
+        f"Airy spacing_ratio=0.60 must expand prose pitch vs tight=0.12: {pitch_airy:.3f} vs {pitch_tight:.3f}"
+    )
+    assert max_x_airy <= 196.0 + 1e-4, f"Airy spacing overflowed 196.0mm right margin: {max_x_airy:.3f}mm"
+    assert max_x_tight <= 196.0 + 1e-4
+
+    # 2. Full 586-node physics lab report at extreme airy spacing_ratio=0.65 must still pass 9/9 invariants & <= 196mm!
+    full_graph = compile_full_physics_lab_report()
+    ir_full = model.generate(full_graph, _wp_spacing(0.65), seed=42)
+    rep_full = validate(full_graph, ir_full)
+    assert rep_full.passed, f"Full 586-node report failed with airy spacing_ratio=0.65: {rep_full.failed_invariants()}"
+    assert float(rep_full.metrics.get("table_cell_assignment_rate", 0.0)) == 1.0
+    full_max_x = float(ir_full.bezier_mm[ir_full.is_contact_mask()][..., 0].max())
+    assert full_max_x <= 196.0 + 1e-4, f"Full report overflowed 196mm right margin: {full_max_x:.3f}mm"
+
+
+def test_phase3_frozen_enrollment_zero_e02_drift_and_cycle_style_grad() -> None:
+    """Phase 3: Strictly frozen EnrollmentPipeline has 0.0 E02/weight drift while delivering cycle-style grads to MotorField."""
+    import sys
+    import openwriting.models.motorfield.deformation_field as df_mod
+    import openwriting.models.motorfield.model as mf_mod
+    import openwriting.models.motorfield.variant_selector as vs_mod
+    import openwriting.models.shared.stroke_bank as sb_mod
+
+    # 1. Strict isolation: motorfield & shared stroke_bank must NEVER import enrollment or verification
+    for mod in (sb_mod, vs_mod, df_mod, mf_mod):
+        tree = ast.parse(inspect.getsource(mod))
+        imported = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.extend(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.append(node.module)
+        assert not any(("enrollment" in name or "verification" in name) for name in imported), (
+            f"{mod.__name__} must never import enrollment/verification, found {imported}"
+        )
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from openwriting.enrollment.pipeline import EnrollmentPipeline
+    from train_motorfield_colab import (
+        ReferenceTileCache,
+        _build_adamw,
+        _set_enrollment_frozen,
+        build_differentiable_pred_reference_batch,
+        build_reference_batch_from_motor_irs,
+        compute_cycle_style_loss,
+    )
+
+    model = MotorFieldModel(MotorFieldConfig.from_preset("tiny")).train()
+    pipe = EnrollmentPipeline(preset="tiny", device="cpu")
+    _set_enrollment_frozen(pipe, frozen=True)
+    # Phase 3 default optimizer contains ONLY MotorField params (zero enrollment params!)
+    optimizer = _build_adamw([model], lr=3e-4, weight_decay=0.01)
+
+    data = make_synthetic_training_batch(num_samples=2, seed=42)
+    _, _, ref_ir = data[0]
+    target_graph, _, target_ir = data[1]
+    ref_rb = build_reference_batch_from_motor_irs(
+        [ref_ir], cache=ReferenceTileCache(max_entries=16), mode="r0", max_patches=6
+    )
+    assert ref_rb is not None
+
+    # Snapshot ALL enrollment weights + E02 posterior logvar before MotorField step
+    enr_sd_before = {k: v.detach().clone() for k, v in pipe.state_dict().items()}
+    with torch.no_grad():
+        wp_ref, _ = pipe.encode(ref_rb, seed=None)
+    g_logvar_before = wp_ref.global_logvar.detach().clone()
+    gest_logvar_before = wp_ref.gesture_logvar.detach().clone()
+
+    # Forward + cycle-style loss + backward + optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    loss_dict = model.compute_variant_loss(
+        target_graph, wp_ref, target_ir, seed=42, return_pred_geometry=True
+    )
+    pg = loss_dict["_pred_geometry"]
+    assert pg is not None
+    pred_rb = build_differentiable_pred_reference_batch(
+        pg["bezier_mm"],
+        pg["pressure"],
+        pg["operation"],
+        pg["node_id"],
+        graph=target_graph,
+        max_patches=4,
+    )
+    assert pred_rb is not None
+    assert pred_rb.handwriting.requires_grad and pred_rb.box_xyxy.requires_grad
+
+    l_cycle, cyc_cos = compute_cycle_style_loss(pipe, pred_rb, wp_ref)
+    assert torch.isfinite(l_cycle) and -1.0 <= cyc_cos <= 1.0
+    (0.40 * l_cycle).backward()
+
+    # Non-zero finite gradients MUST reach MotorField from frozen EnrollmentPipeline!
+    mf_bridge_grad = sum(
+        float(p.grad.abs().sum().item())
+        for p in model.deformation_field.biometric_bridge.parameters()
+        if p.grad is not None
+    )
+    mf_glyph_grad = sum(
+        float(p.grad.abs().sum().item())
+        for p in model.deformation_field.t_glyph_head.parameters()
+        if p.grad is not None
+    )
+    assert mf_bridge_grad > 0.0, "Cycle-style loss must deliver non-zero gradients to BiometricStyleBridge!"
+    assert mf_glyph_grad > 0.0, "Cycle-style loss must deliver non-zero gradients to MotorField t_glyph_head!"
+
+    # Every EnrollmentPipeline parameter MUST have grad is None!
+    assert all(p.grad is None for p in pipe.parameters()), (
+        "Strictly frozen EnrollmentPipeline must accumulate zero gradients during cycle-style backward!"
+    )
+
+    optimizer.step()
+
+    # Exact 0.0 drift on every EnrollmentPipeline parameter AND on E02 global/gesture logvar!
+    for k, v_before in enr_sd_before.items():
+        assert torch.equal(v_before, pipe.state_dict()[k]), f"EnrollmentPipeline weight {k} drifted!"
+    with torch.no_grad():
+        wp_after, _ = pipe.encode(ref_rb, seed=None)
+    assert torch.equal(g_logvar_before, wp_after.global_logvar), "E02 global_logvar drifted!"
+    assert torch.equal(gest_logvar_before, wp_after.gesture_logvar), "E02 gesture_logvar drifted!"
+
+
+
 
 
 

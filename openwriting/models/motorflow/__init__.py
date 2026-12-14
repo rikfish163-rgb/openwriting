@@ -8,7 +8,11 @@ from openwriting.models.motorflow.colab_data import (
     synthesize_writer_posterior_for_sample,
 )
 from openwriting.models.motorflow.flow_dit import FlowDiT, FlowDiTConfig
-from openwriting.models.motorflow.model import MotorFlowConfig, MotorFlowModel
+from openwriting.models.motorflow.model import (
+    MotorFlowBiometricBridge,
+    MotorFlowConfig,
+    MotorFlowModel,
+)
 from openwriting.models.motorflow.motor_vae import (
     SEGMENT_FEAT_DIM,
     MotorVAE,
@@ -34,6 +38,7 @@ __all__ = [
     "FlowDiT",
     "FlowDiTConfig",
     "ManifestTrainingCorpus",
+    "MotorFlowBiometricBridge",
     "MotorFlowConfig",
     "MotorFlowModel",
     "MotorFlowTrainConfig",

@@ -12,7 +12,7 @@ Key guarantees:
    smooth quadratic arch bow — eliminating high-frequency control-point zig-zags.
 3. Exact C0 knot welding across consecutive contact segments sharing
    `(node_id, stroke_id)` and strict per-control-point Euclidean bound
-   `||delta_bezier|| <= max_residual_ratio * glyph_size` (`0.060 * glyph_size`),
+   `||delta_bezier|| <= max_residual_ratio * glyph_size` (`0.048 * glyph_size`),
    with strict zero displacement on locked anchors/rules/axes/ticks/curves and
    heavy damping on tiny punctuation / `OP_DOT`.
 4. Stroke-boundary-aware chunking (`max_chunk_segs=512`) so full 586-node
@@ -75,7 +75,7 @@ class ResidualFlowConfig:
     residual_dim: int = RESIDUAL_DIM
     base_ctx_dim: int = BASE_CTX_DIM
     max_chunk_segs: int = 512
-    max_residual_ratio: float = 0.060
+    max_residual_ratio: float = 0.048
     max_pressure_delta: float = 0.12
     max_log_dur_delta: float = 0.15
     dropout: float = 0.0
@@ -697,7 +697,7 @@ def apply_bounded_c0_residual(
     glyph_size_mm: np.ndarray,
     safety_gate: np.ndarray,
     *,
-    max_residual_ratio: float = 0.060,
+    max_residual_ratio: float = 0.048,
     max_pressure_delta: float = 0.12,
     max_log_dur_delta: float = 0.15,
     residual_scale: float = 1.0,
@@ -849,7 +849,7 @@ def apply_bounded_c0_residual_torch(
     glyph_size_mm: torch.Tensor,
     safety_gate: torch.Tensor,
     *,
-    max_residual_ratio: float = 0.060,
+    max_residual_ratio: float = 0.048,
     max_pressure_delta: float = 0.12,
     max_log_dur_delta: float = 0.15,
     residual_scale: float = 1.0,
@@ -958,7 +958,7 @@ def extract_bounded_target_residual(
     glyph_size_mm: torch.Tensor,
     safety_gate: torch.Tensor,
     *,
-    max_residual_ratio: float = 0.060,
+    max_residual_ratio: float = 0.048,
     max_pressure_delta: float = 0.12,
     max_log_dur_delta: float = 0.15,
 ) -> torch.Tensor:

@@ -111,6 +111,8 @@ class HybridColabArgs:
     human_critic_ckpt: Optional[str] = None
     human_loss_weight: float = 0.80
     human_critic_warmup_steps: int = 150
+    cycle_style_weight: float = 0.40
+    cycle_ref_patches: int = 6
     repeat_var_weight: float = 0.25
     critic_ode_steps: int = 2
     total_steps: int = 2000
@@ -319,6 +321,150 @@ def render_differentiable_line_strip(
         device=device,
     )
     return r0.coverage.clamp(0.0, 1.0).unsqueeze(0).unsqueeze(0)
+
+
+def render_differentiable_reference_batch(
+    graph: DocumentGraph,
+    bezier_mm: torch.Tensor,
+    pressure: torch.Tensor,
+    operation: torch.Tensor,
+    node_id: torch.Tensor,
+    *,
+    max_patches: int = 6,
+    patch_px: int = 96,
+    samples_per_segment: int = 8,
+    width_mm: float = 0.28,
+) -> Optional[ReferenceBatch]:
+    """Differentiable GPU Tier-R0 glyph crops -> ReferenceBatch for frozen-Enrollment cycle loss."""
+    device = bezier_mm.device
+    op_l = operation.long()
+    contact = (op_l != int(Operation.AIR_MOVE)) & (op_l != int(Operation.LIFT))
+    if not bool(contact.any().item()):
+        return None
+
+    nid_np = node_id.detach().cpu().numpy()
+    contact_np = contact.detach().cpu().numpy()
+    seen: set[int] = set()
+    node_ids: List[int] = []
+    for i in range(len(nid_np)):
+        if not contact_np[i]:
+            continue
+        ni = int(nid_np[i])
+        if ni not in seen and 0 <= ni < graph.num_nodes:
+            seen.add(ni)
+            node_ids.append(ni)
+
+    if not node_ids:
+        return None
+    cap = min(max(int(max_patches), 1), 16)
+    if len(node_ids) > cap:
+        idxs = np.linspace(0, len(node_ids) - 1, cap, dtype=int)
+        node_ids = [node_ids[int(i)] for i in idxs]
+
+    rgb_list: List[torch.Tensor] = []
+    hw_list: List[torch.Tensor] = []
+    box_list: List[torch.Tensor] = []
+
+    for ni in node_ids:
+        seg_mask = contact & (node_id.long() == ni)
+        if not bool(seg_mask.any().item()):
+            continue
+        c_bez = bezier_mm[seg_mask].float()
+        c_press = pressure[seg_mask].float()
+        c_op = op_l[seg_mask]
+
+        with torch.no_grad():
+            pts = c_bez.detach().reshape(-1, 2)
+            x0 = float(pts[:, 0].min().item())
+            y0 = float(pts[:, 1].min().item())
+            x1 = float(pts[:, 0].max().item())
+            y1 = float(pts[:, 1].max().item())
+            span = max(x1 - x0, y1 - y0, 2.0)
+            tile_span = span * 1.36
+            cx = 0.5 * (x0 + x1)
+            cy = 0.5 * (y0 + y1)
+            origin = (cx - 0.5 * tile_span, cy - 0.5 * tile_span)
+            dpi = float(patch_px * 25.4 / max(tile_span, 1.0))
+
+        r0 = render_r0_motor_ir(
+            {"bezier_mm": c_bez, "pressure": c_press, "operation": c_op},
+            tile_origin_mm=origin,
+            tile_size_px=(patch_px, patch_px),
+            dpi=dpi,
+            width_mm=width_mm,
+            samples_per_segment=samples_per_segment,
+            dtype=torch.float32,
+            device=device,
+        )
+        cov = r0.coverage.clamp(0.0, 1.0).unsqueeze(0)  # [1, H, W]
+        hw_list.append(cov)
+        rgb_list.append(r0.rgb_linear.clamp(0.0, 1.0))  # [3, H, W]
+        box_list.append(
+            torch.tensor(
+                [x0 / 210.0, y0 / 297.0, x1 / 210.0, y1 / 297.0],
+                device=device,
+                dtype=torch.float32,
+            ).clamp(0.0, 1.0)
+        )
+
+    if not hw_list:
+        return None
+
+    k = len(hw_list)
+    hw_t = torch.stack(hw_list, dim=0).unsqueeze(0)  # [1, K, 1, H, W]
+    rgb_t = torch.stack(rgb_list, dim=0).unsqueeze(0)  # [1, K, 3, H, W]
+    occ_t = torch.zeros((1, k, 1, patch_px, patch_px), device=device, dtype=torch.float32)
+    valid_t = torch.ones((1, k), device=device, dtype=torch.bool)
+    box_t = torch.stack(box_list, dim=0).unsqueeze(0)  # [1, K, 4]
+    line_id_t = torch.zeros((1, k), device=device, dtype=torch.int32)
+    content_id_t = torch.full((1, k), -1, device=device, dtype=torch.int32)
+    content_conf_t = torch.zeros((1, k), device=device, dtype=torch.float32)
+    line_feat_t = torch.zeros((1, 1, 128), device=device, dtype=torch.float32)
+    line_valid_t = torch.ones((1, 1), device=device, dtype=torch.bool)
+    return ReferenceBatch(
+        rgb=rgb_t,
+        handwriting=hw_t,
+        occlusion=occ_t,
+        valid=valid_t,
+        box_xyxy=box_t,
+        line_id=line_id_t,
+        content_id=content_id_t,
+        content_conf=content_conf_t,
+        skeleton=hw_t,
+        line_features=line_feat_t,
+        line_valid=line_valid_t,
+    )
+
+
+def compute_cycle_style_loss(
+    enrollment: EnrollmentPipeline,
+    ref_batch_pred: Optional[ReferenceBatch],
+    target_writer: WriterPosterior,
+) -> Tuple[torch.Tensor, float]:
+    """Leak-free cycle-consistent style loss via frozen EnrollmentPipeline.reference_encoder."""
+    dev = next(enrollment.reference_encoder.parameters()).device
+    if ref_batch_pred is None:
+        return torch.zeros((), device=dev, dtype=torch.float32), 0.0
+    pred_post = enrollment.reference_encoder(ref_batch_pred)
+    pred_g = pred_post.global_mean[:1].float()
+    ref_g = (
+        target_writer.global_mean[:1].detach().float().to(dev)
+        if isinstance(target_writer.global_mean, torch.Tensor)
+        else torch.as_tensor(np.asarray(target_writer.global_mean)[:1], device=dev, dtype=torch.float32)
+    )
+    cos = torch.nn.functional.cosine_similarity(pred_g, ref_g, dim=-1).mean()
+    l_cos = 1.0 - cos
+    l_mean = torch.nn.functional.smooth_l1_loss(pred_g, ref_g)
+
+    pred_r = pred_post.rhythm[:1, :24].float()
+    ref_r = (
+        target_writer.rhythm[:1, :24].detach().float().to(dev)
+        if isinstance(target_writer.rhythm, torch.Tensor)
+        else torch.as_tensor(np.asarray(target_writer.rhythm)[:1, :24], device=dev, dtype=torch.float32)
+    )
+    l_rhy = torch.nn.functional.smooth_l1_loss(pred_r, ref_r)
+    total = l_cos + 0.25 * l_mean + 0.15 * l_rhy
+    return total, float(cos.detach().item())
 
 
 @torch.no_grad()
@@ -709,6 +855,7 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
         cfg.eval_samples = 2
         cfg.save_every_steps = 2
         cfg.ref_patches_per_writer = 4
+        cfg.mixed_doc_ratio = 0.0
         # Create tiny temporary motorfield & enrollment checkpoints to verify real reload path
         mf_smoke_path = smoke_root / "motorfield_smoke.pt"
         en_smoke_path = smoke_root / "enrollment_smoke.pt"
@@ -935,6 +1082,9 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
             accum_human = 0.0
             accum_p_human = 0.0
             human_micros = 0
+            accum_cycle = 0.0
+            accum_cycle_cos = 0.0
+            cycle_micros = 0
 
             # Warmup ramp for amplified Human-vs-AI critic supervision
             w_human = 0.0
@@ -945,6 +1095,12 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                     w_human = float(cfg.human_loss_weight) * min(
                         1.0, float(step + 1) / float(cfg.human_critic_warmup_steps)
                     )
+            w_cycle = (
+                float(cfg.cycle_style_weight)
+                if (enrollment is not None and cfg.cycle_style_weight > 0.0)
+                else 0.0
+            )
+            need_rollout = (w_human > 0.0 or w_cycle > 0.0)
 
             for micro in range(grad_accum):
                 sample_idx = step * grad_accum + micro
@@ -963,6 +1119,15 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                         ex_idx, rng, allow_grad=train_en_now
                     )
 
+                do_human = (w_human > 0.0 and human_critic is not None)
+                do_cycle = (
+                    w_cycle > 0.0
+                    and enrollment is not None
+                    and (not use_mixed)
+                    and (not train_en_now)
+                )
+                micro_rollout = do_human or do_cycle
+
                 if use_bf16:
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                         losses = model.compute_training_loss(
@@ -976,7 +1141,7 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                             repeat_var_weight=cfg.repeat_var_weight,
                             train_backbone=train_bb_now,
                             backbone_loss_weight=cfg.backbone_loss_weight,
-                            return_base_info=(w_human > 0.0),
+                            return_base_info=micro_rollout,
                         )
                 else:
                     losses = model.compute_training_loss(
@@ -990,13 +1155,13 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                         repeat_var_weight=cfg.repeat_var_weight,
                         train_backbone=train_bb_now,
                         backbone_loss_weight=cfg.backbone_loss_weight,
-                        return_base_info=(w_human > 0.0),
+                        return_base_info=micro_rollout,
                     )
 
                 step_loss = losses["loss"]
 
-                # Amplified differentiable Human-vs-AI critic loss via 2-step rollout + GPU R0 strip
-                if w_human > 0.0 and human_critic is not None and motor_ir.num_segments > 0:
+                # Differentiable 2-step rollout shared by Human-vs-AI critic + Cycle-Style loss
+                if micro_rollout and motor_ir.num_segments > 0:
                     if use_bf16:
                         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                             rollout = model.rollout_differentiable_residual(
@@ -1017,18 +1182,35 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                             base_info=losses.get("base_info"),
                         )
                     with torch.amp.autocast("cuda", enabled=False):
-                        strip = render_differentiable_line_strip(
-                            rollout["bezier_mm"],
-                            rollout["pressure"],
-                            rollout["operation"],
-                        )
-                        l_human, h_metrics = human_critic.authenticity_loss(strip)
-                    step_loss = step_loss + w_human * l_human.float()
-                    accum_human += float(l_human.detach().item())
-                    accum_p_human += float(
-                        h_metrics.get("p_human", h_metrics.get("prob_human", 0.0))
-                    )
-                    human_micros += 1
+                        if do_human:
+                            strip = render_differentiable_line_strip(
+                                rollout["bezier_mm"],
+                                rollout["pressure"],
+                                rollout["operation"],
+                            )
+                            l_human, h_metrics = human_critic.authenticity_loss(strip)
+                            step_loss = step_loss + w_human * l_human.float()
+                            accum_human += float(l_human.detach().item())
+                            accum_p_human += float(
+                                h_metrics.get("p_human", h_metrics.get("prob_human", 0.0))
+                            )
+                            human_micros += 1
+                        if do_cycle:
+                            pred_ref = render_differentiable_reference_batch(
+                                graph,
+                                rollout["bezier_mm"],
+                                rollout["pressure"],
+                                rollout["operation"],
+                                rollout["node_id"],
+                                max_patches=cfg.cycle_ref_patches,
+                            )
+                            l_cyc, cyc_cos = compute_cycle_style_loss(
+                                enrollment, pred_ref, writer
+                            )
+                            step_loss = step_loss + w_cycle * l_cyc.float()
+                            accum_cycle += float(l_cyc.detach().item())
+                            accum_cycle_cos += cyc_cos
+                            cycle_micros += 1
 
                 (step_loss / float(grad_accum)).backward()
                 accum_loss += float(step_loss.detach().item()) / float(grad_accum)
@@ -1071,6 +1253,8 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                 "loss_human": accum_human / float(max(human_micros, 1)),
                 "p_human_train": accum_p_human / float(max(human_micros, 1)),
                 "w_human": w_human,
+                "loss_cycle_style": accum_cycle / float(max(cycle_micros, 1)),
+                "cycle_style_cos": accum_cycle_cos / float(max(cycle_micros, 1)),
                 "lr": float(scheduler.get_last_lr()[0]),
                 "grad_norm": grad_norm,
                 "steps_per_sec": steps_done / elapsed_sec,
@@ -1231,6 +1415,7 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
             "final_loss": history[-1]["loss"] if history else best_loss,
             "final_loss_repeat_var": history[-1]["loss_repeat_var"] if history else 0.0,
             "final_loss_human": history[-1]["loss_human"] if history else 0.0,
+            "final_loss_cycle_style": history[-1]["loss_cycle_style"] if history else 0.0,
             "best_loss": best_loss,
             "steps_per_sec": steps_done / elapsed_sec,
             "samples_per_sec": samples_seen / elapsed_sec,
@@ -1271,6 +1456,8 @@ def parse_args(argv: Optional[List[str]] = None) -> HybridColabArgs:
     p.add_argument("--human-critic-ckpt", type=str, default=None)
     p.add_argument("--human-loss-weight", type=float, default=0.80)
     p.add_argument("--human-critic-warmup-steps", type=int, default=150)
+    p.add_argument("--cycle-style-weight", type=float, default=0.40)
+    p.add_argument("--cycle-ref-patches", type=int, default=6)
     p.add_argument("--repeat-var-weight", type=float, default=0.25)
     p.add_argument("--critic-ode-steps", type=int, default=2)
     p.add_argument("--total-steps", type=int, default=2000)

@@ -51,6 +51,7 @@ class StrokePrototype:
     variant_id: int = 0
     is_mm_space: bool = False
     anchor_indices: List[Tuple[int, int, Tuple[float, float]]] = field(default_factory=list)
+    cursiveness_score: float = 0.0
 
 
 def _line_to_bezier(p0: Tuple[float, float], p1: Tuple[float, float]) -> np.ndarray:
@@ -1406,6 +1407,130 @@ def _select_k_medoids(protos: Sequence[StrokePrototype], k: int) -> List[StrokeP
     return selected
 
 
+def _prototype_geom_complexity(proto: StrokePrototype) -> Tuple[int, float, float, float, float]:
+    """Return `(n_strokes, segs_per_stroke, turn_total, tortuosity, overlap_density)` for cursiveness scoring."""
+    bez = proto.bezier
+    n_seg = int(bez.shape[0])
+    if n_seg == 0:
+        return 1, 1.0, 0.0, 0.0, 0.0
+
+    sid = proto.stroke_id
+    uniq_sids = np.unique(sid)
+    n_strokes = max(len(uniq_sids), 1)
+    segs_per_stroke = float(n_seg) / float(n_strokes)
+
+    # Sample 5 points per cubic Bézier segment to measure turning angles, arc length, and stroke bboxes
+    t = np.linspace(0.0, 1.0, 5, dtype=np.float32)
+    u = 1.0 - t
+    basis = np.stack([u**3, 3.0 * u**2 * t, 3.0 * u * t**2, t**3], axis=-1)  # [5, 4]
+    pts = np.einsum("mc,scd->smd", basis, bez)  # [S, 5, 2]
+
+    diffs = pts[:, 1:, :] - pts[:, :-1, :]  # [S, 4, 2]
+    step_lens = np.linalg.norm(diffs, axis=-1)  # [S, 4]
+    seg_arc = step_lens.sum(axis=-1)  # [S]
+    seg_chord = np.linalg.norm(bez[:, 3, :] - bez[:, 0, :], axis=-1)
+    tort = float(np.mean(np.clip(seg_arc / np.maximum(seg_chord, 0.03) - 1.0, 0.0, 3.0)))
+
+    # Accumulate turning angles along each stroke (both intra-segment and across consecutive segments)
+    turn_total = 0.0
+    stroke_boxes: List[Tuple[float, float, float, float]] = []
+    for s_val in uniq_sids.tolist():
+        s_idx = np.flatnonzero(sid == s_val)
+        if len(s_idx) == 0:
+            continue
+        s_pts = pts[s_idx].reshape(-1, 2)
+        stroke_boxes.append(
+            (
+                float(s_pts[:, 0].min()),
+                float(s_pts[:, 1].min()),
+                float(s_pts[:, 0].max()),
+                float(s_pts[:, 1].max()),
+            )
+        )
+        vecs = s_pts[1:] - s_pts[:-1]
+        lens = np.linalg.norm(vecs, axis=-1)
+        valid_v = vecs[lens > 1e-4]
+        if len(valid_v) >= 2:
+            v_norm = valid_v / np.linalg.norm(valid_v, axis=-1, keepdims=True)
+            dots = np.clip(np.sum(v_norm[:-1] * v_norm[1:], axis=-1), -1.0, 1.0)
+            turn_total += float(np.sum(np.arccos(dots)))
+
+    # Pairwise stroke bounding-box overlap / tangle density
+    n_b = len(stroke_boxes)
+    overlap_sum = 0.0
+    pair_cnt = 0
+    for i in range(n_b):
+        ax0, ay0, ax1, ay1 = stroke_boxes[i]
+        area_a = max((ax1 - ax0) * (ay1 - ay0), 1e-4)
+        for j in range(i + 1, n_b):
+            bx0, by0, bx1, by1 = stroke_boxes[j]
+            ix = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+            iy = max(0.0, min(ay1, by1) - max(ay0, by0))
+            if ix > 0.0 and iy > 0.0:
+                inter = ix * iy
+                area_b = max((bx1 - bx0) * (by1 - by0), 1e-4)
+                overlap_sum += inter / min(area_a, area_b)
+            pair_cnt += 1
+    overlap_density = (overlap_sum / float(pair_cnt)) if pair_cnt > 0 else 0.0
+    return n_strokes, segs_per_stroke, turn_total, tort, overlap_density
+
+
+def compute_prototype_cursiveness(
+    proto: StrokePrototype,
+    canon_proto: Optional[StrokePrototype] = None,
+) -> float:
+    """Compute deterministic geometric cursiveness score in `[0.0, 1.0]` (`0.0` = clean canonical).
+
+    Measures three physical signatures of cursive / tangled handwriting:
+    1. Stroke-count reduction ratio & chained segments-per-stroke excess vs canonical `k=0`
+    2. Total turning-angle / curvature & tortuosity excess vs canonical `k=0`
+    3. Stroke bounding overlap / tangle density & Chamfer deviation from canonical `k=0`
+    """
+    if proto.is_mm_space or len(proto.bezier) == 0:
+        return 0.0
+
+    # Exact identity check against canonical prototype -> exact 0.0
+    if (
+        canon_proto is not None
+        and proto.bezier.shape == canon_proto.bezier.shape
+        and np.allclose(proto.bezier, canon_proto.bezier, atol=1e-4)
+    ):
+        return 0.0
+
+    n_st, sps, turn, tort, ov = _prototype_geom_complexity(proto)
+
+    if canon_proto is not None and len(canon_proto.bezier) > 0:
+        c_st, c_sps, c_turn, c_tort, c_ov = _prototype_geom_complexity(canon_proto)
+        # 1. Stroke-count reduction (merging >= 50% of canonical strokes = full cursive 1.0) & chaining excess
+        merge_ratio = float(np.clip((c_st - n_st) / max(0.50 * float(c_st), 1.0), 0.0, 1.0))
+        chain_excess = float(np.clip((sps - max(c_sps, 1.15)) / 1.5, 0.0, 1.0))
+        # 2. Turning angle & tortuosity excess (cursive loops, hooks, flourishes)
+        turn_scale = max(c_turn, float(c_st) * 0.75, 1.2)
+        turn_excess = float(np.clip((turn - c_turn) / (1.1 * turn_scale), 0.0, 1.0))
+        tort_excess = float(np.clip((tort - c_tort) / 0.45, 0.0, 1.0))
+        # 3. Bounding overlap / tangle density & Chamfer drift from canonical
+        ov_excess = float(np.clip((ov - c_ov) / 0.40, 0.0, 1.0))
+        chamfer = _prototype_chamfer_np(proto, canon_proto)
+        dev_score = float(np.clip((chamfer - 0.025) / 0.18, 0.0, 1.0))
+
+        raw = (
+            0.30 * merge_ratio
+            + 0.18 * chain_excess
+            + 0.22 * turn_excess
+            + 0.10 * tort_excess
+            + 0.10 * ov_excess
+            + 0.10 * dev_score
+        )
+        return float(np.clip(raw, 0.0, 1.0))
+
+    # Fallback when no canonical baseline exists: absolute geometric cursiveness cues
+    chain_abs = float(np.clip((sps - 1.5) / 3.5, 0.0, 1.0))
+    turn_abs = float(np.clip((turn / max(float(n_st), 1.0) - 1.0) / 3.5, 0.0, 1.0))
+    tort_abs = float(np.clip(tort / 0.70, 0.0, 1.0))
+    ov_abs = float(np.clip(ov / 0.60, 0.0, 1.0))
+    return float(np.clip(0.35 * chain_abs + 0.30 * turn_abs + 0.20 * tort_abs + 0.15 * ov_abs, 0.0, 1.0))
+
+
 class StrokeBank:
     """Population of valid structural variants V_c = {G_{c,1}, ..., G_{c,K}}.
 
@@ -1425,6 +1550,7 @@ class StrokeBank:
         self._casia_chars: set[str] = set()
         self._mathwriting_symbols: set[str] = set()
         self._canonical_proto_cache: Dict[str, StrokePrototype] = {}
+        self._cursiveness_cache: Dict[str, List[float]] = {}
 
     def _get_canonical_prototype(self, char: str) -> Optional[StrokePrototype]:
         """Build/cache canonical variant-0 prototype from MakeMeAHanzi or built-in polylines."""
@@ -1529,6 +1655,7 @@ class StrokeBank:
         if reindexed:
             self._real_clusters[char] = reindexed
             self._cache.pop(char, None)
+            self._cursiveness_cache.pop(char, None)
             if source == "casia":
                 self._casia_chars.add(char)
             elif source == "mathwriting":
@@ -1585,6 +1712,7 @@ class StrokeBank:
                     self._makemeahanzi_chars.add(ch)
                     self._cache.pop(ch, None)
                     self._canonical_proto_cache.pop(ch, None)
+                    self._cursiveness_cache.pop(ch, None)
                     loaded += 1
                     if max_chars is not None and loaded >= max_chars:
                         break
@@ -1855,6 +1983,7 @@ class StrokeBank:
                 self._makemeahanzi_chars.add(ch)
                 self._cache.pop(ch, None)
                 self._canonical_proto_cache.pop(ch, None)
+                self._cursiveness_cache.pop(ch, None)
 
         casia_set = set(meta.get("casia_chars", []))
         mw_set = set(meta.get("mathwriting_symbols", []))
@@ -1972,24 +2101,49 @@ class StrokeBank:
                             )
                         )
         elif key in self._real_clusters:
-            # Chinese & general characters: vet real CASIA clusters (stroke count, non-degeneracy,
-            # plus shape fidelity when MakeMeAHanzi canonical skeleton is loaded!)
+            # Chinese & general characters: vet real CASIA clusters, compute geometric cursiveness
+            # scores (compatible with existing stroke_bank_real.npz!), and sort neat -> cursive.
             use_strict = key in self._makemeahanzi_chars
+            canon_proto = self._get_canonical_prototype(key)
+            vetted_real: List[Tuple[float, StrokePrototype]] = []
             for proto in self._real_clusters[key]:
+                if self._is_clean_real_prototype(key, proto, strict_chamfer=use_strict):
+                    c_score = compute_prototype_cursiveness(proto, canon_proto)
+                    vetted_real.append((c_score, proto))
+            vetted_real.sort(key=lambda item: item[0])
+
+            # Guarantee neat writers NEVER fall into an all-cursive CASIA cluster trap:
+            # if MakeMeAHanzi canonical skeleton is present and even the cleanest CASIA cluster
+            # is moderately cursive (> 0.20), preserve canonical k=0 (cursiveness=0.0) first!
+            if use_strict and canon_proto is not None and (not vetted_real or vetted_real[0][0] > 0.20):
+                variants.append(
+                    StrokePrototype(
+                        bezier=canon_proto.bezier.copy(),
+                        operation=canon_proto.operation.copy(),
+                        stroke_id=canon_proto.stroke_id.copy(),
+                        component_id=canon_proto.component_id.copy(),
+                        gesture_family=canon_proto.gesture_family.copy(),
+                        variant_id=0,
+                        is_mm_space=False,
+                        cursiveness_score=0.0,
+                    )
+                )
+
+            for c_score, proto in vetted_real:
                 if len(variants) >= self.num_variants:
                     break
-                if self._is_clean_real_prototype(key, proto, strict_chamfer=use_strict):
-                    variants.append(
-                        StrokePrototype(
-                            bezier=proto.bezier.copy(),
-                            operation=proto.operation.copy(),
-                            stroke_id=proto.stroke_id.copy(),
-                            component_id=proto.component_id.copy(),
-                            gesture_family=proto.gesture_family.copy(),
-                            variant_id=len(variants),
-                            is_mm_space=False,
-                        )
+                variants.append(
+                    StrokePrototype(
+                        bezier=proto.bezier.copy(),
+                        operation=proto.operation.copy(),
+                        stroke_id=proto.stroke_id.copy(),
+                        component_id=proto.component_id.copy(),
+                        gesture_family=proto.gesture_family.copy(),
+                        variant_id=len(variants),
+                        is_mm_space=False,
+                        cursiveness_score=float(c_score),
                     )
+                )
 
         next_struct_id = 0 if not variants else len(variants)
         while len(variants) < self.num_variants:
@@ -1998,8 +2152,70 @@ class StrokeBank:
             variants.append(_pack_strokes(packed, variant_id=v_id, is_mm_space=False))
             next_struct_id += 1
 
+        # Compute & cache deterministic geometric cursiveness_score in [0, 1] for every variant
+        canon_ref = self._get_canonical_prototype(key)
+        if canon_ref is None and variants:
+            canon_ref = variants[0]
+        scored: List[Tuple[float, int, StrokePrototype]] = []
+        for idx, vp in enumerate(variants):
+            if (
+                canon_ref is not None
+                and vp.bezier.shape == canon_ref.bezier.shape
+                and np.allclose(vp.bezier, canon_ref.bezier, atol=1e-4)
+            ):
+                sc = 0.0
+            else:
+                sc = compute_prototype_cursiveness(vp, canon_ref)
+                # Ensure synthetic structural variants 1..3 carry a gentle monotonic cursiveness ramp
+                # when geometric difference alone is tiny (e.g. 1-stroke chars), while preserving 0.0 at k=0
+                if idx > 0 and key not in self._real_clusters and key not in _CURATED_ONLY_SYMBOLS:
+                    sc = max(sc, min(0.85, 0.14 * float(idx)))
+            vp.cursiveness_score = float(sc)
+            scored.append((float(sc), idx, vp))
+
+        # Keep every character's variant list ordered neat -> cursive (k=0 cleanest)
+        if key not in _CURATED_ONLY_SYMBOLS:
+            scored.sort(key=lambda item: (item[0], item[1]))
+            variants = []
+            curs_vec: List[float] = []
+            for new_idx, (sc, _, vp) in enumerate(scored):
+                vp.variant_id = new_idx
+                variants.append(vp)
+                curs_vec.append(float(sc))
+        else:
+            curs_vec = [item[0] for item in scored]
+
         self._cache[key] = variants
+        self._cursiveness_cache[key] = curs_vec
         return variants
+
+    def get_cursiveness_vector(self, ch: str, k: Optional[int] = None) -> List[float]:
+        """Return cached per-variant geometric cursiveness scores in `[0.0, 1.0]` for `ch`."""
+        key = ch.strip() or "-"
+        if key not in self._cursiveness_cache:
+            variants = self.get_variants(key)
+            if key not in self._cursiveness_cache:
+                canon_ref = variants[0] if variants else None
+                self._cursiveness_cache[key] = [
+                    0.0 if i == 0 else compute_prototype_cursiveness(v, canon_ref)
+                    for i, v in enumerate(variants)
+                ]
+        vec = list(self._cursiveness_cache[key])
+        if k is not None:
+            k_int = max(0, int(k))
+            if len(vec) >= k_int:
+                return vec[:k_int]
+            pad_val = vec[-1] if vec else 0.0
+            vec.extend([pad_val] * (k_int - len(vec)))
+        return vec
+
+    def get_variant_cursiveness(self, ch: str, k: int) -> float:
+        """Return geometric cursiveness score in `[0.0, 1.0]` for variant `k` of `ch`."""
+        vec = self.get_cursiveness_vector(ch)
+        if not vec:
+            return 0.0
+        idx = max(0, min(int(k), len(vec) - 1))
+        return float(vec[idx])
 
     def _compose_multi_char_variants(self, text: str) -> List[StrokePrototype]:
         chars = [c for c in text if not c.isspace()]

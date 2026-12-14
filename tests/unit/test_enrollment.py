@@ -1344,5 +1344,188 @@ def test_phase2_biometric_fusion_invariants_and_tta() -> None:
     assert validate_writer_posterior(w_ad).passed
 
 
+# ---------------------------------------------------------------------------
+# 10. Phase 3: Closed-Loop Analysis-by-Synthesis TTA & <50KB .owprofile.pt
+# ---------------------------------------------------------------------------
+
+
+def test_phase3_closed_loop_tta_real_photo_and_owprofile_roundtrip(tmp_path: Path) -> None:
+    """Verify closed-loop TTA (generator -> R0 -> frozen encoder), biometric preservation, and <50KB profile."""
+    from openwriting.enrollment import (
+        BIOMETRIC_SLOT_OFFSET,
+        adapt_writer_closed_loop,
+        load_profile,
+        save_profile,
+    )
+    from openwriting.models.hybrid import MotorHybridModel
+    from openwriting.models.motorfield import MotorFieldConfig, MotorFieldModel
+    from openwriting.models.motorflow import MotorFlowModel
+
+    torch.manual_seed(123)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # Use user's real smartphone handwriting photo when available on disk; clean fallback otherwise.
+    real_photo = Path(
+        "/home/dianrobot/.gemini/antigravity/brain/f5dfdac0-cbda-4617-acf2-e619d0d48ec4/"
+        ".user_uploaded/media_1797225641189_5732341a.jpg"
+    )
+    if real_photo.exists():
+        ref_input: object = real_photo
+    else:
+        ref_input, _ = _make_messy_photo(num_chars=24, ink_rgb=(24, 28, 34), seed=123)
+
+    pipe = EnrollmentPipeline(preset="tiny", device=device)
+    pipe.eval()
+    enc_orig_weights = {k: v.detach().clone() for k, v in pipe.state_dict().items()}
+
+    with torch.no_grad():
+        w0, m0 = pipe.encode(ref_input, seed=42)
+    assert validate_writer_posterior(w0).passed
+    assert "biometrics" in w0.metadata
+
+    # 1. Closed-loop TTA with real MotorFieldModel("tiny") on user's real photo
+    mf = MotorFieldModel(MotorFieldConfig.from_preset("tiny")).to(device)
+    mf.eval()
+    mf_orig_weights = {k: v.detach().clone() for k, v in mf.state_dict().items()}
+
+    cfg = AdaptationConfig(
+        budget_seconds=15.0,
+        max_steps=12,
+        eval_every=3,
+        seed=42,
+        probe_text="日照香炉飞流",
+        r0_tile_px=40,
+        r0_samples_per_segment=6,
+        closed_loop_lr=0.12,
+        closed_loop_kl_weight=0.002,
+        max_kl_budget=25.0,
+        verbose=False,
+    )
+    w_mf, rep_mf, _ = pipe.adapt(
+        ref_input,
+        w0,
+        budget_seconds=15.0,
+        generator=mf,
+        config=cfg,
+        return_details=True,
+    )
+    assert isinstance(w_mf, WriterPosterior)
+    assert rep_mf.mode == "closed_loop"
+    assert rep_mf.steps_run > 0
+    assert rep_mf.elapsed_seconds <= 15.5
+    assert rep_mf.initial_val_loss is not None and rep_mf.best_val_loss is not None
+    assert rep_mf.val_initial_cosine is not None and rep_mf.val_best_cosine is not None
+    assert rep_mf.accepted is True
+    assert rep_mf.best_val_loss < rep_mf.initial_val_loss
+    assert rep_mf.val_best_cosine >= rep_mf.val_initial_cosine
+    assert 0.0 < rep_mf.final_kl <= cfg.max_kl_budget
+    assert validate_writer_posterior(w_mf).passed
+
+    # Exact bitwise preservation of calibrated biometric slots [:, 24:32], logvars, and metadata!
+    assert torch.equal(w_mf.rhythm[:, BIOMETRIC_SLOT_OFFSET:], w0.rhythm[:, BIOMETRIC_SLOT_OFFSET:])
+    assert torch.equal(
+        w_mf.constraint_style[:, BIOMETRIC_SLOT_OFFSET:],
+        w0.constraint_style[:, BIOMETRIC_SLOT_OFFSET:],
+    )
+    assert torch.equal(w_mf.global_logvar, w0.global_logvar)
+    assert torch.equal(w_mf.gesture_logvar, w0.gesture_logvar)
+    assert w_mf.metadata["biometrics"] == w0.metadata["biometrics"]
+
+    # Generator AND enrollment pipeline weights MUST remain bitwise frozen!
+    for name, orig_t in mf_orig_weights.items():
+        assert torch.equal(mf.state_dict()[name], orig_t), f"Generator weight mutated: {name}"
+    for name, orig_t in enc_orig_weights.items():
+        assert torch.equal(pipe.state_dict()[name], orig_t), f"Enrollment weight mutated: {name}"
+
+    # 2. Verify MotorFlowModel("tiny") (with non-zero post-training DiT weights) & MotorHybridModel("tiny")
+    # both run closed-loop TTA, improve held-out loss, and strictly freeze generator & biometric slots!
+    ref_batch = pipe.preprocess(ref_input)
+    mflow = MotorFlowModel.from_preset("tiny").to(device)
+    with torch.no_grad():
+        # FlowDiT uses DiT AdaLN-Zero init (x_out & adaln_mod[-1] == 0 before step 1);
+        # simulate a trained FlowDiT checkpoint with small non-zero output/modulation weights.
+        for blk in mflow.flow_dit.blocks:
+            blk.adaln_mod[-1].weight.normal_(0.0, 0.05)
+        mflow.flow_dit.final_adaln[-1].weight.normal_(0.0, 0.05)
+        mflow.flow_dit.x_out.weight.normal_(0.0, 0.05)
+        if hasattr(mflow, "biometric_bridge"):
+            mflow.biometric_bridge.mlp[-1].weight.normal_(0.0, 0.05)
+    mflow.eval()
+    mflow_orig = {k: v.detach().clone() for k, v in mflow.state_dict().items()}
+    cfg_fast = AdaptationConfig(
+        budget_seconds=10.0,
+        max_steps=8,
+        eval_every=2,
+        seed=42,
+        probe_text="日照香炉",
+        r0_tile_px=32,
+        r0_samples_per_segment=6,
+        closed_loop_ode_steps=2,
+        closed_loop_lr=0.12,
+        closed_loop_kl_weight=0.002,
+    )
+    w_flow, rep_flow, _ = adapt_writer_closed_loop(
+        ref_batch,
+        w0,
+        mflow,
+        enrollment_pipeline=pipe,
+        config=cfg_fast,
+        return_details=True,
+    )
+    assert isinstance(w_flow, WriterPosterior)
+    assert rep_flow.mode == "closed_loop" and rep_flow.steps_run > 0
+    assert rep_flow.accepted is True
+    assert rep_flow.best_val_loss is not None and rep_flow.initial_val_loss is not None
+    assert rep_flow.best_val_loss < rep_flow.initial_val_loss
+    assert torch.equal(w_flow.rhythm[:, BIOMETRIC_SLOT_OFFSET:], w0.rhythm[:, BIOMETRIC_SLOT_OFFSET:])
+    assert torch.equal(
+        w_flow.constraint_style[:, BIOMETRIC_SLOT_OFFSET:], w0.constraint_style[:, BIOMETRIC_SLOT_OFFSET:]
+    )
+    for name, orig_t in mflow_orig.items():
+        assert torch.equal(mflow.state_dict()[name], orig_t)
+
+    mhyb = MotorHybridModel.from_preset("tiny").to(device)
+    mhyb.eval()
+    mhyb_orig = {k: v.detach().clone() for k, v in mhyb.state_dict().items()}
+    w_hyb, rep_hyb, _ = adapt_writer_closed_loop(
+        ref_batch,
+        w0,
+        mhyb,
+        enrollment_pipeline=pipe,
+        config=cfg_fast,
+        return_details=True,
+    )
+    assert isinstance(w_hyb, WriterPosterior)
+    assert rep_hyb.mode == "closed_loop" and rep_hyb.steps_run > 0
+    assert rep_hyb.accepted is True
+    assert rep_hyb.best_val_loss is not None and rep_hyb.initial_val_loss is not None
+    assert rep_hyb.best_val_loss < rep_hyb.initial_val_loss
+    assert torch.equal(w_hyb.rhythm[:, BIOMETRIC_SLOT_OFFSET:], w0.rhythm[:, BIOMETRIC_SLOT_OFFSET:])
+    for name, orig_t in mhyb_orig.items():
+        assert torch.equal(mhyb.state_dict()[name], orig_t)
+
+    # 3. Compact <50 KB .owprofile.pt save/load round-trip (both pipeline methods & top-level helpers)
+    prof_path = tmp_path / "user_personal.owprofile.pt"
+    saved = pipe.save_profile(prof_path, w_mf, m0, extra_metadata={"owner": "test_user"})
+    assert saved.exists()
+    size_bytes = saved.stat().st_size
+    assert size_bytes < 50_000, f"Profile exceeded 50 KB budget: {size_bytes} bytes"
+
+    w_loaded, m_loaded = pipe.load_profile(saved)
+    assert m_loaded is not None
+    assert w_mf.equals(w_loaded, atol=0.0)
+    assert m0.equals(m_loaded, atol=0.0)
+    assert w_loaded.metadata["biometrics"] == w_mf.metadata["biometrics"]
+    assert w_loaded.metadata["adaptation"]["mode"] == "closed_loop"
+
+    prof_path2 = tmp_path / "writer_only.owprofile.pt"
+    save_profile(prof_path2, w_mf)
+    assert prof_path2.stat().st_size < 50_000
+    w_only, m_none = load_profile(prof_path2, device=device)
+    assert m_none is None
+    assert w_mf.equals(w_only, atol=0.0)
+
+
+
 
 

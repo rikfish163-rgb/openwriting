@@ -8,6 +8,11 @@ from openwriting.enrollment.adapt import (
     LoRAAdapterGroup,
     LoRALinearHook,
     adapt_writer,
+    adapt_writer_closed_loop,
+    adapt_writer_posterior,
+    build_probe_document_graph,
+    load_profile,
+    save_profile,
     split_reference_batch,
 )
 from openwriting.enrollment.material_estimator import (
@@ -114,11 +119,16 @@ __all__ = [
     "DisentanglementLossOutput",
     "DisentanglementLoss",
     "material_posterior_distance",
-    # Constrained TTA
+    # Constrained TTA & personal profiles
     "AdaptationConfig",
     "AdaptationReport",
     "LoRALinearHook",
     "LoRAAdapterGroup",
+    "build_probe_document_graph",
     "split_reference_batch",
     "adapt_writer",
+    "adapt_writer_closed_loop",
+    "adapt_writer_posterior",
+    "save_profile",
+    "load_profile",
 ]

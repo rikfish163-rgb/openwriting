@@ -240,6 +240,7 @@ class VariantSelector(nn.Module):
         temperature: float = 0.85,
         force_canonical: bool = False,
         neatness: Optional[float] = None,
+        cursiveness_scores: Optional[Sequence[Sequence[float]]] = None,
     ) -> Tuple[List[int], torch.Tensor]:
         """Select one variant index per node for a single document (B=1).
 
@@ -251,7 +252,8 @@ class VariantSelector(nn.Module):
             generator: optional seeded torch.Generator for reproducible sampling
             temperature: sampling temperature (> 0); <= 0 uses argmax
             force_canonical: if True (E04 ablation), forces k=0 for all nodes
-            neatness: optional writer regularity index in [0, 1] biasing canonical selection & temperature
+            neatness: optional writer regularity index in [0, 1] matching variant cursiveness
+            cursiveness_scores: optional per-node per-variant geometric cursiveness in [0, 1]
 
         Returns:
             (selected_indices: list[int], logits: Tensor[1, M, K])
@@ -262,11 +264,17 @@ class VariantSelector(nn.Module):
 
         k_max = max(len(v) for v in candidate_variants)
         feats_np = np.zeros((1, m_nodes, k_max, VARIANT_GEOM_FEAT_DIM), dtype=np.float32)
+        curs_np = np.zeros((m_nodes, k_max), dtype=np.float32)
         valid_mask = torch.zeros((1, m_nodes, k_max), dtype=torch.bool, device=node_emb.device)
         for i, v_list in enumerate(candidate_variants):
+            c_row = cursiveness_scores[i] if (cursiveness_scores is not None and i < len(cursiveness_scores)) else None
             for k, proto in enumerate(v_list):
                 feats_np[0, i, k] = extract_variant_geometry_features(proto)
                 valid_mask[0, i, k] = True
+                if c_row is not None and k < len(c_row):
+                    curs_np[i, k] = float(c_row[k])
+                else:
+                    curs_np[i, k] = float(getattr(proto, "cursiveness_score", 0.0))
 
         variant_feats = torch.from_numpy(feats_np).to(device=node_emb.device, dtype=node_emb.dtype)
         logits = self.score_variants(node_emb, state_emb, writer_cond, variant_feats)
@@ -280,10 +288,29 @@ class VariantSelector(nn.Module):
         if neatness is not None:
             n_val = max(0.0, min(1.0, float(neatness)))
             if k_max > 1:
-                canon_bias = torch.zeros((1, k_max), device=sample_logits.device, dtype=sample_logits.dtype)
-                canon_bias[0, 0] = 1.2 * (n_val - 0.5)
-                sample_logits = sample_logits + canon_bias
-            eff_temp = eff_temp * (1.30 - 0.60 * n_val)
+                curs_t = torch.from_numpy(curs_np).to(device=sample_logits.device, dtype=sample_logits.dtype)
+                target_curs = max(0.0, min(0.95, 1.0 - 1.15 * n_val))
+                beta = 4.5
+                sample_logits = sample_logits - beta * (curs_t - target_curs).abs()
+
+                # Hard-mask ultra-cursive clusters when neatness >= 0.45 (always keeping >= 1 valid variant!)
+                if n_val >= 0.45:
+                    v_m = valid_mask[0]
+                    too_cursive = (curs_t > (target_curs + 0.35)) & v_m
+                    # Ensure at least one valid variant survives per node
+                    survives = (v_m & ~too_cursive).any(dim=-1, keepdim=True)
+                    safe_mask = too_cursive & survives
+                    sample_logits = sample_logits.masked_fill(safe_mask, -1e4)
+
+                    # On nodes where ALL variants exceeded the threshold, keep only the least-cursive one
+                    if not bool(survives.all().item()):
+                        curs_valid = curs_t.masked_fill(~v_m, 1e4)
+                        min_idx = curs_valid.argmin(dim=-1, keepdim=True)
+                        is_min = torch.zeros_like(v_m).scatter_(1, min_idx, True)
+                        fallback_mask = (~survives) & (~is_min) & v_m
+                        sample_logits = sample_logits.masked_fill(fallback_mask, -1e4)
+
+            eff_temp = eff_temp * (1.25 - 0.55 * n_val)
 
         if eff_temp <= 1e-4:
             chosen = torch.argmax(sample_logits, dim=-1).tolist()

@@ -133,11 +133,11 @@ class BiometricStyleBridge(nn.Module):
     def _explicit_offsets(
         explicit: Optional[Dict[str, float]],
         ref_tensor: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Convert optional explicit measured biometric dictionary into bounded scalar tensors."""
         z = ref_tensor.new_zeros(())
         if not explicit:
-            return z, z, z, z, z, z
+            return z, z, z, z, z, z, ref_tensor.new_tensor(0.30)
 
         def _get_float(*keys: str) -> Optional[float]:
             for k in keys:
@@ -197,17 +197,21 @@ class BiometricStyleBridge(nn.Module):
             else z
         )
 
-        # 4. Inter-character spacing shift in [-0.08, 0.08] (Enrollment centers spacing_ratio at 0.30)
+        # 4. Inter-character spacing shift in [-0.08, 0.08] & direct target spacing ratio (neutral 0.30)
+        sp_ratio = _get_float("spacing_ratio", "inter_char_spacing_ratio")
         sp_shift = _get_float("spacing_shift")
-        if sp_shift is None:
-            sp_ratio = _get_float("spacing_ratio", "inter_char_spacing_ratio")
-            if sp_ratio is not None:
-                sp_shift = (sp_ratio - 0.30) * 0.16
+        if sp_shift is None and sp_ratio is not None:
+            sp_shift = (sp_ratio - 0.30) * 0.16
         exp_spacing = (
             ref_tensor.new_tensor(max(-0.08, min(0.08, sp_shift * g)))
             if sp_shift is not None
             else z
         )
+        if sp_ratio is not None:
+            clamped_r = max(0.05, min(0.90, sp_ratio))
+            exp_target_sp_ratio = ref_tensor.new_tensor(0.30 + (clamped_r - 0.30) * g)
+        else:
+            exp_target_sp_ratio = ref_tensor.new_tensor(0.30)
 
         # 5. Line baseline slope (dy/dx in mm/mm, + = downward right in +Y down)
         b_slope = _get_float("baseline_slope", "line_baseline_slope")
@@ -230,7 +234,7 @@ class BiometricStyleBridge(nn.Module):
         else:
             exp_neat_logit = z
 
-        return exp_slant, exp_log_aspect, exp_log_scale, exp_spacing, exp_slope, exp_neat_logit
+        return exp_slant, exp_log_aspect, exp_log_scale, exp_spacing, exp_slope, exp_neat_logit, exp_target_sp_ratio
 
     _BIOMETRIC_SLOT_OFFSET = 24
     # Inverts Enrollment's constraint_style[:, 24:32] permutation [2, 1, 6, 3, 4, 7, 0, 5]
@@ -244,7 +248,7 @@ class BiometricStyleBridge(nn.Module):
         cls,
         raw_rhythm: torch.Tensor,
         raw_cstyle: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Differentiably decode calibrated biometric slots from rhythm/constraint_style [:, 24:32].
 
         Activates smoothly via cosine agreement between ``raw_rhythm[:, 24:32]`` and the
@@ -254,7 +258,7 @@ class BiometricStyleBridge(nn.Module):
         off = cls._BIOMETRIC_SLOT_OFFSET
         if raw_rhythm.shape[-1] < off + 8 or raw_cstyle.shape[-1] < off + 8:
             z = raw_rhythm.new_zeros(())
-            return z, z, z, z, z, z
+            return z, z, z, z, z, z, raw_rhythm.new_tensor(0.30)
 
         r_bio = raw_rhythm[0, off : off + 8]  # [8]
         perm = torch.tensor(cls._CSTYLE_TO_RHYTHM_PERM, device=raw_cstyle.device, dtype=torch.long)
@@ -272,10 +276,19 @@ class BiometricStyleBridge(nn.Module):
         slot_log_aspect = s[1].clamp(-0.14, 0.14) * slot_agree
         slot_log_scale = (0.04 * s[5].clamp(-1.5, 1.5)).clamp(-0.06, 0.06) * slot_agree
         slot_spacing = (s[2] * 0.30 * 0.16).clamp(-0.08, 0.08) * slot_agree
+        slot_target_sp_ratio = (0.30 + (s[2] * 0.30).clamp(-0.25, 0.60) * slot_agree).clamp(0.05, 0.90)
         slope_rad = (s[3] * (10.0 * math.pi / 180.0)).clamp(-0.22, 0.22)
         slot_slope = (0.35 * torch.tan(slope_rad)).clamp(-0.015, 0.015) * slot_agree
         slot_neat_logit = (1.5 * s[6]).clamp(-2.0, 2.0) * slot_agree
-        return slot_shear, slot_log_aspect, slot_log_scale, slot_spacing, slot_slope, slot_neat_logit
+        return (
+            slot_shear,
+            slot_log_aspect,
+            slot_log_scale,
+            slot_spacing,
+            slot_slope,
+            slot_neat_logit,
+            slot_target_sp_ratio,
+        )
 
     def forward(
         self,
@@ -290,13 +303,25 @@ class BiometricStyleBridge(nn.Module):
         raw_out = self.net(raw_in)[0]  # [6]
 
         if explicit_biometrics:
-            exp_slant, exp_log_aspect, exp_log_scale, exp_spacing, exp_slope, exp_neat_logit = (
-                self._explicit_offsets(explicit_biometrics, raw_out)
-            )
+            (
+                exp_slant,
+                exp_log_aspect,
+                exp_log_scale,
+                exp_spacing,
+                exp_slope,
+                exp_neat_logit,
+                exp_target_sp_ratio,
+            ) = self._explicit_offsets(explicit_biometrics, raw_out)
         else:
-            exp_slant, exp_log_aspect, exp_log_scale, exp_spacing, exp_slope, exp_neat_logit = (
-                self._calibrated_tensor_slot_offsets(raw_r, raw_c)
-            )
+            (
+                exp_slant,
+                exp_log_aspect,
+                exp_log_scale,
+                exp_spacing,
+                exp_slope,
+                exp_neat_logit,
+                exp_target_sp_ratio,
+            ) = self._calibrated_tensor_slot_offsets(raw_r, raw_c)
 
         slant_rad = (0.18 * conf * torch.tanh(raw_out[0]) + exp_slant).clamp(-0.22, 0.22)
         log_aspect = (0.12 * conf * torch.tanh(raw_out[1]) + exp_log_aspect).clamp(-0.14, 0.14)
@@ -304,6 +329,7 @@ class BiometricStyleBridge(nn.Module):
         spacing_shift = (0.07 * conf * torch.tanh(raw_out[3]) + exp_spacing).clamp(-0.08, 0.08)
         baseline_slope = (0.004 * conf * torch.tanh(raw_out[4]) + exp_slope).clamp(-0.015, 0.015)
         neatness = torch.sigmoid(1.5 * conf * torch.tanh(raw_out[5]) + exp_neat_logit)
+        target_spacing_ratio = (exp_target_sp_ratio + 0.12 * conf * torch.tanh(raw_out[3])).clamp(0.05, 0.90)
 
         return {
             "slant_rad": slant_rad,
@@ -311,6 +337,7 @@ class BiometricStyleBridge(nn.Module):
             "aspect_sy": torch.exp(-0.5 * log_aspect),
             "scale_mult": torch.exp(log_scale),
             "spacing_shift": spacing_shift,
+            "target_spacing_ratio": target_spacing_ratio,
             "baseline_slope": baseline_slope,
             "neatness": neatness,
         }
@@ -555,6 +582,139 @@ class HierarchicalDeformationField(nn.Module):
         stroke_cnt = torch.zeros((uniq_n.shape[0],), device=device, dtype=torch.float32)
         stroke_cnt.index_add_(0, n_idx, torch.ones_like(n_idx, dtype=torch.float32))
         return stroke_cnt[inv_n].clamp_min(1.0)
+
+    @staticmethod
+    def _compute_prose_line_spacing_layout(
+        seg_node_idx: torch.Tensor,
+        node_boxes_mm: torch.Tensor,
+        node_types: torch.Tensor,
+        graph: Optional[DocumentGraph],
+        target_spacing_ratio: torch.Tensor,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[int, float]]:
+        """Transfer user's measured inter-char spacing ratio onto pure-prose LINE layouts safely.
+
+        Expands airy writers' inter-char gaps cleanly within available horizontal slack
+        (strictly enforcing page right margin ``<= 196.0 mm`` and zero effect on table cells,
+        math subtrees, plots, or ``LOCK_BOX`` nodes), plus gentle complementary horizontal fill
+        adjustment when full-width lines are margin-limited.
+
+        Returns `(seg_tx_mm [S], seg_fill_sx [S], node_x_shifts_mm: dict[int, float])`.
+        """
+        n_nodes = int(node_boxes_mm.shape[1])
+        zero_tx = torch.zeros((seg_node_idx.shape[0],), device=device, dtype=dtype)
+        ones_sx = torch.ones((seg_node_idx.shape[0],), device=device, dtype=dtype)
+        if graph is None or seg_node_idx.shape[0] == 0:
+            return zero_tx, ones_sx, {}
+
+        # Determine safe page right margin (<= 196.0 mm for A4)
+        page_right = 196.0
+        for pid in range(graph.num_nodes):
+            if int(graph.node_type[pid]) == int(NodeType.PAGE):
+                pw = float(graph.box_xyxy_mm[pid, 2])
+                if pw > 40.0:
+                    page_right = min(pw - 14.0, 196.0)
+                break
+
+        forbidden_anc = {
+            int(NodeType.TABLE),
+            int(NodeType.CELL),
+            int(NodeType.FORMULA),
+            int(NodeType.FRACTION),
+            int(NodeType.ROOT),
+            int(NodeType.SUPERSCRIPT),
+            int(NodeType.SUBSCRIPT),
+            int(NodeType.MATRIX),
+            int(NodeType.PLOT),
+            int(NodeType.AXIS),
+            int(NodeType.CURVE),
+            int(NodeType.CORRECTION),
+        }
+        boxes_np = node_boxes_mm[0].detach().float().cpu().numpy()
+        present_nodes = sorted(set(seg_node_idx.detach().cpu().tolist()))
+        prose_lines: Dict[int, List[int]] = {}
+        for nid in present_nodes:
+            if nid < 0 or nid >= graph.num_nodes:
+                continue
+            if int(graph.node_type[nid]) != int(NodeType.GLYPH):
+                continue
+            flags = int(graph.constraints[nid])
+            if flags & (
+                int(ConstraintFlag.LOCK_BOX)
+                | int(ConstraintFlag.TEMPLATE_LOCKED)
+                | int(ConstraintFlag.PRESERVE_NUMERIC)
+            ):
+                continue
+            parent_line = -1
+            blocked = False
+            cur = int(graph.parent_id[nid])
+            seen = set()
+            while 0 <= cur < graph.num_nodes and cur not in seen:
+                seen.add(cur)
+                ct = int(graph.node_type[cur])
+                if ct == int(NodeType.LINE) and parent_line < 0:
+                    parent_line = cur
+                if ct in forbidden_anc:
+                    blocked = True
+                    break
+                cur = int(graph.parent_id[cur])
+            if not blocked and parent_line >= 0:
+                prose_lines.setdefault(parent_line, []).append(nid)
+
+        if not prose_lines:
+            return zero_tx, ones_sx, {}
+
+        node_tx = torch.zeros((n_nodes,), device=device, dtype=dtype)
+        node_sx = torch.ones((n_nodes,), device=device, dtype=dtype)
+        node_shifts_dict: Dict[int, float] = {}
+        t_ratio_f = float(target_spacing_ratio.detach().item())
+
+        for line_id, nids in prose_lines.items():
+            if len(nids) < 2:
+                continue
+            nids_sorted = sorted(nids, key=lambda i: (float(boxes_np[i, 0]), i))
+            ws = np.array([max(float(boxes_np[i, 2] - boxes_np[i, 0]), 1.0) for i in nids_sorted], dtype=np.float32)
+            med_w = float(np.median(ws))
+            gaps = np.array(
+                [float(boxes_np[nids_sorted[k + 1], 0] - boxes_np[nids_sorted[k], 2]) for k in range(len(nids_sorted) - 1)],
+                dtype=np.float32,
+            )
+            med_gap = float(np.median(gaps))
+            compiled_ratio = med_gap / max(med_w, 1.0)
+
+            # Differentiable ratio delta relative to neutral 0.30 + compiled layout gap
+            # Only apply meaningful expansion/compression when target diverges from compiled pitch
+            raw_delta_t = (target_spacing_ratio - compiled_ratio).clamp(-0.18, 0.45) * 0.72
+            delta_f = float(raw_delta_t.detach().item())
+            m = len(nids_sorted)
+            rightmost_x1 = float(max(boxes_np[i, 2] for i in nids_sorted))
+            line_right_lim = min(page_right, max(float(boxes_np[line_id, 2]), rightmost_x1))
+            slack_mm = max(0.0, line_right_lim - rightmost_x1 - 0.5)
+
+            if delta_f > 0.01:
+                # Airy writer: expand pitch cleanly inside available slack (<= 196.0 mm!)
+                max_step_mm = slack_mm / float(max(m - 1, 1))
+                desired_step_t = (raw_delta_t * med_w).clamp(0.0, max_step_mm)
+                achieved_ratio = float(desired_step_t.detach().item()) / max(med_w, 1.0)
+                residual_ratio = max(0.0, delta_f - achieved_ratio)
+                # Complementary crisp horizontal fill breathing room when line is margin-limited
+                fill_sx_t = torch.exp(-0.30 * (raw_delta_t - achieved_ratio).clamp(0.0, 0.45)).clamp(0.84, 1.0)
+                for pos_i, nid in enumerate(nids_sorted):
+                    shift_t = float(pos_i) * desired_step_t
+                    node_tx[nid] = shift_t
+                    node_sx[nid] = fill_sx_t
+                    node_shifts_dict[nid] = float(shift_t.detach().item())
+            elif delta_f < -0.02 and med_gap > 0.4:
+                # Tight writer: gently pull glyphs slightly closer without overlapping
+                max_pull_mm = min(0.28 * med_gap, 0.14 * med_w)
+                desired_step_t = (raw_delta_t * med_w).clamp(-max_pull_mm, 0.0)
+                for pos_i, nid in enumerate(nids_sorted):
+                    shift_t = float(pos_i) * desired_step_t
+                    node_tx[nid] = shift_t
+                    node_shifts_dict[nid] = float(shift_t.detach().item())
+
+        return node_tx[seg_node_idx], node_sx[seg_node_idx], node_shifts_dict
 
     @staticmethod
     def _compute_ar1_line_rhythm(
@@ -809,6 +969,16 @@ class HierarchicalDeformationField(nn.Module):
             device=x.device,
             dtype=x.dtype,
         )
+        # Direct user airy/tight prose spacing layout transfer (strictly <= 196.0 mm right margin!)
+        prose_sp_tx, prose_sp_sx, node_x_shifts_mm = self._compute_prose_line_spacing_layout(
+            seg_node_idx=seg_node_idx,
+            node_boxes_mm=node_boxes_mm,
+            node_types=node_types,
+            graph=graph,
+            target_spacing_ratio=bio["target_spacing_ratio"],
+            device=x.device,
+            dtype=x.dtype,
+        )
         glyph_body_damp = body_damp * (~is_mm_space).to(x.dtype) * (~is_dot).to(x.dtype) * damp
         glyph_prose_damp = prose_only_damp * (~is_mm_space).to(x.dtype) * (~is_dot).to(x.dtype) * damp
         n_strokes_seg = self._compute_per_segment_stroke_counts(seg_node_idx, stroke_id, operation).to(x.dtype)
@@ -937,7 +1107,7 @@ class HierarchicalDeformationField(nn.Module):
         # damp rotation/shear/aspect on dots so decimal points stay round & centered on baseline.
         dot_g_damp = torch.where(is_dot, 0.20 * damp, damp)
         # Positive spacing_shift widens inter-char whitespace (slightly narrower fill + outward micro-shift)
-        bio_sp_sx = torch.exp(-0.5 * bio["spacing_shift"] * dot_g_damp)
+        bio_sp_sx = torch.exp(-0.5 * bio["spacing_shift"] * dot_g_damp) * prose_sp_sx
         bio_sx = 1.0 + (bio["scale_mult"] * bio["aspect_sx"] - 1.0) * dot_g_damp
         bio_sy = 1.0 + (bio["scale_mult"] * bio["aspect_sy"] - 1.0) * dot_g_damp
         g_sx = (
@@ -951,7 +1121,11 @@ class HierarchicalDeformationField(nn.Module):
             -0.25, 0.25
         )
         cx_rel = torch.tanh((box_cx - box_cx.mean()) / 25.0)
-        g_tx = (0.035 * torch.tanh(tg_raw[:, 4]) + 0.65 * bio["spacing_shift"] * cx_rel) * box_w * dot_g_damp + ar_space_tx
+        g_tx = (
+            (0.035 * torch.tanh(tg_raw[:, 4]) + 0.65 * bio["spacing_shift"] * cx_rel) * box_w * dot_g_damp
+            + ar_space_tx
+            + prose_sp_tx
+        )
         g_ty = (pol_vec[:, 5] + 0.035 * box_h * torch.tanh(tg_raw[:, 5])) * damp
 
         glyph_center = torch.stack([box_cx, box_cy], dim=-1).unsqueeze(1)  # [S, 1, 2]
@@ -1057,6 +1231,7 @@ class HierarchicalDeformationField(nn.Module):
                 operation=operation,
                 graph=graph,
                 pinned_anchors=pinned_anchors,
+                node_x_shifts_mm=node_x_shifts_mm,
             )
 
         return DeformationOutput(
@@ -1074,13 +1249,24 @@ class HierarchicalDeformationField(nn.Module):
         operation: torch.Tensor,
         graph: DocumentGraph,
         pinned_anchors: Optional[List[Tuple[int, int, Tuple[float, float]]]] = None,
+        node_x_shifts_mm: Optional[Dict[int, float]] = None,
     ) -> torch.Tensor:
-        """Exact geometric projection P_G preserving plot anchors, table cells, and math AST relations."""
+        """Exact geometric projection P_G preserving plot anchors, table cells, margins, and math AST relations."""
         out = bezier_mm.clone()
         device = out.device
         dtype = out.dtype
         seg_nodes_np = seg_node_idx.detach().cpu().numpy()
         ops_np = operation.detach().cpu().numpy()
+        x_shifts = node_x_shifts_mm or {}
+
+        # Determine page right margin ceiling (<= 196.0 mm on A4)
+        page_right_lim = 196.0
+        for pid in range(graph.num_nodes):
+            if int(graph.node_type[pid]) == int(NodeType.PAGE):
+                pw = float(graph.box_xyxy_mm[pid, 2])
+                if pw > 40.0:
+                    page_right_lim = min(pw - 14.0, 196.0)
+                break
 
         # Precompute ancestor CELL boxes for table-cell containment guarantee
         cell_box_by_node: Dict[int, np.ndarray] = {}
@@ -1152,7 +1338,13 @@ class HierarchicalDeformationField(nn.Module):
                     )
                     mx = 0.05 * w if in_math else 0.14 * w
                     my = 0.02 * h if in_math else 0.12 * h
-                    out[idx_t, :, 0] = out[idx_t, :, 0].clamp(x0 - mx, x1 + mx)
+                    dx_s = 0.0 if in_math else float(x_shifts.get(nid, 0.0))
+                    lo_x = max(0.0, x0 + dx_s - mx)
+                    hi_x = min(page_right_lim, x1 + dx_s + mx) if (not in_math and dx_s != 0.0) else (x1 + mx)
+                    if lo_x < hi_x:
+                        out[idx_t, :, 0] = out[idx_t, :, 0].clamp(lo_x, hi_x)
+                    else:
+                        out[idx_t, :, 0] = out[idx_t, :, 0].clamp(x0 - mx, x1 + mx)
                     out[idx_t, :, 1] = out[idx_t, :, 1].clamp(y0 - my, y1 + my)
 
         # 2. Pin exact plot curve / axis / tick anchor coordinates (0.0 tick error!)

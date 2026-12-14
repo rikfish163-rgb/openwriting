@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import inspect
 import io
 import json
 import math
@@ -821,6 +822,59 @@ def _load_state_dict_flexible(
     return f"loaded:{path.name}(missing={len(missing)},unexpected={len(unexpected)})"
 
 
+def _load_motorflow_checkpoint(
+    mfl: MotorFlowModel,
+    ckpt_path: str | Path | None,
+    *,
+    device: torch.device,
+) -> str:
+    """Load Phase 1 or Phase 3 MotorFlow weights (`motorflow_best.pt` / `motorflow_stage_flow.pt`) with `strict=False`."""
+    if ckpt_path is None:
+        return "untrained_init"
+    path = Path(ckpt_path)
+    if path.is_dir():
+        for cand in (
+            "motorflow_best.pt",
+            "motorflow_stage_flow.pt",
+            "motorflow_latest.pt",
+            "best.pt",
+            "latest.pt",
+        ):
+            if (path / cand).is_file():
+                path = path / cand
+                break
+    return _load_state_dict_flexible(
+        mfl,
+        path,
+        device=device,
+        keys=(
+            "model_state_dict",
+            "motorflow_state_dict",
+            "state_dict",
+            "model",
+        ),
+    )
+
+
+def _call_model_generate(
+    model: torch.nn.Module,
+    graph: DocumentGraph,
+    writer: WriterPosterior,
+    *,
+    seed: int,
+    casualness: float = 1.0,
+) -> MotorIR:
+    """Invoke ``model.generate(...)`` forwarding ``casualness`` whenever supported by the route."""
+    kwargs: dict[str, Any] = {"seed": int(seed)}
+    try:
+        params = inspect.signature(model.generate).parameters
+        if "casualness" in params:
+            kwargs["casualness"] = float(casualness)
+    except Exception:
+        pass
+    return model.generate(graph, writer, **kwargs)
+
+
 def _load_motorhybrid_checkpoints(
     mh: MotorHybridModel,
     *,
@@ -1454,7 +1508,7 @@ def run_three_route_race(args: argparse.Namespace) -> dict[str, Any]:
         mfl = MotorFlowModel(MotorFlowConfig.from_preset(preset)).to(device).eval()
         if stroke_bank is not None and hasattr(mfl, "stroke_bank"):
             mfl.stroke_bank = stroke_bank
-        ckpt_status["MotorFlow"] = _load_state_dict_flexible(mfl, args.motorflow_ckpt, device=device)
+        ckpt_status["MotorFlow"] = _load_motorflow_checkpoint(mfl, args.motorflow_ckpt, device=device)
         routes["MotorFlow"] = mfl
 
     if "MotorCode" in selected_routes:
@@ -1621,7 +1675,13 @@ def run_three_route_race(args: argparse.Namespace) -> dict[str, Any]:
                     torch.cuda.reset_peak_memory_stats(device)
                 t0 = time.perf_counter()
                 with torch.no_grad():
-                    ir = model.generate(graph, wp, seed=args.seed + w_idx)
+                    ir = _call_model_generate(
+                        model,
+                        graph,
+                        wp,
+                        seed=args.seed + w_idx,
+                        casualness=float(getattr(args, "casualness", 1.0)),
+                    )
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 if device.type == "cuda":
                     peak_vram_mb = max(
@@ -1654,7 +1714,13 @@ def run_three_route_race(args: argparse.Namespace) -> dict[str, Any]:
                 # Determinism check on first writer & first budget
                 if w_idx == 0 and budget == gen_budgets[0]:
                     with torch.no_grad():
-                        ir_rep = model.generate(graph, wp, seed=args.seed + w_idx)
+                        ir_rep = _call_model_generate(
+                            model,
+                            graph,
+                            wp,
+                            seed=args.seed + w_idx,
+                            casualness=float(getattr(args, "casualness", 1.0)),
+                        )
                     det_all = bool(
                         np.allclose(ir.bezier_mm, ir_rep.bezier_mm, atol=1e-5)
                         and np.array_equal(ir.operation, ir_rep.operation)
@@ -1861,6 +1927,7 @@ def run_three_route_race(args: argparse.Namespace) -> dict[str, Any]:
         "graph_name": graph_name,
         "device": str(device),
         "dpi": dpi,
+        "casualness": float(getattr(args, "casualness", 1.0)),
         "num_writers": num_writers,
         "enrollment_source_provenance": enroll_source_prov,
         "char_budgets": enroll_budgets,
@@ -2058,6 +2125,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--real-writer-dir", type=str, default=None, help="Optional directory of real unseen-writer reference photos.")
     p.add_argument("--num-writers", type=int, default=4)
     p.add_argument("--dpi", type=int, default=150)
+    p.add_argument("--casualness", type=float, default=1.0, help="Human casualness dial forwarded to routes supporting casualness (MotorFlow/MotorField/MotorHybrid).")
     p.add_argument("--ocr-backend", choices=("auto", "rapidocr", "cnocr", "paddleocr", "none"), default="auto")
     p.add_argument(
         "--real-ocr-ref-dir",

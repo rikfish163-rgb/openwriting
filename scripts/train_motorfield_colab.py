@@ -281,9 +281,9 @@ class OnlineWriterEncoder(nn.Module):
         num_sum = prior_prec * self.prior_gesture_mean[0]
         ev_cnt = torch.zeros((NUM_GESTURE_FAMILIES,), device=device, dtype=h.dtype)
 
-        prec_sum.index_add_(0, gfs, seg_prec)
-        num_sum.index_add_(0, gfs, seg_prec * seg_g_mean)
-        ev_cnt.index_add_(0, gfs, torch.ones_like(gfs, dtype=h.dtype))
+        prec_sum.index_add_(0, gfs, seg_prec.to(prec_sum.dtype))
+        num_sum.index_add_(0, gfs, (seg_prec * seg_g_mean).to(num_sum.dtype))
+        ev_cnt.index_add_(0, gfs, torch.ones_like(gfs, dtype=ev_cnt.dtype))
 
         post_mean = (num_sum / prec_sum.clamp_min(1e-4)).unsqueeze(0)  # [1, 96, 32]
         post_logvar = (-torch.log(prec_sum.clamp_min(1e-4))).clamp(-4.0, 2.0).unsqueeze(0)
@@ -815,20 +815,21 @@ def build_reference_batch_from_motor_irs(
     if total_p == 0:
         return None
 
-    rgb_t = torch.cat(rgb_parts, dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
-    hw_t = torch.cat(hw_parts, dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
-    skel_t = torch.cat(skel_parts, dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
-    occ_t = torch.zeros_like(hw_t)
-    valid_t = torch.ones((1, total_p), device=device, dtype=torch.bool)
-    box_t = torch.cat(box_parts, dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
-    lid_t = torch.cat(lid_parts, dim=0).unsqueeze(0).to(device=device, dtype=torch.int32)
-    cid_t = torch.full((1, total_p), -1, device=device, dtype=torch.int32)
-    cconf_t = torch.zeros((1, total_p), device=device, dtype=torch.float32)
-    n_lines = len(lf_list)
-    lf_t = torch.stack(lf_list, dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
-    if lf_t.shape[-1] != LINE_FEATURE_DIM:
-        lf_t = F.pad(lf_t, (0, max(0, LINE_FEATURE_DIM - lf_t.shape[-1])))[..., :LINE_FEATURE_DIM]
-    lvalid_t = torch.ones((1, n_lines), device=device, dtype=torch.bool)
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        rgb_t = torch.cat([t.float() for t in rgb_parts], dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
+        hw_t = torch.cat([t.float() for t in hw_parts], dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
+        skel_t = torch.cat([t.float() for t in skel_parts], dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
+        occ_t = torch.zeros_like(hw_t)
+        valid_t = torch.ones((1, total_p), device=device, dtype=torch.bool)
+        box_t = torch.cat(box_parts, dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
+        lid_t = torch.cat(lid_parts, dim=0).unsqueeze(0).to(device=device, dtype=torch.int32)
+        cid_t = torch.full((1, total_p), -1, device=device, dtype=torch.int32)
+        cconf_t = torch.zeros((1, total_p), device=device, dtype=torch.float32)
+        n_lines = len(lf_list)
+        lf_t = torch.stack(lf_list, dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
+        if lf_t.shape[-1] != LINE_FEATURE_DIM:
+            lf_t = F.pad(lf_t, (0, max(0, LINE_FEATURE_DIM - lf_t.shape[-1])))[..., :LINE_FEATURE_DIM]
+        lvalid_t = torch.ones((1, n_lines), device=device, dtype=torch.bool)
 
     return ReferenceBatch(
         rgb=rgb_t,
@@ -1519,6 +1520,208 @@ def render_pred_line_strip_r0(
         return r0_out.coverage.clamp(0.0, 1.0).unsqueeze(0).unsqueeze(0)
 
 
+def build_differentiable_pred_reference_batch(
+    bezier_mm: torch.Tensor,
+    pressure: torch.Tensor,
+    operation: torch.Tensor,
+    node_id: torch.Tensor,
+    *,
+    graph: Optional[DocumentGraph] = None,
+    max_patches: int = 6,
+    samples_per_segment: int = 8,
+) -> Optional[ReferenceBatch]:
+    """Differentiably render predicted glyph crops into a Contract v1.0 ``ReferenceBatch``.
+
+    Used for leak-free Phase 3 cycle-style consistency: renders up to ``max_patches``
+    predicted glyph crops via Tier-R0 in FP32 with full autograd connectivity into
+    ``bezier_mm`` and ``pressure`` so the strictly frozen ``EnrollmentPipeline.reference_encoder``
+    can match predicted writer embeddings back to the reference writer embedding.
+    """
+    from openwriting.enrollment.preprocess import LINE_FEATURE_DIM, PATCH_SIZE, compute_soft_skeleton
+    from openwriting.renderer.r0_coverage import render_r0_tile
+
+    is_ink = (operation != int(Operation.LIFT)) & (operation != int(Operation.AIR_MOVE))
+    if not bool(is_ink.any().item()):
+        return None
+
+    nid_np = node_id.detach().cpu().numpy()
+    ink_indices = np.flatnonzero(is_ink.detach().cpu().numpy()).tolist()
+    if not ink_indices:
+        return None
+
+    # Group contact segments by glyph node_id; if multi-line graph, pick the richest prose LINE
+    by_line_node: Dict[int, Dict[int, List[int]]] = {}
+    fallback_by_node: Dict[int, List[int]] = {}
+    for s_i in ink_indices:
+        nid = int(nid_np[s_i])
+        if graph is not None and 0 <= nid < graph.num_nodes:
+            if int(graph.node_type[nid]) != int(NodeType.GLYPH):
+                continue
+            pid = int(graph.parent_id[nid])
+            if 0 <= pid < graph.num_nodes and int(graph.node_type[pid]) == int(NodeType.LINE):
+                by_line_node.setdefault(pid, {}).setdefault(nid, []).append(s_i)
+            fallback_by_node.setdefault(nid, []).append(s_i)
+        else:
+            fallback_by_node.setdefault(nid, []).append(s_i)
+
+    if by_line_node:
+        chosen_by_node = max(by_line_node.values(), key=len)
+    else:
+        chosen_by_node = fallback_by_node
+    if not chosen_by_node:
+        return None
+
+    device = bezier_mm.device
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        bez_f = bezier_mm.float()
+        press_f = pressure.float()
+
+        # Order glyph groups left-to-right and subsample evenly to at most max_patches
+        groups: List[Tuple[float, List[int]]] = []
+        with torch.no_grad():
+            for segs in chosen_by_node.values():
+                idx_t = torch.tensor(segs, device=device, dtype=torch.long)
+                mean_x = float(bez_f[idx_t, :, 0].mean().item())
+                groups.append((mean_x, segs))
+        groups.sort(key=lambda item: item[0])
+        cap = max(1, int(max_patches))
+        if len(groups) > cap:
+            pick = np.linspace(0, len(groups) - 1, cap, dtype=np.int64)
+            groups = [groups[int(k)] for k in pick]
+
+        all_sel = [s for _, segs in groups for s in segs]
+        all_idx_t = torch.tensor(all_sel, device=device, dtype=torch.long)
+        with torch.no_grad():
+            line_x0 = float(bez_f[all_idx_t, :, 0].min().item())
+            line_y0 = float(bez_f[all_idx_t, :, 1].min().item())
+        px_per_mm = 6.0
+
+        hw_list: List[torch.Tensor] = []
+        rgb_list: List[torch.Tensor] = []
+        box_list: List[torch.Tensor] = []
+
+        for _, segs in groups:
+            idx_t = torch.tensor(segs, device=device, dtype=torch.long)
+            bez_g = bez_f[idx_t]
+            press_g = press_f[idx_t]
+            op_g = operation[idx_t]
+
+            # Differentiable virtual line pixel bounding box so box_geometry & biometrics backprop
+            pts_x = bez_g[..., 0].reshape(-1)
+            pts_y = bez_g[..., 1].reshape(-1)
+            gx0_t = pts_x.min()
+            gx1_t = pts_x.max()
+            gy0_t = pts_y.min()
+            gy1_t = pts_y.max()
+
+            with torch.no_grad():
+                gx0 = float(gx0_t.item())
+                gx1 = float(gx1_t.item())
+                gy0 = float(gy0_t.item())
+                gy1 = float(gy1_t.item())
+                bw = max(gx1 - gx0, 0.8)
+                bh = max(gy1 - gy0, 0.8)
+                cx = 0.5 * (gx0 + gx1)
+                cy = 0.5 * (gy0 + gy1)
+                side_mm = max(bw, bh) * 1.18
+                origin_mm = (cx - 0.5 * side_mm, cy - 0.5 * side_mm)
+                dpi = float(PATCH_SIZE) * 25.4 / max(side_mm, 0.5)
+                width_mm = max(0.28, min(0.55, 0.048 * side_mm))
+
+            r0_out = render_r0_tile(
+                bezier_mm=bez_g,
+                pressure=press_g,
+                width_mm=width_mm,
+                operation=op_g,
+                tile_origin_mm=origin_mm,
+                tile_size_px=(PATCH_SIZE, PATCH_SIZE),
+                dpi=dpi,
+                samples_per_segment=samples_per_segment,
+                chunk_size=256,
+            )
+            hw_list.append(r0_out.coverage.clamp(0.0, 1.0).unsqueeze(0))
+            rgb_list.append(r0_out.rgb_linear.clamp(0.0, 1.0))
+
+            bx1 = (gx0_t - line_x0) * px_per_mm + 4.0
+            by1 = (gy0_t - line_y0) * px_per_mm + 4.0
+            bx2 = torch.maximum((gx1_t - line_x0) * px_per_mm + 4.0, bx1 + 2.0)
+            by2 = torch.maximum((gy1_t - line_y0) * px_per_mm + 4.0, by1 + 2.0)
+            box_list.append(torch.stack([bx1, by1, bx2, by2], dim=0))
+
+        if not hw_list:
+            return None
+
+        n_p = len(hw_list)
+        hw_t = torch.stack(hw_list, dim=0).unsqueeze(0)  # [1, P, 1, 96, 96]
+        rgb_t = torch.stack(rgb_list, dim=0).unsqueeze(0)  # [1, P, 3, 96, 96]
+        skel_t = compute_soft_skeleton(hw_t)  # [1, P, 1, 96, 96]
+        occ_t = torch.zeros_like(hw_t)
+        valid_t = torch.ones((1, n_p), device=device, dtype=torch.bool)
+        box_t = torch.stack(box_list, dim=0).unsqueeze(0)  # [1, P, 4]
+        lid_t = torch.zeros((1, n_p), device=device, dtype=torch.int32)
+        cid_t = torch.full((1, n_p), -1, device=device, dtype=torch.int32)
+        cconf_t = torch.zeros((1, n_p), device=device, dtype=torch.float32)
+        lf_t = torch.zeros((1, 1, LINE_FEATURE_DIM), device=device, dtype=torch.float32)
+        # Keep line_valid=False so ReferenceEncoder pools strictly over differentiable patch tokens
+        lvalid_t = torch.zeros((1, 1), device=device, dtype=torch.bool)
+
+        return ReferenceBatch(
+            rgb=rgb_t,
+            handwriting=hw_t,
+            occlusion=occ_t,
+            valid=valid_t,
+            box_xyxy=box_t,
+            line_id=lid_t,
+            content_id=cid_t,
+            content_conf=cconf_t,
+            skeleton=skel_t,
+            line_features=lf_t,
+            line_valid=lvalid_t,
+        )
+
+
+def compute_cycle_style_loss(
+    enrollment_pipe: nn.Module,
+    pred_rb: ReferenceBatch,
+    wp_ref: WriterPosterior,
+) -> Tuple[torch.Tensor, float]:
+    """Leak-free differentiable cycle-style loss via strictly frozen ``EnrollmentPipeline.reference_encoder``.
+
+    Matches predicted glyph crops' re-encoded ``WriterPosterior`` against the reference
+    writer's detached posterior (global cosine + global mean + active gesture families +
+    calibrated biometric tail ``rhythm[:, 24:32]``). Never touches ``WriterVerifier``.
+    """
+    device = wp_ref.global_mean.device
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        wp_pred = enrollment_pipe.reference_encoder(pred_rb)
+        g_pred = wp_pred.global_mean.float()
+        g_ref = wp_ref.global_mean.detach().float()
+        cos_sim = F.cosine_similarity(g_pred, g_ref, dim=-1).mean()
+        l_cos = 1.0 - cos_sim
+        l_mu = F.smooth_l1_loss(g_pred, g_ref, beta=0.5)
+
+        ev_ref = wp_ref.gesture_evidence.detach().float()
+        ev_mask = (ev_ref > 0.05).float()  # [B, 96]
+        if float(ev_mask.sum().item()) > 0.0:
+            gest_diff = F.smooth_l1_loss(
+                wp_pred.gesture_mean.float(),
+                wp_ref.gesture_mean.detach().float(),
+                beta=0.5,
+                reduction="none",
+            ).mean(dim=-1)  # [B, 96]
+            l_gest = (gest_diff * ev_mask).sum() / ev_mask.sum().clamp_min(1.0)
+        else:
+            l_gest = torch.zeros((), device=device, dtype=torch.float32)
+
+        l_bio = F.smooth_l1_loss(
+            wp_pred.rhythm[:, 24:32].float(),
+            wp_ref.rhythm[:, 24:32].detach().float(),
+            beta=0.25,
+        )
+        l_cycle = 0.55 * l_cos + 0.15 * l_mu + 0.15 * l_gest + 0.15 * l_bio
+        return l_cycle, float(cos_sim.detach().item())
+
+
 def _compute_line_rhythm_stats(graph: DocumentGraph, motor_ir: MotorIR) -> Tuple[float, float]:
     """Compute `(char_height_cv, spacing_cv)` across prose line glyphs of a generated MotorIR."""
     line_glyphs: Dict[int, List[Tuple[float, float, float, float]]] = {}
@@ -1572,12 +1775,13 @@ def evaluate_motorfield(
     ref_cache: Optional[ReferenceTileCache] = None,
     ref_render_mode: str = "r0",
     max_ref_patches: int = 16,
+    max_cycle_patches: int = 6,
     casualness_loss_weight: float = 0.35,
     ablation_canonical_only: bool = False,
     max_eval_samples: int = 32,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Evaluate validation loss, Chamfer, style, casualness, P_human, height/spacing CV, D_repeat, and 9/9 gate."""
+    """Evaluate validation loss, Chamfer, style, cycle-style, casualness, P_human, rhythm CVs, D_repeat, & 9/9 gate."""
     model.eval()
     writer_encoder.eval()
     if enrollment_pipe is not None:
@@ -1609,8 +1813,12 @@ def evaluate_motorfield(
         return wp_o
 
     losses, chamfers, geoms, times, var_accs, bounds, styles, casuals, p_humans = [], [], [], [], [], [], [], [], []
+    cycle_losses, cycle_cosines = [], []
     for idx, rec in enumerate(val_records[:max_eval_samples]):
         wp = _eval_encode(rec)
+        need_pg = (human_critic is not None) or (
+            enrollment_pipe is not None and rec.writer_id is not None and float(wp.quality.detach().mean().item()) > 0.05
+        )
         out = model.compute_variant_loss(
             rec.graph,
             wp,
@@ -1618,7 +1826,7 @@ def evaluate_motorfield(
             seed=seed + idx,
             ablation_canonical_only=ablation_canonical_only,
             lambda_casualness=casualness_loss_weight,
-            return_pred_geometry=(human_critic is not None),
+            return_pred_geometry=need_pg,
         )
         losses.append(float(out["loss"].item()))
         chamfers.append(float(out["l_chamfer"].item()))
@@ -1636,6 +1844,25 @@ def evaluate_motorfield(
             if strip is not None:
                 c_out = human_critic(strip)
                 p_humans.append(float(c_out["prob_human"].mean().item()))
+        if (
+            enrollment_pipe is not None
+            and rec.writer_id is not None
+            and float(wp.quality.detach().mean().item()) > 0.05
+            and out.get("_pred_geometry") is not None
+        ):
+            pg = out["_pred_geometry"]
+            pred_rb = build_differentiable_pred_reference_batch(
+                pg["bezier_mm"],
+                pg["pressure"],
+                pg["operation"],
+                pg["node_id"],
+                graph=rec.graph,
+                max_patches=max_cycle_patches,
+            )
+            if pred_rb is not None:
+                l_cyc, cyc_cos = compute_cycle_style_loss(enrollment_pipe, pred_rb, wp)
+                cycle_losses.append(float(l_cyc.item()))
+                cycle_cosines.append(float(cyc_cos))
 
     # Vertical-slice & full-page physics lab report Contract v1.0 9/9 validation + U2 boundary stats
     report_graph = compile_physics_lab_report()
@@ -1714,6 +1941,8 @@ def evaluate_motorfield(
         "val_l_time": float(np.mean(times)) if times else 0.0,
         "val_l_boundary": float(np.mean(bounds)) if bounds else 0.0,
         "val_l_style": float(np.mean(styles)) if styles else 0.0,
+        "val_l_cycle_style": float(np.mean(cycle_losses)) if cycle_losses else 0.0,
+        "val_cycle_cos": float(np.mean(cycle_cosines)) if cycle_cosines else 0.0,
         "val_l_casualness": float(np.mean(casuals)) if casuals else 0.0,
         "val_p_human": float(np.mean(p_humans)) if p_humans else 0.0,
         "val_height_cv": val_height_cv,
@@ -1899,7 +2128,11 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     human_loss_weight = float(getattr(args, "human_loss_weight", 0.80))
     human_critic_warmup = max(0, int(getattr(args, "human_critic_warmup_steps", 200)))
     casualness_loss_weight = float(getattr(args, "casualness_loss_weight", 0.35))
-    freeze_enr_steps = max(0, int(getattr(args, "freeze_enrollment_steps", 300)))
+    cycle_style_weight = max(0.0, float(getattr(args, "cycle_style_weight", 0.40)))
+    cycle_style_warmup = max(0, int(getattr(args, "cycle_style_warmup_steps", 100)))
+    max_cycle_patches = max(1, int(getattr(args, "max_cycle_patches", 6)))
+    freeze_enr_steps = int(getattr(args, "freeze_enrollment_steps", -1))
+    allow_unfreeze_enr = bool(getattr(args, "unfreeze_enrollment", False)) and (freeze_enr_steps >= 0)
     enr_lr_scale = max(1e-4, float(getattr(args, "unfreeze_enrollment_lr_scale", 0.1)))
     ref_render_mode = str(getattr(args, "ref_render_mode", "r0"))
     max_ref_patches = int(getattr(args, "max_ref_patches", 16))
@@ -1907,13 +2140,22 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     style_loss_weight = float(getattr(args, "style_loss_weight", 0.20))
 
     if enrollment_pipe is not None:
-        _set_enrollment_frozen(enrollment_pipe, frozen=(freeze_enr_steps > 0))
-        optimizer = _build_adamw(
-            [model],
-            lr=args.lr,
-            weight_decay=args.weight_decay,
-            extra_module_lrs=[(enrollment_pipe.reference_encoder, args.lr * enr_lr_scale)],
-        )
+        init_frozen = (not allow_unfreeze_enr) or (freeze_enr_steps > 0)
+        _set_enrollment_frozen(enrollment_pipe, frozen=init_frozen)
+        if allow_unfreeze_enr:
+            optimizer = _build_adamw(
+                [model],
+                lr=args.lr,
+                weight_decay=args.weight_decay,
+                extra_module_lrs=[(enrollment_pipe.reference_encoder, args.lr * enr_lr_scale)],
+            )
+        else:
+            # Phase 3 default: keep EnrollmentPipeline strictly out of optimizer (zero weight-decay/E02 drift!)
+            optimizer = _build_adamw([model], lr=args.lr, weight_decay=args.weight_decay)
+            print(
+                "[MotorField] EnrollmentPipeline strictly FROZEN (0 optimizer params; protects sharp E02 logvar)",
+                flush=True,
+            )
     else:
         optimizer = _build_adamw([model, writer_encoder], lr=args.lr, weight_decay=args.weight_decay)
     scheduler = _build_cosine_lr(optimizer, warmup_steps=args.warmup_steps, max_steps=args.max_steps)
@@ -1985,7 +2227,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     while step < target_steps:
         model.train()
         writer_encoder.train()
-        enr_frozen = step < freeze_enr_steps
+        enr_frozen = (not allow_unfreeze_enr) or (step < freeze_enr_steps)
         if enrollment_pipe is not None:
             _set_enrollment_frozen(enrollment_pipe, frozen=enr_frozen)
             if not enr_frozen and not announced_unfreeze:
@@ -2003,6 +2245,9 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         accum_time = 0.0
         accum_bound = 0.0
         accum_style = 0.0
+        accum_cycle = 0.0
+        accum_cycle_cos = 0.0
+        n_cycle_evals = 0
         accum_casual = 0.0
         accum_human = 0.0
         accum_p_human = 0.0
@@ -2014,6 +2259,12 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             else 1.0
         )
         eff_human_w = human_loss_weight * critic_ramp if human_critic is not None else 0.0
+        cycle_ramp = (
+            min(1.0, float(step + 1) / float(cycle_style_warmup))
+            if cycle_style_warmup > 0
+            else 1.0
+        )
+        eff_cycle_w = cycle_style_weight * cycle_ramp if enrollment_pipe is not None else 0.0
 
         for micro in range(grad_accum):
             rec_idx = (step * grad_accum + micro) % len(train_recs)
@@ -2021,6 +2272,13 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             rec = train_recs[rec_idx]
             drop_ev = rng.random() < 0.10
             kl_scale = enr_kl_weight if enrollment_pipe is not None else 1e-3
+            want_cycle = (
+                enrollment_pipe is not None
+                and eff_cycle_w > 0.0
+                and not drop_ev
+                and rec.writer_id is not None
+            )
+            need_pred_geom = (human_critic is not None and eff_human_w > 0.0) or want_cycle
 
             if use_bf16:
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
@@ -2033,7 +2291,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                         ablation_canonical_only=args.ablation_canonical_only,
                         lambda_style=style_loss_weight,
                         lambda_casualness=casualness_loss_weight,
-                        return_pred_geometry=(human_critic is not None and eff_human_w > 0.0),
+                        return_pred_geometry=need_pred_geom,
                     )
                     base_micro = loss_dict["loss"] + kl_scale * kl_w
             else:
@@ -2046,9 +2304,32 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                     ablation_canonical_only=args.ablation_canonical_only,
                     lambda_style=style_loss_weight,
                     lambda_casualness=casualness_loss_weight,
-                    return_pred_geometry=(human_critic is not None and eff_human_w > 0.0),
+                    return_pred_geometry=need_pred_geom,
                 )
                 base_micro = loss_dict["loss"] + kl_scale * kl_w
+
+            # Phase 3: Leak-free differentiable cycle-style loss through strictly frozen EnrollmentPipeline
+            l_cycle_val = 0.0
+            if (
+                want_cycle
+                and loss_dict.get("_pred_geometry") is not None
+                and float(wp.quality.detach().mean().item()) > 0.05
+            ):
+                pg = loss_dict["_pred_geometry"]
+                pred_rb = build_differentiable_pred_reference_batch(
+                    pg["bezier_mm"],
+                    pg["pressure"],
+                    pg["operation"],
+                    pg["node_id"],
+                    graph=rec.graph,
+                    max_patches=max_cycle_patches,
+                )
+                if pred_rb is not None:
+                    l_cycle, cyc_cos = compute_cycle_style_loss(enrollment_pipe, pred_rb, wp)
+                    base_micro = base_micro + eff_cycle_w * l_cycle
+                    l_cycle_val = float(l_cycle.detach().item())
+                    accum_cycle_cos += float(cyc_cos)
+                    n_cycle_evals += 1
 
             # High-weight differentiable Human-vs-AI authenticity guidance through GPU Tier-R0 strips
             l_human_val = 0.0
@@ -2088,6 +2369,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             accum_time += float(loss_dict["l_time"].item()) / float(grad_accum)
             accum_bound += float(loss_dict.get("l_boundary", torch.tensor(0.0)).item()) / float(grad_accum)
             accum_style += float(loss_dict.get("l_style", torch.tensor(0.0)).item()) / float(grad_accum)
+            accum_cycle += l_cycle_val / float(grad_accum)
             accum_casual += float(loss_dict.get("l_casualness", torch.tensor(0.0)).item()) / float(grad_accum)
             accum_human += l_human_val / float(grad_accum)
 
@@ -2109,6 +2391,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         elapsed = max(time.monotonic() - t_start, 1e-6)
         enr_lr = float(optimizer.param_groups[-1]["lr"]) if (enrollment_pipe is not None and not enr_frozen) else 0.0
         mean_p_human = accum_p_human / float(n_human_evals) if n_human_evals > 0 else 0.0
+        mean_cycle_cos = accum_cycle_cos / float(n_cycle_evals) if n_cycle_evals > 0 else 0.0
         row = {
             "step": float(step),
             "loss": accum_loss,
@@ -2117,6 +2400,8 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             "l_time": accum_time,
             "l_boundary": accum_bound,
             "l_style": accum_style,
+            "l_cycle_style": accum_cycle,
+            "cycle_cos": mean_cycle_cos,
             "l_casualness": accum_casual,
             "l_human": accum_human,
             "p_human": mean_p_human,
@@ -2132,12 +2417,20 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         if step % max(1, args.log_every) == 0 or step == target_steps:
             enr_tag = ""
             if enrollment_pipe is not None:
-                enr_tag = f" enr={'frozen' if enr_frozen else f'unfrozen({enr_lr:.1e})'}"
+                if not allow_unfreeze_enr:
+                    enr_tag = " enr=frozen(strict)"
+                else:
+                    enr_tag = f" enr={'frozen' if enr_frozen else f'unfrozen({enr_lr:.1e})'}"
+            cyc_tag = (
+                f" cyc={accum_cycle:.4f}(cos={mean_cycle_cos:.3f})"
+                if (enrollment_pipe is not None and cycle_style_weight > 0.0)
+                else ""
+            )
             hum_tag = f" hum={accum_human:.4f}(P={mean_p_human:.3f})" if human_critic is not None else ""
             print(
                 f"[MotorField:{args.preset}{':E04-canon' if args.ablation_canonical_only else ''}] "
                 f"step={step}/{target_steps} loss={accum_loss:.4f} chamfer={accum_chamfer:.4f} "
-                f"style={accum_style:.4f} cas={accum_casual:.4f}{hum_tag} var={accum_variant:.4f} "
+                f"style={accum_style:.4f}{cyc_tag} cas={accum_casual:.4f}{hum_tag} var={accum_variant:.4f} "
                 f"bound={accum_bound:.4f} time={accum_time:.4f} lr={row['lr']:.2e}{enr_tag} vram={peak_vram_mb:.1f}MB",
                 flush=True,
             )
@@ -2160,6 +2453,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                 ref_cache=ref_cache,
                 ref_render_mode=ref_render_mode,
                 max_ref_patches=max_ref_patches,
+                max_cycle_patches=max_cycle_patches,
                 casualness_loss_weight=casualness_loss_weight,
                 ablation_canonical_only=args.ablation_canonical_only,
                 max_eval_samples=args.max_eval_samples,
@@ -2168,6 +2462,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             print(
                 f"[MotorField:EVAL] step={step} val_loss={eval_res['val_loss']:.4f} "
                 f"val_chamfer={eval_res['val_l_chamfer']:.4f} val_style={eval_res['val_l_style']:.4f} "
+                f"val_cyc={eval_res['val_l_cycle_style']:.4f}(cos={eval_res['val_cycle_cos']:.3f}) "
                 f"val_cas={eval_res['val_l_casualness']:.4f} val_p_human={eval_res['val_p_human']:.3f} "
                 f"h_cv={eval_res['val_height_cv']:.3f} s_cv={eval_res['val_spacing_cv']:.3f} "
                 f"val_bound={eval_res['val_l_boundary']:.4f} var_acc={eval_res['val_variant_acc']:.3f} "
@@ -2181,7 +2476,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                     output_dir / "best.pt",
                     model=model,
                     writer_encoder=writer_encoder,
-                    enrollment_pipe=enrollment_pipe,
+                    enrollment_pipe=enrollment_pipe if allow_unfreeze_enr else None,
                     optimizer=optimizer,
                     scheduler=scheduler,
                     step=step,
@@ -2189,7 +2484,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                     best_val_loss=best_val_loss,
                     args_dict=vars(args),
                 )
-                if enrollment_pipe is not None:
+                if enrollment_pipe is not None and allow_unfreeze_enr:
                     _save_standalone_enrollment_checkpoint(
                         output_dir / "enrollment_best.pt",
                         enrollment_pipe,
@@ -2201,7 +2496,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                 output_dir / "latest.pt",
                 model=model,
                 writer_encoder=writer_encoder,
-                enrollment_pipe=enrollment_pipe,
+                enrollment_pipe=enrollment_pipe if allow_unfreeze_enr else None,
                 optimizer=optimizer,
                 scheduler=scheduler,
                 step=step,
@@ -2221,6 +2516,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         ref_cache=ref_cache,
         ref_render_mode=ref_render_mode,
         max_ref_patches=max_ref_patches,
+        max_cycle_patches=max_cycle_patches,
         casualness_loss_weight=casualness_loss_weight,
         ablation_canonical_only=args.ablation_canonical_only,
         max_eval_samples=args.max_eval_samples,
@@ -2233,12 +2529,14 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         "stroke_bank_stats": stroke_bank.stats(),
         "ablation_canonical_only": bool(args.ablation_canonical_only),
         "enrollment_joint_training": bool(enrollment_pipe is not None),
+        "enrollment_strictly_frozen": bool(enrollment_pipe is not None and not allow_unfreeze_enr),
+        "cycle_style_weight": cycle_style_weight if enrollment_pipe is not None else 0.0,
         "human_critic_enabled": bool(human_critic is not None),
         "human_loss_weight": human_loss_weight if human_critic is not None else 0.0,
         "casualness_loss_weight": casualness_loss_weight,
         "enrollment_preset": getattr(enrollment_pipe, "preset", None) if enrollment_pipe is not None else None,
         "freeze_enrollment_steps": freeze_enr_steps if enrollment_pipe is not None else None,
-        "unfreeze_enrollment_lr_scale": enr_lr_scale if enrollment_pipe is not None else None,
+        "unfreeze_enrollment_lr_scale": enr_lr_scale if (enrollment_pipe is not None and allow_unfreeze_enr) else None,
         "ref_render_mode": ref_render_mode if enrollment_pipe is not None else None,
         "train_records": len(train_recs),
         "val_records": len(val_recs),
@@ -2304,13 +2602,13 @@ def run_smoke_test(args: argparse.Namespace) -> Dict[str, Any]:
         sum_canon = run_training(a_canon)
         assert sum_canon["eval"]["vertical_slice_passed"], f"E04 canonical smoke failed 9/9 invariants: {sum_canon['eval']}"
 
-        # 3. Phase 2 End-to-End Enrollment + Human-vs-AI Critic Joint Training + Warm-Start
+        # 3. Phase 3 Strictly Frozen Enrollment + Leak-Free Cycle-Style Loss + Human-vs-AI Critic + Warm-Start
         from openwriting.enrollment.pipeline import EnrollmentPipeline
         from openwriting.verification.human_critic import HumanVsAICritic
 
         enr_init_path = tmp_dir / "enrollment_init.pt"
         enr_init = EnrollmentPipeline(preset="tiny", device="cpu")
-        enr_init_head_before = enr_init.reference_encoder.rhythm_head[1].weight.detach().clone()
+        enr_logvar_before = enr_init.motor_dictionary.prior_global_logvar.detach().clone()
         torch.save(
             {"preset": "tiny", "model_state_dict": enr_init.state_dict()},
             enr_init_path,
@@ -2325,8 +2623,11 @@ def run_smoke_test(args: argparse.Namespace) -> Dict[str, Any]:
         a_joint.init_from = str(run_full_dir / "best.pt")
         a_joint.enrollment_ckpt = str(enr_init_path)
         a_joint.enrollment_preset = "auto"
-        a_joint.freeze_enrollment_steps = 1
-        a_joint.unfreeze_enrollment_lr_scale = 0.1
+        a_joint.freeze_enrollment_steps = -1
+        a_joint.unfreeze_enrollment = False
+        a_joint.cycle_style_weight = 0.40
+        a_joint.cycle_style_warmup_steps = 1
+        a_joint.max_cycle_patches = 4
         a_joint.human_critic_ckpt = str(hc_init_path)
         a_joint.human_loss_weight = 0.80
         a_joint.human_critic_warmup_steps = 1
@@ -2339,15 +2640,19 @@ def run_smoke_test(args: argparse.Namespace) -> Dict[str, Any]:
         a_joint.checkpoint_every = 2
         sum_joint = run_training(a_joint)
         assert sum_joint["enrollment_joint_training"] is True
+        assert sum_joint["enrollment_strictly_frozen"] is True
         assert sum_joint["human_critic_enabled"] is True
         assert sum_joint["eval"]["val_p_human"] > 0.0
-        assert sum_joint["eval"]["vertical_slice_passed"], f"Joint smoke failed 9/9 invariants: {sum_joint['eval']}"
-        assert sum_joint["eval"]["full_report_passed"], f"Joint full report failed 9/9 invariants: {sum_joint['eval']}"
-        assert (run_joint_dir / "enrollment_best.pt").exists()
-        enr_after_ckpt = torch.load(run_joint_dir / "enrollment_best.pt", map_location="cpu", weights_only=False)
-        enr_head_after = enr_after_ckpt["model_state_dict"]["reference_encoder.rhythm_head.1.weight"]
-        enr_updated = not torch.allclose(enr_init_head_before, enr_head_after)
-        assert enr_updated, "Unfrozen EnrollmentPipeline.reference_encoder weights must update during joint training!"
+        assert sum_joint["eval"]["val_l_cycle_style"] >= 0.0
+        assert -1.0 <= sum_joint["eval"]["val_cycle_cos"] <= 1.0
+        assert sum_joint["eval"]["vertical_slice_passed"], f"Phase 3 smoke failed 9/9 invariants: {sum_joint['eval']}"
+        assert sum_joint["eval"]["full_report_passed"], f"Phase 3 full report failed 9/9 invariants: {sum_joint['eval']}"
+        # Strictly frozen enrollment MUST NOT overwrite/emit a mutated enrollment_best.pt!
+        assert not (run_joint_dir / "enrollment_best.pt").exists(), (
+            "Strictly frozen enrollment must not emit mutated enrollment_best.pt!"
+        )
+        enr_disk = torch.load(enr_init_path, map_location="cpu", weights_only=False)
+        assert torch.equal(enr_logvar_before, enr_disk["model_state_dict"]["motor_dictionary.prior_global_logvar"])
 
         elapsed = time.monotonic() - t0
         result = {
@@ -2377,17 +2682,19 @@ def run_smoke_test(args: argparse.Namespace) -> Dict[str, Any]:
                 "d_repeat_mean": round(sum_canon["eval"]["d_repeat_mean"], 5),
                 "vertical_slice_passed": sum_canon["eval"]["vertical_slice_passed"],
             },
-            "phase2_enrollment_human_joint": {
+            "phase3_frozen_enrollment_cycle_style": {
                 "steps": sum_joint["steps_completed"],
                 "final_loss": round(sum_joint["final_train_loss"], 4),
                 "val_loss": round(sum_joint["eval"]["val_loss"], 4),
                 "val_l_style": round(sum_joint["eval"]["val_l_style"], 4),
+                "val_l_cycle_style": round(sum_joint["eval"]["val_l_cycle_style"], 4),
+                "val_cycle_cos": round(sum_joint["eval"]["val_cycle_cos"], 4),
                 "val_l_casualness": round(sum_joint["eval"]["val_l_casualness"], 4),
                 "val_p_human": round(sum_joint["eval"]["val_p_human"], 4),
                 "val_height_cv": round(sum_joint["eval"]["val_height_cv"], 4),
                 "val_spacing_cv": round(sum_joint["eval"]["val_spacing_cv"], 4),
                 "val_d_repeat": round(sum_joint["eval"]["val_d_repeat"], 5),
-                "enrollment_updated_after_unfreeze": enr_updated,
+                "enrollment_strictly_frozen": sum_joint["enrollment_strictly_frozen"],
                 "vertical_slice_passed": sum_joint["eval"]["vertical_slice_passed"],
                 "full_report_passed": sum_joint["eval"]["full_report_passed"],
             },
@@ -2403,12 +2710,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--preset", choices=["tiny", "medium", "full"], default="full")
     p.add_argument("--data-root", type=str, default="/content/openwriting/raw")
     p.add_argument("--manifest-dir", type=str, default="/content/openwriting/processed/manifests")
-    p.add_argument("--enrollment-ckpt", type=str, default=None, help="Optional trained EnrollmentPipeline checkpoint for joint training")
+    p.add_argument("--enrollment-ckpt", type=str, default=None, help="Optional trained EnrollmentPipeline checkpoint for conditioned training")
     p.add_argument("--enrollment-preset", choices=["auto", "tiny", "small", "full"], default="auto")
     p.add_argument("--use-enrollment-pipeline", action="store_true", help="Instantiate fresh EnrollmentPipeline if --enrollment-ckpt omitted")
-    p.add_argument("--freeze-enrollment-steps", type=int, default=300, help="Steps to keep EnrollmentPipeline frozen before joint unfreezing")
-    p.add_argument("--unfreeze-enrollment-lr-scale", type=float, default=0.1, help="Differential LR multiplier for unfrozen EnrollmentPipeline")
-    p.add_argument("--enrollment-kl-weight", type=float, default=1e-3, help="Prior KL weight on unfrozen EnrollmentPipeline")
+    p.add_argument("--freeze-enrollment-steps", type=int, default=-1, help="Steps to keep EnrollmentPipeline frozen (-1 = strictly frozen for ALL steps to protect E02 logvar)")
+    p.add_argument("--unfreeze-enrollment", action="store_true", help="Opt-in flag required to ever unfreeze EnrollmentPipeline.reference_encoder (disabled by default)")
+    p.add_argument("--unfreeze-enrollment-lr-scale", type=float, default=0.1, help="Differential LR multiplier for opt-in unfrozen EnrollmentPipeline")
+    p.add_argument("--enrollment-kl-weight", type=float, default=1e-3, help="Prior KL weight on opt-in unfrozen EnrollmentPipeline")
+    p.add_argument("--cycle-style-weight", type=float, default=0.40, help="Leak-free differentiable cycle-style loss weight through frozen EnrollmentPipeline")
+    p.add_argument("--cycle-style-warmup-steps", type=int, default=100, help="Linear warmup steps ramping cycle-style loss weight 0 -> cycle_style_weight")
+    p.add_argument("--max-cycle-patches", type=int, default=6, help="Max predicted glyph crops rendered per step for cycle-style loss")
     p.add_argument("--ref-render-mode", choices=["r0", "r1", "fast_r0_r1"], default="r0", help="Tile renderer for reference lines -> ReferenceBatch")
     p.add_argument("--max-ref-patches", type=int, default=16, help="Max 96x96 character patches per writer ReferenceBatch")
     p.add_argument("--style-loss-weight", type=float, default=0.20, help="Weight of biometric style consistency loss")

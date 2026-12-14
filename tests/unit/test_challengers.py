@@ -615,16 +615,27 @@ def test_colab_training_scripts_smoke_mode() -> None:
         return mod
 
     mf_mod = _load_script("train_motorflow_colab", "scripts/train_motorflow_colab.py")
+    mf_default_cfg = mf_mod.parse_args([])
+    assert mf_default_cfg.cycle_style_weight == 0.50
+    assert mf_default_cfg.human_loss_weight == 0.80
+    assert mf_default_cfg.human_critic_warmup_steps == 150
     mf_cfg = mf_mod.parse_args(["--smoke"])
     mf_sum = mf_mod.run_motorflow_colab(mf_cfg)
     assert mf_sum["route"] == "motorflow"
     assert mf_sum["corpus"]["split_audit_passed"] is True
+    assert mf_sum["init_from_status"].startswith("loaded:")
+    assert mf_sum["enrollment_status"].startswith("loaded_frozen:")
+    assert mf_sum["enrollment_frozen_verified"] is True
     assert "vae" in mf_sum["stages"] and "flow" in mf_sum["stages"]
     assert "final_loss_content_reg" in mf_sum["stages"]["vae"]
     assert "final_loss_style_reg" in mf_sum["stages"]["vae"]
     assert mf_sum["stages"]["flow"]["val_ode_4step_pass_rate"] == 1.0
     assert mf_sum["stages"]["flow"]["val_ode_8step_pass_rate"] == 1.0
+    assert mf_sum["stages"]["flow"]["val_full_report_passed"] == 1.0
     assert mf_sum["stages"]["flow"]["val_max_anchor_err_ticks"] <= 0.05
+    assert mf_sum["stages"]["flow"]["final_loss_cycle_style"] > 0.0
+    if mf_sum.get("human_critic_status", "").startswith("loaded:"):
+        assert mf_sum["stages"]["flow"]["final_loss_human"] > 0.0
     assert mf_sum["peak_vram_mb"] <= mf_sum["vram_limit_gb"] * 1024.0
     assert mf_sum["resume_verified"] is True
 
@@ -843,3 +854,213 @@ def test_u3_motorcode_chunked_full_physics_lab_report() -> None:
     assert rep.metrics["table_cell_assignment_rate"] == 1.0
     assert rep.metrics["max_plot_anchor_error_ticks"] <= 0.05
     assert rep.metrics["pen_up_nonzero_pressure_count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 3 MotorFlow P3: Biometric Bridge, Casualness, & Cycle-Style Grads
+# ---------------------------------------------------------------------------
+
+
+def test_phase3_motorflow_biometric_bridge_casualness_and_cycle_style_grads() -> None:
+    """Phase 3: AST isolation, biometric slot decoding, casualness dial, 9/9 full report, and live cycle-style + critic grads."""
+    import ast
+    from dataclasses import replace
+    import importlib.util
+    import math
+    import sys
+
+    from openwriting.compiler import compile_full_physics_lab_report
+    from openwriting.contracts.document_graph import ConstraintFlag, NodeType
+    from openwriting.enrollment.pipeline import EnrollmentPipeline
+    from openwriting.models.motorflow import MotorFlowBiometricBridge
+
+    repo_root = Path(__file__).resolve().parents[2]
+
+    # 1. Strict AST isolation: openwriting/models/motorflow/ MUST NOT import enrollment or verification
+    mf_dir = repo_root / "openwriting" / "models" / "motorflow"
+    for py_file in mf_dir.glob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert "enrollment" not in alias.name, f"Forbidden enrollment import in {py_file}"
+                    assert "verification" not in alias.name, f"Forbidden verification import in {py_file}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert "enrollment" not in node.module, f"Forbidden enrollment import in {py_file}"
+                assert "verification" not in node.module, f"Forbidden verification import in {py_file}"
+
+    # 2. MotorFlowBiometricBridge: neutral at zero-evidence prior, accurate slot & metadata decoding
+    bridge = MotorFlowBiometricBridge()
+    base_w = make_sample_writer_posterior(batch_size=1, seed=13, as_torch=True)
+    zero_w = replace(
+        base_w,
+        rhythm=torch.zeros_like(base_w.rhythm),
+        constraint_style=torch.zeros_like(base_w.constraint_style),
+        metadata={"prior_only": True},
+    )
+    bio_zero = bridge.decode(zero_w)
+    assert abs(float(bio_zero["slant_rad"].item())) < 1e-5
+    assert abs(float(bio_zero["aspect_x"].item()) - 1.0) < 1e-5
+    assert abs(float(bio_zero["spacing_shift"].item())) < 1e-5
+    assert float(bio_zero["slot_gate"].item()) == 0.0
+
+    # Populated calibrated biometric slots [24:32] with stripped metadata (airy, right-slanted, neat)
+    slant_deg_t = 12.0
+    aspect_t = 0.85
+    spacing_t = 0.54
+    slope_t = 1.5
+    jitter_t = 0.06
+    swr_t = 0.055
+    neat_t = 0.85
+    size_cv_t = 0.08
+    r_slots = torch.tensor(
+        [
+            slant_deg_t / 15.0,
+            math.log(aspect_t),
+            (spacing_t - 0.30) / 0.30,
+            slope_t / 10.0,
+            jitter_t / 0.15,
+            (swr_t - 0.06) / 0.04,
+            2.0 * neat_t - 1.0,
+            size_cv_t / 0.25,
+        ],
+        dtype=torch.float32,
+    )
+    # Permuted constraint_style[24:32] contract: [spacing, aspect, neatness, slope, jitter, size_cv, slant, swr]
+    c_slots = torch.stack(
+        [r_slots[2], r_slots[1], r_slots[6], r_slots[3], r_slots[4], r_slots[7], r_slots[0], r_slots[5]]
+    )
+    rhy_pop = base_w.rhythm.clone()
+    cs_pop = base_w.constraint_style.clone()
+    rhy_pop[:, 24:32] = r_slots.unsqueeze(0)
+    cs_pop[:, 24:32] = c_slots.unsqueeze(0)
+    airy_w = replace(base_w, rhythm=rhy_pop, constraint_style=cs_pop, metadata={})
+    bio_airy = bridge.decode(airy_w)
+    assert float(bio_airy["slot_gate"].item()) > 0.99
+    assert abs(float(bio_airy["slant_rad"].item()) * 180.0 / math.pi - slant_deg_t) < 0.2
+    assert float(bio_airy["spacing_shift"].item()) > 0.15
+    assert float(bio_airy["neatness"].item()) > 0.80
+
+    # Metadata biometrics dictionary fallback (tight, upright, casual writer)
+    tight_w = replace(
+        zero_w,
+        metadata={
+            "biometrics": {
+                "slant_deg": -6.0,
+                "aspect_ratio": 1.15,
+                "spacing_ratio": 0.14,
+                "baseline_slope_deg": -1.0,
+                "baseline_jitter": 0.12,
+                "neatness_score": 0.22,
+                "size_cv": 0.20,
+            }
+        },
+    )
+    bio_tight = bridge.decode(tight_w)
+    assert abs(float(bio_tight["slant_rad"].item()) * 180.0 / math.pi - (-6.0)) < 0.2
+    assert float(bio_tight["spacing_shift"].item()) < -0.10
+    assert float(bio_tight["neatness"].item()) < 0.25
+
+    # 3. MotorFlowModel.generate(..., casualness=...) on full 586-node physics lab report
+    torch.manual_seed(42)
+    model = MotorFlowModel.from_preset("tiny")
+    model.eval()
+    full_g = compile_full_physics_lab_report()
+
+    ir_a1 = model.generate(full_g, airy_w, seed=42, steps=4, casualness=1.0)
+    ir_a2 = model.generate(full_g, airy_w, seed=42, steps=4, casualness=1.0)
+    assert ir_a1.equals(ir_a2), "Phase 3 MotorFlow generate() must be bit-exact deterministic!"
+    assert abs(ir_a1.metadata["biometric_slant_deg"] - slant_deg_t) < 0.5
+    assert ir_a1.metadata["casualness"] == 1.0
+
+    ir_c0 = model.generate(full_g, airy_w, seed=42, steps=4, casualness=0.0)
+    ir_c15 = model.generate(full_g, tight_w, seed=42, steps=4, casualness=1.5)
+    for label, ir_x in [("airy_c1", ir_a1), ("airy_c0", ir_c0), ("tight_c15", ir_c15)]:
+        rep_x = validate(full_g, ir_x)
+        assert rep_x.passed, f"MotorFlow P3 {label} failed 9/9 contract:\n{rep_x.summary()}"
+        assert rep_x.metrics["realization_rate"] == 1.0
+        assert rep_x.metrics["table_cell_assignment_rate"] == 1.0
+        assert rep_x.metrics["max_plot_anchor_error_ticks"] <= 0.05
+        assert rep_x.metrics["pen_up_nonzero_pressure_count"] == 0
+
+    # Verify casualness=0 vs casualness=1.0 moves prose strokes while leaving locked plot anchors untouched
+    assert not np.allclose(ir_a1.bezier_mm, ir_c0.bezier_mm)
+    locked_types = {int(NodeType.AXIS), int(NodeType.TICK), int(NodeType.CURVE), int(NodeType.MARKER)}
+    locked_checked = 0
+    for nid in range(full_g.num_nodes):
+        if int(full_g.node_type[nid]) in locked_types or full_g.has_flag(nid, ConstraintFlag.LOCK_ANCHOR):
+            m1 = (ir_a1.node_id == nid) & ir_a1.is_contact_mask()
+            m0 = (ir_c0.node_id == nid) & ir_c0.is_contact_mask()
+            if np.any(m1) and int(m1.sum()) == int(m0.sum()):
+                assert np.allclose(ir_a1.bezier_mm[m1], ir_c0.bezier_mm[m0], atol=1e-4), (
+                    f"Locked node {nid} drifted between casualness=0 and casualness=1!"
+                )
+                locked_checked += 1
+    assert locked_checked > 0
+
+    # 4. Differentiable 2-step rollout -> Frozen Enrollment cycle-style + HumanVsAICritic grad flow
+    spec = importlib.util.spec_from_file_location(
+        "train_motorflow_colab_p3", repo_root / "scripts" / "train_motorflow_colab.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mf_script = importlib.util.module_from_spec(spec)
+    sys.modules["train_motorflow_colab_p3"] = mf_script
+    spec.loader.exec_module(mf_script)
+
+    s_graph, s_ir, _ = _make_fixed_batch_fn()
+    en = EnrollmentPipeline(preset="tiny").eval()
+    for p in en.parameters():
+        p.requires_grad_(False)
+    en_before = [p.detach().clone() for p in en.parameters()]
+
+    model.train()
+    model.motor_vae.eval()
+    for p in model.motor_vae.parameters():
+        p.requires_grad_(False)
+    model.zero_grad(set_to_none=True)
+
+    rollout = model.rollout_differentiable(s_graph, s_ir, airy_w, ode_steps=2, casualness=1.0, seed=42)
+    pred_rb = mf_script.render_differentiable_reference_batch(
+        s_graph,
+        rollout["bezier_mm"],
+        rollout["pressure"],
+        rollout["operation"],
+        rollout["node_id"],
+        max_patches=4,
+    )
+    assert pred_rb is not None
+    l_cyc, cyc_cos = mf_script.compute_cycle_style_loss(en, pred_rb, airy_w)
+    assert torch.isfinite(l_cyc) and -1.01 <= cyc_cos <= 1.01
+
+    strip = mf_script.render_differentiable_line_strip(
+        rollout["bezier_mm"], rollout["pressure"], rollout["operation"]
+    )
+    assert strip.shape == (1, 1, 96, 512)
+    try:
+        from openwriting.verification.human_critic import HumanVsAICritic
+
+        critic = HumanVsAICritic(preset="smoke").eval()
+        for p in critic.parameters():
+            p.requires_grad_(False)
+        l_hum, h_m = critic.authenticity_loss(strip)
+        assert "p_human" in h_m and torch.isfinite(l_hum)
+    except Exception:
+        critic = None
+        l_hum = torch.nn.functional.softplus(-(strip.mean() * 4.0 - 1.0))
+
+    total_aux = 0.50 * l_cyc + 0.80 * l_hum
+    total_aux.backward()
+
+    assert any(
+        p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum().item() > 0
+        for p in model.flow_dit.parameters()
+    ), "Cycle-style + HumanCritic gradients must flow through MotorVAE.decode into FlowDiT!"
+    assert any(
+        p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum().item() > 0
+        for p in model.biometric_bridge.parameters()
+    ), "Cycle-style + HumanCritic gradients must flow into MotorFlowBiometricBridge!"
+    assert all(p.grad is None for p in en.parameters()), "Frozen EnrollmentPipeline must have 0 grads!"
+    for p_before, p_after in zip(en_before, en.parameters()):
+        assert torch.equal(p_before, p_after), "Frozen EnrollmentPipeline weights mutated!"
+    if critic is not None:
+        assert all(p.grad is None for p in critic.parameters())

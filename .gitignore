@@ -30,6 +30,7 @@ processed/
 
 # Local outputs & OS clutter
 outputs/
+results_archive/
 tmp/
 .DS_Store
 *.log
