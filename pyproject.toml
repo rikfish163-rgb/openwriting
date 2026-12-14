@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openwriting"
+version = "0.1.0"
+description = "OpenWriting: Physics-grounded personalized handwriting generation for structured Chinese/STEM documents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+torch = [
+    "torch>=2.1",
+]
+pdf = [
+    "pypdf>=4.0",
+    "pdfplumber>=0.10",
+    "reportlab>=4.0",
+]
+dev = [
+    "pytest>=7.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["openwriting*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"

@@ -1,0 +1,959 @@
+"""Headless OpenWriting Studio engine connecting compiler, enrollment, 3 routes, and renderer.
+
+Supports:
+- Built-in Full-Page University Physics Lab Report (`full_lab_report`), compact
+  vertical slice (`vertical_slice`), and custom uploaded PDF/PNG blank templates (`custom`).
+- Casual 20–50 character reference photo enrollment + optional 15s latent TTA.
+- All three generative routes (`motorfield`, `motorflow`, `motorcode`).
+- All four physical pen instruments (`gel`, `ballpoint`, `fountain`, `pencil`) + arbitrary hex/RGB ink.
+- Controllable imperfections (`baseline_wobble`, `cell_squeeze`, `cross_out_prob`).
+- Configurable `--checkpoint-dir` loading with graceful fallback to baseline weights.
+- Dual output modes (`print` PDF + PNG, `photo` smartphone capture PNG) + 9-invariant validation.
+"""
+
+from __future__ import annotations
+
+import csv
+import inspect
+import io
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from openwriting.compiler import (
+    FullPhysicsLabReportSpec,
+    PhysicsLabReportSpec,
+    PlotSpec,
+    TableSpec,
+    compile_full_physics_lab_report,
+    compile_onto_template,
+    compile_physics_lab_report,
+    default_full_lab_plot,
+    default_full_lab_table,
+)
+from openwriting.contracts import (
+    HAS_TORCH,
+    ConstraintFlag,
+    DocumentGraph,
+    MaterialPosterior,
+    MotorIR,
+    NodeType,
+    PenType,
+    WriterPosterior,
+    make_sample_material_posterior,
+    make_sample_motor_ir,
+    make_sample_writer_posterior,
+    validate,
+)
+
+VALID_ROUTES: tuple[str, ...] = ("motorfield", "motorflow", "motorcode")
+VALID_PENS: tuple[str, ...] = ("gel", "ballpoint", "fountain", "pencil")
+VALID_MODES: tuple[str, ...] = ("print", "photo")
+VALID_TEMPLATES: tuple[str, ...] = ("full_lab_report", "vertical_slice", "custom")
+
+
+def _srgb_channel_to_linear(c: float) -> float:
+    c = float(np.clip(c, 0.0, 1.0))
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def parse_hex_or_rgb_to_linear(color: str | Sequence[float]) -> tuple[float, float, float]:
+    """Convert hex ('#141928', '#336') or 'r,g,b' sRGB specification to linear RGB [0, 1]^3."""
+    if isinstance(color, str):
+        s = color.strip()
+        if s.startswith("#"):
+            h = s[1:]
+            if len(h) == 3:
+                h = "".join(ch * 2 for ch in h)
+            if len(h) != 6:
+                raise ValueError(f"Invalid hex color: {color!r}")
+            r = int(h[0:2], 16) / 255.0
+            g = int(h[2:4], 16) / 255.0
+            b = int(h[4:6], 16) / 255.0
+        elif "," in s:
+            parts = [float(p.strip()) for p in s.split(",")]
+            if len(parts) != 3:
+                raise ValueError(f"Invalid RGB triplet: {color!r}")
+            if max(parts) > 1.0:
+                parts = [p / 255.0 for p in parts]
+            r, g, b = parts
+        else:
+            named = {
+                "black": (0.08, 0.09, 0.11),
+                "blue-black": (0.07, 0.11, 0.25),
+                "navy": (0.07, 0.11, 0.28),
+                "blue": (0.08, 0.20, 0.62),
+                "red": (0.72, 0.10, 0.14),
+                "green": (0.09, 0.42, 0.18),
+                "graphite": (0.28, 0.28, 0.30),
+            }
+            if s.lower() not in named:
+                raise ValueError(f"Unrecognized ink color: {color!r}")
+            r, g, b = named[s.lower()]
+    else:
+        vals = [float(v) for v in color]
+        if len(vals) != 3:
+            raise ValueError(f"Expected 3 color components, got {len(vals)}")
+        if max(vals) > 1.0:
+            vals = [v / 255.0 for v in vals]
+        r, g, b = vals
+
+    return (
+        _srgb_channel_to_linear(r),
+        _srgb_channel_to_linear(g),
+        _srgb_channel_to_linear(b),
+    )
+
+
+def parse_table_csv(csv_text: str) -> TableSpec | None:
+    """Parse multiline CSV into a TableSpec (row 0 = headers, remaining rows = data)."""
+    lines = [ln for ln in csv_text.strip().splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None
+    parsed = [list(row) for row in csv.reader(lines)]
+    headers = [c.strip() for c in parsed[0]]
+    n_cols = len(headers)
+    if n_cols == 0:
+        return None
+    rows: list[list[str]] = []
+    for raw_row in parsed[1:]:
+        cleaned = [c.strip() for c in raw_row[:n_cols]]
+        while len(cleaned) < n_cols:
+            cleaned.append("")
+        rows.append(cleaned)
+    return TableSpec(
+        headers=headers,
+        rows=rows,
+        header_height_mm=7.5,
+        row_height_mm=7.5,
+        header_template_locked=True,
+        handwritten_rows=True,
+        grid_template_locked=True,
+    )
+
+
+def parse_plot_points_text(
+    text: str,
+    *,
+    x_label: str = "t (s)",
+    y_label: str = "x (m)",
+    title: str = "x-t 关系曲线",
+    seed: int = 42,
+) -> PlotSpec | None:
+    """Parse lines of 'x, y' or 'x, y, y_err' into a PlotSpec with clean auto ticks."""
+    pts: list[tuple[float, float]] = []
+    y_errs: list[float] = []
+    has_err = False
+    for raw_line in text.strip().splitlines():
+        ln = raw_line.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        sep = "," if "," in ln else None
+        parts = [p.strip() for p in (ln.split(sep) if sep else ln.split()) if p.strip()]
+        if len(parts) < 2:
+            continue
+        try:
+            x_v = float(parts[0])
+            y_v = float(parts[1])
+            e_v = float(parts[2]) if len(parts) >= 3 else 0.0
+        except ValueError:
+            continue
+        pts.append((x_v, y_v))
+        y_errs.append(max(0.0, e_v))
+        if e_v > 0.0:
+            has_err = True
+
+    if len(pts) < 2:
+        return None
+    pts_sorted = sorted(zip(pts, y_errs), key=lambda item: item[0][0])
+    pts = [p for p, _ in pts_sorted]
+    y_errs = [e for _, e in pts_sorted]
+
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    x_lo, x_hi = min(xs), max(xs)
+    y_lo, y_hi = min(0.0, min(ys)), max(ys)
+    x_span = max(x_hi - x_lo, 1.0)
+    y_span = max(y_hi - y_lo, 1.0)
+    x_range = (x_lo, x_hi + 0.06 * x_span)
+    y_range = (y_lo, y_hi + 0.12 * y_span)
+    x_ticks = [round(v, 3) for v in np.linspace(x_lo, x_hi, 5).tolist()]
+    y_ticks = [round(v, 3) for v in np.linspace(y_lo, y_hi, 5).tolist()]
+
+    return PlotSpec(
+        data_points=pts,
+        y_errors=y_errs if has_err else None,
+        x_range=x_range,
+        y_range=y_range,
+        x_ticks=x_ticks,
+        y_ticks=y_ticks,
+        x_label=x_label,
+        y_label=y_label,
+        title=title,
+        width_mm=134.0,
+        height_mm=60.0,
+        seed=seed,
+    )
+
+
+def build_sample_reference_photo(seed: int = 42, num_chars: int = 24) -> np.ndarray:
+    """Synthesize a clean 24-character casual notebook photo for zero-upload studio testing."""
+    rng = np.random.default_rng(seed)
+    h, w = 360, 720
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    illum = 0.96 - 0.07 * (xx / w) - 0.05 * (yy / h)
+    bg = np.stack([illum * 0.985, illum * 0.97, illum * 0.935], axis=-1)
+    img = Image.fromarray(np.clip(bg * 255.0, 0, 255).astype(np.uint8), mode="RGB")
+    draw = ImageDraw.Draw(img)
+
+    for y in (88, 174, 260, 336):
+        draw.line([(20, y), (w - 20, y)], fill=(186, 202, 224), width=1)
+
+    ink = (22, 34, 82)
+    cols = 8
+    for idx in range(num_chars):
+        row = idx // cols
+        col = idx % cols
+        cx = 58 + col * 82 + int(rng.integers(-4, 5))
+        cy = 62 + row * 86 + int(rng.integers(-3, 4))
+        draw.line([(cx - 14, cy - 11), (cx + 15, cy - 9)], fill=ink, width=3)
+        draw.line([(cx - 1, cy - 16), (cx + 2, cy + 14)], fill=ink, width=3)
+        if idx % 2 == 0:
+            draw.line([(cx - 11, cy + 1), (cx + 12, cy + 3)], fill=ink, width=2)
+        if idx % 3 == 0:
+            draw.line([(cx - 9, cy - 2), (cx - 15, cy + 14)], fill=ink, width=2)
+            draw.line([(cx + 6, cy - 3), (cx + 14, cy + 14)], fill=ink, width=2)
+        else:
+            draw.arc([cx - 11, cy - 5, cx + 11, cy + 13], start=15, end=215, fill=ink, width=2)
+
+    noisy = np.asarray(img, dtype=np.float32) + rng.normal(0.0, 1.8, size=(h, w, 3))
+    return np.clip(noisy, 0.0, 255.0).astype(np.uint8)
+
+
+def _load_cjk_or_default_font(size_px: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    candidates = [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    for path in candidates:
+        if Path(path).exists():
+            try:
+                return ImageFont.truetype(path, size=size_px)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def render_template_background(graph: DocumentGraph, dpi: int = 150) -> Image.Image:
+    """Rasterize TEMPLATE_LOCKED printed text, ruled lines, tables, and plot axes."""
+    page_w_mm = float(graph.metadata.get("page_width_mm", 210.0))
+    page_h_mm = float(graph.metadata.get("page_height_mm", 297.0))
+    px_per_mm = dpi / 25.4
+    w_px = max(64, int(round(page_w_mm * px_per_mm)))
+    h_px = max(64, int(round(page_h_mm * px_per_mm)))
+
+    img = Image.new("RGB", (w_px, h_px), (251, 250, 246))
+    draw = ImageDraw.Draw(img)
+
+    title_font = _load_cjk_or_default_font(max(13, int(round(5.4 * px_per_mm))))
+    heading_font = _load_cjk_or_default_font(max(10, int(round(3.8 * px_per_mm))))
+    cell_font = _load_cjk_or_default_font(max(9, int(round(3.3 * px_per_mm))))
+    tick_font = _load_cjk_or_default_font(max(8, int(round(2.7 * px_per_mm))))
+
+    margin = int(round(10.0 * px_per_mm))
+    draw.rectangle(
+        [margin, margin, w_px - margin, h_px - margin],
+        outline=(218, 222, 228),
+        width=max(1, dpi // 120),
+    )
+
+    for nid in range(graph.num_nodes):
+        nt = int(graph.node_type[nid])
+        flags = int(graph.constraints[nid])
+        is_locked = bool(flags & int(ConstraintFlag.TEMPLATE_LOCKED))
+        payload = graph.payload[nid]
+        role = str(payload.get("role", ""))
+        x0, y0, x1, y1 = [float(v) * px_per_mm for v in graph.box_xyxy_mm[nid]]
+        text = graph.content_of(nid)
+
+        if nt == int(NodeType.REGION) and is_locked and role == "title":
+            draw.text((x0, y0), text, fill=(24, 28, 36), font=title_font)
+            draw.line([(x0, y1 + 2), (x1, y1 + 2)], fill=(78, 86, 100), width=max(1, dpi // 95))
+
+        elif nt == int(NodeType.REGION) and is_locked and role == "section_heading":
+            draw.text((x0, y0), text, fill=(32, 38, 48), font=heading_font)
+
+        elif nt == int(NodeType.CELL):
+            if is_locked:
+                draw.rectangle(
+                    [x0, y0, x1, y1],
+                    fill=(238, 241, 247),
+                    outline=(74, 80, 92),
+                    width=max(1, dpi // 120),
+                )
+                if text:
+                    draw.text((x0 + 3, y0 + 3), text, fill=(26, 32, 42), font=cell_font)
+            else:
+                draw.rectangle(
+                    [x0, y0, x1, y1],
+                    outline=(96, 102, 114),
+                    width=max(1, dpi // 120),
+                )
+
+        elif nt == int(NodeType.RULE) and is_locked:
+            if role == "answer_underline":
+                ym = 0.5 * (y0 + y1)
+                draw.line([(x0, ym), (x1, ym)], fill=(182, 194, 212), width=max(1, dpi // 150))
+            elif payload.get("orientation") == "vertical":
+                xm = 0.5 * (x0 + x1)
+                draw.line([(xm, y0), (xm, y1)], fill=(84, 90, 102), width=max(1, dpi // 120))
+            else:
+                ym = 0.5 * (y0 + y1)
+                draw.line([(x0, ym), (x1, ym)], fill=(84, 90, 102), width=max(1, dpi // 120))
+
+        elif nt == int(NodeType.AXIS) and is_locked:
+            if payload.get("axis") == "x":
+                ym = 0.5 * (y0 + y1)
+                draw.line([(x0, ym), (x1, ym)], fill=(34, 38, 46), width=max(2, dpi // 80))
+            else:
+                xm = 0.5 * (x0 + x1)
+                draw.line([(xm, y0), (xm, y1)], fill=(34, 38, 46), width=max(2, dpi // 80))
+
+        elif nt == int(NodeType.TICK) and is_locked:
+            draw.line([(x0, y0), (x1, y1)], fill=(45, 50, 58), width=max(1, dpi // 120))
+
+        elif nt == int(NodeType.LABEL) and is_locked and text:
+            draw.text((x0, y0), text, fill=(42, 48, 58), font=tick_font)
+
+    return img
+
+
+@dataclass
+class GenerationRequest:
+    """User-editable studio generation request."""
+
+    template_kind: str = "full_lab_report"  # "full_lab_report" | "vertical_slice" | "custom"
+    title: str | None = None
+    prose_text: str | None = None
+    formulas_text: str | None = None
+    table_csv: str | None = None
+    plot_points_text: str | None = None
+    template_bytes: bytes | None = None
+    template_filename: str | None = None
+    reference_image_bytes: bytes | None = None
+    route: str = "motorfield"
+    pen_type: str = "gel"
+    ink_color: str = "#141928"
+    baseline_wobble: float = 0.25
+    cell_squeeze: float = 0.20
+    cross_out_prob: float = 0.0
+    enable_adapt: bool = False
+    adapt_budget_seconds: float = 15.0
+    output_mode: str = "print"
+    dpi: int = 150
+    seed: int = 42
+
+    def validate_fields(self) -> None:
+        if self.template_kind not in VALID_TEMPLATES:
+            raise ValueError(f"template_kind must be one of {VALID_TEMPLATES}, got {self.template_kind!r}")
+        if self.route not in VALID_ROUTES:
+            raise ValueError(f"route must be one of {VALID_ROUTES}, got {self.route!r}")
+        if self.pen_type not in VALID_PENS:
+            raise ValueError(f"pen_type must be one of {VALID_PENS}, got {self.pen_type!r}")
+        if self.output_mode not in VALID_MODES:
+            raise ValueError(f"output_mode must be one of {VALID_MODES}, got {self.output_mode!r}")
+        if not (50 <= int(self.dpi) <= 600):
+            raise ValueError(f"dpi must be in [50, 600], got {self.dpi}")
+        if not (0.0 <= float(self.cross_out_prob) <= 1.0):
+            raise ValueError(f"cross_out_prob must be in [0, 1], got {self.cross_out_prob}")
+
+
+@dataclass
+class GenerationResponse:
+    """Complete output of an OpenWriting Studio generation run."""
+
+    png_bytes: bytes
+    pdf_bytes: bytes | None
+    validation: dict[str, Any]
+    metadata: dict[str, Any]
+    graph: DocumentGraph
+    motor_ir: MotorIR
+
+
+class CheckpointRegistry:
+    """Discovers and loads optional trained checkpoints & StrokeBank caches from `--checkpoint-dir`."""
+
+    COMPONENTS: tuple[str, ...] = (
+        "enrollment",
+        "motorfield",
+        "motorflow",
+        "motorcode",
+        "verifier",
+    )
+
+    def __init__(
+        self,
+        checkpoint_dir: str | Path | None = None,
+        stroke_bank_path: str | Path | None = None,
+    ) -> None:
+        self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
+        self.explicit_stroke_bank_path = Path(stroke_bank_path) if stroke_bank_path else None
+
+    def find_checkpoint(self, component: str) -> Path | None:
+        if self.checkpoint_dir is None or not self.checkpoint_dir.exists():
+            return None
+        candidates = [
+            self.checkpoint_dir / component / f"{component}_best.pt",
+            self.checkpoint_dir / component / "best.pt",
+            self.checkpoint_dir / component / f"{component}_latest.pt",
+            self.checkpoint_dir / component / "latest.pt",
+            self.checkpoint_dir / f"{component}_best.pt",
+            self.checkpoint_dir / f"{component}_latest.pt",
+            self.checkpoint_dir / f"{component}.pt",
+        ]
+        for path in candidates:
+            if path.is_file():
+                return path
+        return None
+
+    def find_stroke_bank(self) -> Path | None:
+        if self.explicit_stroke_bank_path is not None and self.explicit_stroke_bank_path.is_file():
+            return self.explicit_stroke_bank_path
+        if self.checkpoint_dir is None or not self.checkpoint_dir.exists():
+            return None
+        candidates = [
+            self.checkpoint_dir / "stroke_bank_real.npz",
+            self.checkpoint_dir / "stroke_bank_cache.npz",
+            self.checkpoint_dir / "motorfield" / "stroke_bank_real.npz",
+            self.checkpoint_dir / "motorfield" / "stroke_bank_cache.npz",
+            self.checkpoint_dir / "processed" / "stroke_bank_real.npz",
+            self.checkpoint_dir.parent / "processed" / "stroke_bank_real.npz",
+        ]
+        for path in candidates:
+            if path.is_file():
+                return path
+        return None
+
+    def peek_preset(self, component: str, default_preset: str = "tiny") -> str:
+        path = self.find_checkpoint(component)
+        if path is None or not HAS_TORCH:
+            return default_preset
+        import torch
+
+        try:
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            if isinstance(payload, Mapping):
+                for key in ("preset", "model_preset"):
+                    if key in payload and isinstance(payload[key], str):
+                        return payload[key]
+                cfg = payload.get("config")
+                if isinstance(cfg, Mapping) and isinstance(cfg.get("preset"), str):
+                    return str(cfg["preset"])
+        except Exception:
+            return default_preset
+        return default_preset
+
+    def load_into(self, component: str, module: Any) -> dict[str, Any]:
+        path = self.find_checkpoint(component)
+        if path is None:
+            return {
+                "component": component,
+                "loaded": False,
+                "path": None,
+                "reason": "baseline_fallback",
+            }
+        if not HAS_TORCH:
+            return {
+                "component": component,
+                "loaded": False,
+                "path": str(path),
+                "reason": "torch_unavailable",
+            }
+        import torch
+
+        try:
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            state_dict = payload
+            if isinstance(payload, Mapping):
+                for key in (
+                    "model_state_dict",
+                    "pipeline",
+                    "pipeline_state_dict",
+                    "verifier_state_dict",
+                    "state_dict",
+                    "model",
+                ):
+                    if key in payload and isinstance(payload[key], Mapping):
+                        state_dict = payload[key]
+                        break
+            incompatible = module.load_state_dict(state_dict, strict=False)
+            return {
+                "component": component,
+                "loaded": True,
+                "path": str(path),
+                "missing_keys": len(incompatible.missing_keys),
+                "unexpected_keys": len(incompatible.unexpected_keys),
+            }
+        except Exception as exc:
+            return {
+                "component": component,
+                "loaded": False,
+                "path": str(path),
+                "reason": f"load_error:{type(exc).__name__}:{exc}",
+            }
+
+
+class OpenWritingService:
+    """Stateful studio service coordinating enrollment, compilation, generation, and rendering."""
+
+    def __init__(
+        self,
+        *,
+        checkpoint_dir: str | Path | None = None,
+        stroke_bank_path: str | Path | None = None,
+        preset: str = "tiny",
+        device: str = "cpu",
+    ) -> None:
+        self.registry = CheckpointRegistry(
+            checkpoint_dir=checkpoint_dir,
+            stroke_bank_path=stroke_bank_path,
+        )
+        self.default_preset = preset
+        self.device = device
+        self._enrollment: Any = None
+        self._verifier: Any = None
+        self._stroke_bank: Any = None
+        self._stroke_bank_checked: bool = False
+        self._generators: dict[str, Any] = {}
+        self._checkpoint_status: dict[str, dict[str, Any]] = {}
+
+    def checkpoint_status(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for comp in CheckpointRegistry.COMPONENTS:
+            if comp in self._checkpoint_status:
+                out[comp] = dict(self._checkpoint_status[comp])
+            else:
+                found = self.registry.find_checkpoint(comp)
+                out[comp] = {
+                    "component": comp,
+                    "loaded": False,
+                    "path": str(found) if found else None,
+                    "reason": "not_loaded_yet" if found else "baseline_fallback",
+                }
+        if "stroke_bank" in self._checkpoint_status:
+            out["stroke_bank"] = dict(self._checkpoint_status["stroke_bank"])
+        else:
+            sb_path = self.registry.find_stroke_bank()
+            out["stroke_bank"] = {
+                "component": "stroke_bank",
+                "loaded": False,
+                "path": str(sb_path) if sb_path else None,
+                "reason": "not_loaded_yet" if sb_path else "builtin_fallback",
+            }
+        return out
+
+    def _get_stroke_bank(self) -> Any:
+        if self._stroke_bank_checked:
+            return self._stroke_bank
+        self._stroke_bank_checked = True
+        sb_path = self.registry.find_stroke_bank()
+        if sb_path is None:
+            self._checkpoint_status["stroke_bank"] = {
+                "component": "stroke_bank",
+                "loaded": False,
+                "path": None,
+                "reason": "builtin_fallback",
+            }
+            return None
+        try:
+            from openwriting.models.shared.stroke_bank import StrokeBank
+
+            sb = StrokeBank()
+            sb.load_cache(sb_path)
+            self._stroke_bank = sb
+            self._checkpoint_status["stroke_bank"] = {
+                "component": "stroke_bank",
+                "loaded": True,
+                "path": str(sb_path),
+                "stats": sb.stats() if hasattr(sb, "stats") else {},
+            }
+        except Exception as exc:
+            self._stroke_bank = None
+            self._checkpoint_status["stroke_bank"] = {
+                "component": "stroke_bank",
+                "loaded": False,
+                "path": str(sb_path),
+                "reason": f"load_error:{type(exc).__name__}:{exc}",
+            }
+        return self._stroke_bank
+
+    def get_verifier(self) -> Any:
+        """Lazily instantiate & load optional trained WriterVerifier from `--checkpoint-dir`."""
+        if self._verifier is None:
+            from openwriting.verification import VerifierConfig, WriterVerifier
+
+            preset = self.registry.peek_preset("verifier", self.default_preset)
+            cfg = (
+                VerifierConfig.from_preset(preset)
+                if hasattr(VerifierConfig, "from_preset")
+                else VerifierConfig(preset=preset)
+            )
+            model = WriterVerifier(cfg)
+            self._checkpoint_status["verifier"] = self.registry.load_into("verifier", model)
+            model.to(self.device)
+            model.eval()
+            self._verifier = model
+        return self._verifier
+
+    def _get_enrollment(self) -> Any:
+        if self._enrollment is None:
+            from openwriting.enrollment import EnrollmentPipeline
+
+            preset = self.registry.peek_preset("enrollment", self.default_preset)
+            pipe = EnrollmentPipeline(preset=preset, device=self.device)
+            pipe.eval()
+            self._checkpoint_status["enrollment"] = self.registry.load_into("enrollment", pipe)
+            self._enrollment = pipe
+        return self._enrollment
+
+    def _get_generator(self, route: str) -> Any:
+        if route not in self._generators:
+            preset = self.registry.peek_preset(route, self.default_preset)
+            stroke_bank = self._get_stroke_bank()
+            if route == "motorfield":
+                from openwriting.models.motorfield import MotorFieldConfig, MotorFieldModel
+
+                model = MotorFieldModel(
+                    MotorFieldConfig.from_preset(preset),
+                    stroke_bank=stroke_bank,
+                )
+            elif route == "motorflow":
+                from openwriting.models.motorflow import MotorFlowConfig, MotorFlowModel
+
+                model = MotorFlowModel(MotorFlowConfig.from_preset(preset))
+                if stroke_bank is not None and hasattr(model, "stroke_bank"):
+                    model.stroke_bank = stroke_bank
+            elif route == "motorcode":
+                from openwriting.models.motorcode import MotorCodeConfig, MotorCodeModel
+
+                model = MotorCodeModel(MotorCodeConfig.from_preset(preset))
+                if stroke_bank is not None and hasattr(model, "executor") and hasattr(model.executor, "stroke_bank"):
+                    model.executor.stroke_bank = stroke_bank
+            else:
+                raise ValueError(f"Unsupported route: {route!r}")
+            self._checkpoint_status[route] = self.registry.load_into(route, model)
+            model.to(self.device)
+            model.eval()
+            self._generators[route] = model
+        return self._generators[route]
+
+    def compile_request_graph(
+        self,
+        req: GenerationRequest,
+        *,
+        template_disk_path: Path | None = None,
+    ) -> DocumentGraph:
+        """Build a verified DocumentGraph from the user's GenerationRequest."""
+        include_corr = float(req.cross_out_prob) > 0.0
+        corr_count = max(1, int(round(float(req.cross_out_prob) * 8.0))) if include_corr else 0
+
+        custom_table = parse_table_csv(req.table_csv) if req.table_csv else None
+        custom_plot = parse_plot_points_text(req.plot_points_text, seed=req.seed) if req.plot_points_text else None
+
+        if req.template_kind == "custom" or template_disk_path is not None:
+            src: Path | np.ndarray
+            if template_disk_path is not None:
+                src = template_disk_path
+            else:
+                # Synthesize a clean blank A4 template array when custom chosen without upload
+                src = np.full((594, 420, 3), 252, dtype=np.uint8)
+                src[26:40, 30:260, :] = 35  # header band
+                for y in (90, 120, 150):
+                    src[y : y + 2, 30:390, :] = 120  # ruled lines
+
+            prose_list = (
+                [ln.strip() for ln in req.prose_text.splitlines() if ln.strip()]
+                if req.prose_text
+                else ["实验目的：验证自定义空白模板自动检测与个性化手写填充效果。"]
+            )
+            formulas_list = (
+                [ln.strip() for ln in req.formulas_text.splitlines() if ln.strip()]
+                if req.formulas_text
+                else [r"v = \frac{\Delta x}{\Delta t}"]
+            )
+            return compile_onto_template(
+                src,
+                prose_paragraphs=prose_list,
+                formulas=formulas_list,
+                table=custom_table,
+                plot=custom_plot,
+                include_correction=include_corr,
+                seed=req.seed,
+            )
+
+        if req.template_kind == "vertical_slice":
+            vspec = PhysicsLabReportSpec(
+                title=req.title or "实验名称：匀加速直线运动",
+                display_formula=(
+                    req.formulas_text.strip().splitlines()[0]
+                    if req.formulas_text and req.formulas_text.strip()
+                    else r"v = \frac{\Delta x}{\Delta t}"
+                ),
+                table=custom_table if custom_table is not None else PhysicsLabReportSpec().table,
+                plot=custom_plot if custom_plot is not None else PhysicsLabReportSpec(seed=req.seed).plot,
+                include_correction=include_corr,
+                seed=req.seed,
+            )
+            return compile_physics_lab_report(vspec)
+
+        # Default: full_lab_report
+        fspec = FullPhysicsLabReportSpec(seed=req.seed, include_correction=include_corr, correction_count=corr_count)
+        if req.title and req.title.strip():
+            fspec.title = req.title.strip()
+        if req.prose_text and req.prose_text.strip():
+            paras = [p.strip() for p in req.prose_text.strip().splitlines() if p.strip()]
+            if len(paras) >= 1:
+                fspec.purpose_text = paras[0]
+            if len(paras) >= 2:
+                fspec.principle_text = paras[1]
+            if len(paras) >= 3:
+                fspec.procedure_text = paras[2]
+            if len(paras) >= 4:
+                fspec.analysis_text = paras[3]
+        if req.formulas_text and req.formulas_text.strip():
+            flines = [ln.strip() for ln in req.formulas_text.strip().splitlines() if ln.strip()]
+            if flines:
+                fspec.display_formula = flines[0]
+        if custom_table is not None:
+            fspec.table = custom_table
+        if custom_plot is not None:
+            fspec.plot = custom_plot
+        return compile_full_physics_lab_report(fspec)
+
+    def _build_material(self, req: GenerationRequest, enrolled: MaterialPosterior | None) -> MaterialPosterior:
+        pen_enum = PenType[req.pen_type.upper()]
+        ink_lin = parse_hex_or_rgb_to_linear(req.ink_color)
+        base_mat = make_sample_material_posterior(
+            batch_size=1,
+            pen_type=pen_enum,
+            ink_rgb_linear=ink_lin,
+            as_torch=HAS_TORCH,
+            seed=req.seed,
+        )
+        if enrolled is not None and HAS_TORCH:
+            import torch
+
+            # Keep explicit user pen_type and ink_rgb_linear, preserving enrolled style params
+            return MaterialPosterior(
+                pen_logits=base_mat.pen_logits,
+                ink_rgb_linear=base_mat.ink_rgb_linear,
+                params=enrolled.params[:1].detach().to(dtype=torch.float32),
+                logvar=enrolled.logvar[:1].detach().to(dtype=torch.float32),
+                metadata={
+                    "pen_type": req.pen_type,
+                    "ink_hex": req.ink_color,
+                    "source_provenance": "studio_user_material",
+                },
+            )
+        return base_mat
+
+    def _load_reference_image(self, req: GenerationRequest) -> np.ndarray:
+        if req.reference_image_bytes:
+            with Image.open(io.BytesIO(req.reference_image_bytes)) as img:
+                return np.asarray(img.convert("RGB"), dtype=np.uint8)
+        return build_sample_reference_photo(seed=req.seed)
+
+    def _generate_motor_ir(
+        self,
+        route: str,
+        graph: DocumentGraph,
+        writer: WriterPosterior,
+        req: GenerationRequest,
+    ) -> MotorIR:
+        imperfections: dict[str, Any] = {
+            "baseline_wobble": float(req.baseline_wobble),
+            "cell_squeeze": float(req.cell_squeeze),
+            "cross_out_prob": float(req.cross_out_prob),
+        }
+        if not HAS_TORCH:
+            return make_sample_motor_ir(graph, seed=req.seed)
+
+        model = self._get_generator(route)
+        sig = inspect.signature(model.generate)
+        kwargs: dict[str, Any] = {"seed": int(req.seed)}
+        if "imperfections" in sig.parameters:
+            kwargs["imperfections"] = imperfections
+        return model.generate(graph, writer, **kwargs)
+
+    def generate(self, req: GenerationRequest) -> GenerationResponse:
+        """Execute end-to-end enrollment -> compilation -> generation -> rendering -> validation."""
+        req.validate_fields()
+        t_start = time.perf_counter()
+        timings: dict[str, float] = {}
+
+        with tempfile.TemporaryDirectory(prefix="ow_studio_") as tmp_dir:
+            template_disk_path: Path | None = None
+            if req.template_bytes:
+                fname = req.template_filename or "uploaded_template.png"
+                suffix = Path(fname).suffix.lower() or ".png"
+                template_disk_path = Path(tmp_dir) / f"template{suffix}"
+                template_disk_path.write_bytes(req.template_bytes)
+
+            # 1. Compile DocumentGraph
+            t0 = time.perf_counter()
+            graph = self.compile_request_graph(req, template_disk_path=template_disk_path)
+            timings["compile_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+            # 2. Enroll casual handwriting photo (+ optional 15s latent TTA)
+            t0 = time.perf_counter()
+            ref_img = self._load_reference_image(req)
+            adapted = False
+            enrolled_mat: MaterialPosterior | None = None
+            if HAS_TORCH:
+                pipe = self._get_enrollment()
+                writer, enrolled_mat = pipe.encode(ref_img, seed=req.seed)
+                if req.enable_adapt:
+                    writer = pipe.adapt(
+                        ref_img,
+                        writer,
+                        budget_seconds=float(req.adapt_budget_seconds),
+                        seed=req.seed,
+                    )
+                    adapted = True
+            else:
+                writer = make_sample_writer_posterior(batch_size=1, as_torch=False, seed=req.seed)
+            timings["enroll_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+            material = self._build_material(req, enrolled_mat)
+
+            # 3. Generate MotorIR via selected route
+            t0 = time.perf_counter()
+            motor_ir = self._generate_motor_ir(req.route, graph, writer, req)
+            timings["generate_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+            # 4. Validate all 9 Frozen Contract v1.0 invariants
+            t0 = time.perf_counter()
+            val_report = validate(graph, motor_ir)
+            timings["validate_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+            # 5. Render print PDF / photo PNG via physical renderer (or PIL fallback if torch absent)
+            t0 = time.perf_counter()
+            page_size_mm = (
+                float(graph.metadata.get("page_width_mm", 210.0)),
+                float(graph.metadata.get("page_height_mm", 297.0)),
+            )
+            if template_disk_path is not None and template_disk_path.suffix.lower() in {
+                ".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".webp",
+            }:
+                template_bg: Any = template_disk_path
+            else:
+                template_bg = render_template_background(graph, dpi=int(req.dpi))
+
+            if HAS_TORCH:
+                from openwriting.renderer import render
+
+                # Keep physical tile size ~14 mm so dense full-page documents stay fast at any DPI
+                tile_px = max(32, min(128, int(round(14.0 * int(req.dpi) / 25.4))))
+                render_kwargs: dict[str, Any] = {
+                    "motor_ir": motor_ir,
+                    "material": material,
+                    "template": template_bg,
+                    "mode": req.output_mode,
+                    "dpi": int(req.dpi),
+                    "seed": int(req.seed),
+                    "page_size_mm": page_size_mm,
+                    "tile_size_px": tile_px,
+                    "device": self.device,
+                }
+                if int(req.dpi) <= 120:
+                    render_kwargs["samples_per_segment"] = 8
+                r_res = render(**render_kwargs)
+                png_bytes = r_res.png_bytes
+                pdf_bytes = r_res.pdf_bytes
+            else:
+                png_bytes, pdf_bytes = _fallback_cpu_render(graph, motor_ir, template_bg, req)
+            timings["render_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        ink_lin = parse_hex_or_rgb_to_linear(req.ink_color)
+        meta = {
+            "template_kind": req.template_kind,
+            "route": req.route,
+            "pen_type": req.pen_type,
+            "ink_color": req.ink_color,
+            "ink_rgb_linear": [round(v, 5) for v in ink_lin],
+            "output_mode": req.output_mode,
+            "dpi": int(req.dpi),
+            "seed": int(req.seed),
+            "adapted": adapted,
+            "num_nodes": graph.num_nodes,
+            "num_edges": graph.num_edges,
+            "num_segments": motor_ir.num_segments,
+            "page_size_mm": list(page_size_mm),
+            "elapsed_ms": total_ms,
+            "stage_timings_ms": timings,
+            "checkpoint_status": self.checkpoint_status(),
+            "detected_template_regions": int(graph.payload[0].get("detected_regions", 0)) if graph.num_nodes else 0,
+        }
+        return GenerationResponse(
+            png_bytes=png_bytes,
+            pdf_bytes=pdf_bytes,
+            validation=val_report.to_dict(),
+            metadata=meta,
+            graph=graph,
+            motor_ir=motor_ir,
+        )
+
+
+def _fallback_cpu_render(
+    graph: DocumentGraph,
+    motor_ir: MotorIR,
+    template_bg: Any,
+    req: GenerationRequest,
+) -> tuple[bytes, bytes | None]:
+    """Lightweight Pillow fallback when running in a PyTorch-less environment."""
+    if isinstance(template_bg, Image.Image):
+        img = template_bg.copy()
+    elif isinstance(template_bg, Path) and template_bg.suffix.lower() != ".pdf":
+        img = Image.open(template_bg).convert("RGB")
+    else:
+        img = render_template_background(graph, dpi=int(req.dpi))
+
+    page_w_mm = float(graph.metadata.get("page_width_mm", 210.0))
+    page_h_mm = float(graph.metadata.get("page_height_mm", 297.0))
+    sx = img.width / max(page_w_mm, 1.0)
+    sy = img.height / max(page_h_mm, 1.0)
+
+    draw = ImageDraw.Draw(img)
+    lin = parse_hex_or_rgb_to_linear(req.ink_color)
+    rgb = tuple(int(np.clip((c ** (1.0 / 2.2)) * 255.0, 0, 255)) for c in lin)
+    contact = motor_ir.is_contact_mask()
+    t = np.linspace(0.0, 1.0, 9, dtype=np.float32)
+    u = 1.0 - t
+    for idx in np.flatnonzero(contact).tolist():
+        c = motor_ir.bezier_mm[idx]
+        pts = (
+            (u**3)[:, None] * c[0]
+            + (3 * u**2 * t)[:, None] * c[1]
+            + (3 * u * t**2)[:, None] * c[2]
+            + (t**3)[:, None] * c[3]
+        )
+        xy = [(float(p[0]) * sx, float(p[1]) * sy) for p in pts]
+        draw.line(xy, fill=rgb, width=max(1, int(req.dpi // 90)))
+
+    png_buf = io.BytesIO()
+    img.save(png_buf, format="PNG")
+    pdf_bytes: bytes | None = None
+    if req.output_mode == "print":
+        pdf_buf = io.BytesIO()
+        img.save(pdf_buf, format="PDF", resolution=float(req.dpi))
+        pdf_bytes = pdf_buf.getvalue()
+    return png_buf.getvalue(), pdf_bytes

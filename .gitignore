@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Large model artifacts, datasets, and outputs (keep local repo <20 MB)
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.onnx
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+data/raw/
+data/processed/
+data/shards/
+runs/
+checkpoints/
+outputs/
+tmp/
+
+# IDE / OS
+.DS_Store
+.vscode/
+.idea/
