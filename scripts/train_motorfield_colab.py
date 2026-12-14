@@ -23,12 +23,14 @@ Features:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import pickle
 import random
 import shutil
 import sys
@@ -531,6 +533,91 @@ def _load_optional_enrollment_pipeline(
     return pipe
 
 
+def _convert_diffink_line_to_record(args_tuple: Tuple[Any, float]) -> Optional[TrainingRecord]:
+    """Worker-safe helper converting one DiffInkLineSample into a TrainingRecord."""
+    line, max_error_mm = args_tuple
+    from openwriting.data import fit_strokes_to_motor_ir
+
+    fit_cfg = BezierFitConfig(max_error_mm=max_error_mm)
+    chars = line.to_char_strokes(target_height_mm=9.0)
+    if not chars:
+        return None
+    b = DocumentGraphBuilder(
+        metadata={"dataset": "casia_olhwdb2", "writer_id": line.writer_id}
+    )
+    page = b.add_node(NodeType.PAGE, [0.0, 0.0, 210.0, 40.0], parent_id=-1)
+    ln = b.add_node(NodeType.LINE, [8.0, 6.0, 200.0, 24.0], parent_id=page, content=line.text)
+    irs: List[MotorIR] = []
+    prev_gid = None
+    x_cur = 10.0
+    for ch, raw_strokes in chars[:16]:
+        ir_c = fit_strokes_to_motor_ir(
+            raw_strokes,
+            config=fit_cfg,
+            source_provenance="real_single_writer",
+        )
+        if ir_c.num_segments == 0:
+            continue
+        bez = ir_c.bezier_mm.copy()
+        min_x = float(bez[..., 0].min())
+        min_y = float(bez[..., 1].min())
+        bez[..., 0] = bez[..., 0] - min_x + x_cur
+        bez[..., 1] = bez[..., 1] - min_y + 10.0
+        x0, y0 = float(bez[..., 0].min()), float(bez[..., 1].min())
+        x1, y1 = max(float(bez[..., 0].max()), x0 + 2.0), max(float(bez[..., 1].max()), y0 + 2.0)
+        gid = b.add_node(
+            NodeType.GLYPH,
+            [x0, y0, x1, y1],
+            parent_id=ln,
+            content=ch,
+            constraints=ConstraintFlag.MANDATORY | ConstraintFlag.HANDWRITTEN,
+        )
+        if prev_gid is not None:
+            b.add_edge(prev_gid, gid, EdgeType.NEXT)
+        prev_gid = gid
+        irs.append(
+            MotorIR(
+                node_id=np.full((ir_c.num_segments,), gid, dtype=np.int32),
+                stroke_id=ir_c.stroke_id,
+                operation=ir_c.operation,
+                bezier_mm=bez.astype(np.float32),
+                duration_ms=ir_c.duration_ms,
+                time_warp=ir_c.time_warp,
+                pressure=ir_c.pressure,
+                tilt_xy=ir_c.tilt_xy,
+                nib_angle=ir_c.nib_angle,
+                observation=ir_c.observation,
+                confidence=ir_c.confidence,
+                metadata=dict(ir_c.metadata),
+            )
+        )
+        x_cur = x1 + 2.0
+    if not irs:
+        return None
+    merged = MotorIR.concat(irs, reindex_strokes=True, metadata={"source_provenance": "real_single_writer"})
+    return TrainingRecord(
+        sample_id=f"olhwdb2:{line.writer_id}:{line.line_key}",
+        dataset="casia_olhwdb2",
+        domain="zh_prose",
+        source_provenance="real_single_writer",
+        writer_id=line.writer_id,
+        graph=b.build(),
+        motor_ir=merged,
+    )
+
+
+def _convert_inkml_path_to_record(args_tuple: Tuple[str, float]) -> Optional[TrainingRecord]:
+    """Worker-safe helper converting one MathWriting .inkml file into a TrainingRecord."""
+    path_str, max_error_mm = args_tuple
+    from openwriting.data import parse_inkml_file
+
+    try:
+        sample = parse_inkml_file(Path(path_str))
+        return _build_record_from_mathwriting(sample, fit_cfg=BezierFitConfig(max_error_mm=max_error_mm))
+    except Exception:
+        return None
+
+
 def load_real_training_corpus(
     *,
     data_root: Path,
@@ -539,6 +626,8 @@ def load_real_training_corpus(
     max_mathwriting: int = 2000,
     num_mixed_docs: int = 4,
     val_fraction: float = 0.15,
+    num_workers: int = 1,
+    corpus_cache: Optional[Path] = None,
     seed: int = 42,
 ) -> Tuple[List[TrainingRecord], List[TrainingRecord], Dict[str, List[MotorIR]], set[str]]:
     """Load real writer-disjoint train & val corpora from CASIA-OLHWDB (.h5/.pot) & MathWriting.
@@ -546,90 +635,61 @@ def load_real_training_corpus(
     Returns:
         (train_records, val_records, writer_ref_pool, train_writer_ids)
     """
+    if corpus_cache is not None and corpus_cache.exists():
+        t_c = time.monotonic()
+        with corpus_cache.open("rb") as fh:
+            cached = pickle.load(fh)
+        print(
+            f"[MotorField] Loaded cached corpus from {corpus_cache} in {time.monotonic() - t_c:.2f}s "
+            f"(train={len(cached[0])}, val={len(cached[1])}, writers={len(cached[3])})",
+            flush=True,
+        )
+        return cached
+
+    t_load = time.monotonic()
     rng = random.Random(seed)
     fit_cfg = BezierFitConfig(max_error_mm=0.25)
     all_records: List[TrainingRecord] = []
+    workers = max(1, int(num_workers))
 
     # 1. DiffInk / CASIA-OLHWDB 2.x online Chinese text lines (.h5)
     h5_files = sorted(list(data_root.rglob("*.h5")) + list(data_root.rglob("*.hdf5")))
     casia_count = 0
+    raw_lines: List[Any] = []
     for hf in h5_files:
-        if casia_count >= max_casia_lines:
+        if len(raw_lines) >= max_casia_lines:
             break
         try:
-            for line in iter_diffink_h5_lines(hf, max_lines=max_casia_lines - casia_count):
-                chars = line.to_char_strokes(target_height_mm=9.0)
-                if not chars:
-                    continue
-                b = DocumentGraphBuilder(
-                    metadata={"dataset": "casia_olhwdb2", "writer_id": line.writer_id}
-                )
-                page = b.add_node(NodeType.PAGE, [0.0, 0.0, 210.0, 40.0], parent_id=-1)
-                ln = b.add_node(NodeType.LINE, [8.0, 6.0, 200.0, 24.0], parent_id=page, content=line.text)
-                irs: List[MotorIR] = []
-                prev_gid = None
-                x_cur = 10.0
-                for ch, raw_strokes in chars[:16]:
-                    from openwriting.data import fit_strokes_to_motor_ir
-
-                    ir_c = fit_strokes_to_motor_ir(
-                        raw_strokes,
-                        config=fit_cfg,
-                        source_provenance="real_single_writer",
-                    )
-                    if ir_c.num_segments == 0:
-                        continue
-                    bez = ir_c.bezier_mm.copy()
-                    # Offset character into sequential horizontal line layout
-                    min_x = float(bez[..., 0].min())
-                    min_y = float(bez[..., 1].min())
-                    bez[..., 0] = bez[..., 0] - min_x + x_cur
-                    bez[..., 1] = bez[..., 1] - min_y + 10.0
-                    x0, y0 = float(bez[..., 0].min()), float(bez[..., 1].min())
-                    x1, y1 = max(float(bez[..., 0].max()), x0 + 2.0), max(float(bez[..., 1].max()), y0 + 2.0)
-                    gid = b.add_node(
-                        NodeType.GLYPH,
-                        [x0, y0, x1, y1],
-                        parent_id=ln,
-                        content=ch,
-                        constraints=ConstraintFlag.MANDATORY | ConstraintFlag.HANDWRITTEN,
-                    )
-                    if prev_gid is not None:
-                        b.add_edge(prev_gid, gid, EdgeType.NEXT)
-                    prev_gid = gid
-                    irs.append(
-                        MotorIR(
-                            node_id=np.full((ir_c.num_segments,), gid, dtype=np.int32),
-                            stroke_id=ir_c.stroke_id,
-                            operation=ir_c.operation,
-                            bezier_mm=bez.astype(np.float32),
-                            duration_ms=ir_c.duration_ms,
-                            time_warp=ir_c.time_warp,
-                            pressure=ir_c.pressure,
-                            tilt_xy=ir_c.tilt_xy,
-                            nib_angle=ir_c.nib_angle,
-                            observation=ir_c.observation,
-                            confidence=ir_c.confidence,
-                            metadata=dict(ir_c.metadata),
-                        )
-                    )
-                    x_cur = x1 + 2.0
-                if irs:
-                    merged = MotorIR.concat(irs, reindex_strokes=True, metadata={"source_provenance": "real_single_writer"})
-                    all_records.append(
-                        TrainingRecord(
-                            sample_id=f"olhwdb2:{line.writer_id}:{line.line_key}",
-                            dataset="casia_olhwdb2",
-                            domain="zh_prose",
-                            source_provenance="real_single_writer",
-                            writer_id=line.writer_id,
-                            graph=b.build(),
-                            motor_ir=merged,
-                        )
-                    )
-                    casia_count += 1
+            for line in iter_diffink_h5_lines(hf, max_lines=max_casia_lines - len(raw_lines)):
+                raw_lines.append(line)
         except ImportError:
             break
+
+    if raw_lines:
+        print(
+            f"[MotorField] Fitting {len(raw_lines)} CASIA-OLHWDB2 lines with {workers} worker(s)...",
+            flush=True,
+        )
+        if workers > 1 and len(raw_lines) >= 32:
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                for rec in ex.map(
+                    _convert_diffink_line_to_record,
+                    [(ln, fit_cfg.max_error_mm) for ln in raw_lines],
+                    chunksize=16,
+                ):
+                    if rec is not None:
+                        all_records.append(rec)
+                        casia_count += 1
+        else:
+            for ln in raw_lines:
+                rec = _convert_diffink_line_to_record((ln, fit_cfg.max_error_mm))
+                if rec is not None:
+                    all_records.append(rec)
+                    casia_count += 1
+        print(
+            f"[MotorField] Fitted {casia_count} CASIA lines in {time.monotonic() - t_load:.1f}s",
+            flush=True,
+        )
 
     # 2. CASIA-OLHWDB 1.x isolated characters (.pot) grouped per single writer into lines
     pot_files = sorted(data_root.rglob("*.pot"))
@@ -659,22 +719,60 @@ def load_real_training_corpus(
                 all_records.append(rec)
                 casia_count += 1
 
-    # 3. Google MathWriting (.inkml dir or .tgz) with REAL MEASURED timing
+    # 3. Google MathWriting (.inkml via manifest / dir / .tgz) with REAL MEASURED timing
     mw_count = 0
-    inkml_files = sorted(data_root.rglob("*.inkml"))
-    tgz_files = sorted(data_root.rglob("mathwriting*.tgz"))
-    if inkml_files:
-        for sample in iter_mathwriting_dir(data_root, max_samples=max_mathwriting):
-            rec = _build_record_from_mathwriting(sample, fit_cfg=fit_cfg)
-            if rec is not None:
-                all_records.append(rec)
-                mw_count += 1
-    elif tgz_files:
-        for sample in iter_mathwriting_tgz(tgz_files[0], max_samples=max_mathwriting):
-            rec = _build_record_from_mathwriting(sample, fit_cfg=fit_cfg)
-            if rec is not None:
-                all_records.append(rec)
-                mw_count += 1
+    mw_manifest = (manifest_dir / "mathwriting.jsonl") if (manifest_dir and (manifest_dir / "mathwriting.jsonl").exists()) else None
+    mw_paths: List[str] = []
+    if mw_manifest is not None and max_mathwriting > 0:
+        n_val_mw = max(1, int(max_mathwriting * val_fraction))
+        n_train_mw = max_mathwriting - n_val_mw
+        tr_paths: List[str] = []
+        va_paths: List[str] = []
+        for mrec in iter_manifest(mw_manifest):
+            if mrec.split == "train" and len(tr_paths) < n_train_mw:
+                tr_paths.append(str(mrec.shard_path))
+            elif mrec.split == "val" and len(va_paths) < n_val_mw:
+                va_paths.append(str(mrec.shard_path))
+            if len(tr_paths) >= n_train_mw and len(va_paths) >= n_val_mw:
+                break
+        mw_paths = tr_paths + va_paths
+
+    if mw_paths:
+        print(
+            f"[MotorField] Loading {len(mw_paths)} MathWriting InkMLs from manifest with {workers} worker(s)...",
+            flush=True,
+        )
+        if workers > 1 and len(mw_paths) >= 32:
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                for rec in ex.map(
+                    _convert_inkml_path_to_record,
+                    [(p, fit_cfg.max_error_mm) for p in mw_paths],
+                    chunksize=32,
+                ):
+                    if rec is not None:
+                        all_records.append(rec)
+                        mw_count += 1
+        else:
+            for p in mw_paths:
+                rec = _convert_inkml_path_to_record((p, fit_cfg.max_error_mm))
+                if rec is not None:
+                    all_records.append(rec)
+                    mw_count += 1
+    else:
+        has_inkml = next(data_root.rglob("*.inkml"), None) is not None
+        tgz_files = sorted(data_root.rglob("mathwriting*.tgz"))
+        if has_inkml:
+            for sample in iter_mathwriting_dir(data_root, max_samples=max_mathwriting):
+                rec = _build_record_from_mathwriting(sample, fit_cfg=fit_cfg)
+                if rec is not None:
+                    all_records.append(rec)
+                    mw_count += 1
+        elif tgz_files:
+            for sample in iter_mathwriting_tgz(tgz_files[0], max_samples=max_mathwriting):
+                rec = _build_record_from_mathwriting(sample, fit_cfg=fit_cfg)
+                if rec is not None:
+                    all_records.append(rec)
+                    mw_count += 1
 
     # Writer-disjoint split (respects frozen manifests if present, else deterministic writer hash)
     manifest_splits = _load_manifest_writer_splits(manifest_dir)
@@ -711,7 +809,19 @@ def load_real_training_corpus(
         train_recs.append(val_recs.pop())
 
     rng.shuffle(train_recs)
-    return train_recs, val_recs, writer_ref_pool, train_writers
+    result = (train_recs, val_recs, writer_ref_pool, train_writers)
+    print(
+        f"[MotorField] Corpus ready in {time.monotonic() - t_load:.1f}s: "
+        f"train={len(train_recs)} val={len(val_recs)} casia={casia_count} mw={mw_count} train_writers={len(train_writers)}",
+        flush=True,
+    )
+    if corpus_cache is not None:
+        corpus_cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp_c = corpus_cache.with_suffix(corpus_cache.suffix + ".tmp")
+        with tmp_c.open("wb") as fh:
+            pickle.dump(result, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_c, corpus_cache)
+    return result
 
 
 def _pick_heldout_writer_ref(
@@ -1029,6 +1139,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
 
     # 1. Load writer-disjoint real corpus (+ procedural mixed documents)
     manifest_dir = Path(args.manifest_dir) if args.manifest_dir else None
+    corpus_cache = Path(args.corpus_cache) if getattr(args, "corpus_cache", None) else None
     train_recs, val_recs, writer_ref_pool, train_writers = load_real_training_corpus(
         data_root=data_root,
         manifest_dir=manifest_dir,
@@ -1036,6 +1147,8 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         max_mathwriting=args.max_mathwriting,
         num_mixed_docs=args.num_mixed_docs,
         val_fraction=args.val_fraction,
+        num_workers=getattr(args, "num_workers", 1),
+        corpus_cache=corpus_cache,
         seed=args.seed,
     )
     if not train_recs:
@@ -1208,6 +1321,13 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                 max_eval_samples=args.max_eval_samples,
                 seed=args.seed,
             )
+            print(
+                f"[MotorField:EVAL] step={step} val_loss={eval_res['val_loss']:.4f} "
+                f"val_chamfer={eval_res['val_l_chamfer']:.4f} val_bound={eval_res['val_l_boundary']:.4f} "
+                f"var_acc={eval_res['val_variant_acc']:.3f} d_repeat={eval_res['d_repeat_mean']:.4f} "
+                f"report_pass={eval_res['full_report_passed']} ligs={eval_res['full_report_visible_ligatures']}/{eval_res['full_report_eligible_boundaries']}",
+                flush=True,
+            )
             if eval_res["val_loss"] < best_val_loss:
                 best_val_loss = eval_res["val_loss"]
                 _save_colab_checkpoint(
@@ -1289,6 +1409,8 @@ def run_smoke_test(args: argparse.Namespace) -> Dict[str, Any]:
         a1.log_every = 1
         a1.ablation_canonical_only = False
         a1.resume = None
+        a1.num_workers = 1
+        a1.corpus_cache = None
         sum_part = run_training(a1)
         assert (run_full_dir / "latest.pt").exists()
         assert (run_full_dir / "best.pt").exists()
@@ -1351,6 +1473,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--enrollment-ckpt", type=str, default=None, help="Optional trained EnrollmentPipeline checkpoint")
     p.add_argument("--output-dir", type=str, default="/content/openwriting/runs/motorfield")
     p.add_argument("--stroke-bank-cache", type=str, default=None)
+    p.add_argument("--corpus-cache", type=str, default=None, help="Optional .pkl path caching fitted real TrainingRecords")
+    p.add_argument("--num-workers", type=int, default=1, help="Parallel CPU workers for real Bezier corpus loading")
     p.add_argument("--rebuild-bank-cache", action="store_true")
     p.add_argument("--num-variants", type=int, default=4)
     p.add_argument("--max-casia-lines", type=int, default=8000)

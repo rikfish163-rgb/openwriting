@@ -257,6 +257,11 @@ class GPUCounterfactualAugmentor(nn.Module):
             return (rgb * shadow + noise).clamp(0.0, 1.0)
 
         # Default: "random_counterfactual" (batched GPU training augmentation)
+        # Keep 25% of bags as clean black gel on white paper (matching W1-CrossMaterial enroll!)
+        # and 75% as full randomized counterfactuals (pencil/ballpoint/grid/ruling/shadows),
+        # so within every PK batch a writer's 2 views contrast clean vs adversarial materials!
+        is_clean_gel = (torch.rand((b, 1, 1, 1, 1), device=dev, generator=gen) < 0.25)
+
         # 1. Per-bag stroke thickness morphology (dilation vs neutral vs erosion)
         dilated = F.max_pool2d(flat_ink, kernel_size=3, stride=1, padding=1)
         eroded = -F.max_pool2d(-flat_ink, kernel_size=3, stride=1, padding=1)
@@ -305,8 +310,12 @@ class GPUCounterfactualAugmentor(nn.Module):
         illum = (base_illum + gx * self.grid_x.unsqueeze(2) + gy * self.grid_y.unsqueeze(2)).clamp(0.60, 1.08)
         noise_std = torch.rand((b, 1, 1, 1, 1), device=dev, generator=gen) * 0.024 + 0.004
         noise = torch.randn((b, n, 3, h, w), device=dev, generator=gen) * noise_std
+        cf_rgb = (rgb * illum + noise).clamp(0.0, 1.0)
 
-        return (rgb * illum + noise).clamp(0.0, 1.0)
+        clean_paper = torch.tensor([0.985, 0.985, 0.980], device=dev).view(1, 1, 3, 1, 1)
+        clean_k = -torch.log(torch.tensor([0.035, 0.035, 0.042], device=dev)).view(1, 1, 3, 1, 1)
+        clean_rgb = (clean_paper * torch.exp(-(ink.unsqueeze(2) * 1.45) * clean_k)).clamp(0.0, 1.0)
+        return torch.where(is_clean_gel, clean_rgb, cf_rgb)
 
 
 # ---------------------------------------------------------------------------
@@ -951,12 +960,11 @@ def evaluate_w3_w4_10k_stress(
 
     n_real, dim = real_en_c.shape
     n_known_est = max(2, int(round(target_writers * 0.8)))
-    # Predict open-set cosine threshold strictly from VAL statistics + gallery size K (zero test peeking)
+    # Predict open-set cosine threshold strictly from VAL statistics + hypersphere geometry + K (zero test peeking)
     val_gen_med = float(np.median(v_same))
-    val_imp_med = float(np.median(v_diff))
-    hypersphere_imp_std = max(float(np.std(v_diff)), 1.0 / math.sqrt(float(dim)))
-    expected_max_imp_cos = val_imp_med + hypersphere_imp_std * math.sqrt(2.0 * math.log(float(n_known_est)))
-    open_set_cos_thr = 0.5 * (val_gen_med + expected_max_imp_cos)
+    hypersphere_imp_std = 1.0 / math.sqrt(float(dim))
+    expected_max_imp_cos = hypersphere_imp_std * math.sqrt(2.0 * math.log(float(n_known_est)))
+    open_set_cos_thr = float(np.clip(0.5 * (val_gen_med + expected_max_imp_cos), expected_max_imp_cos + 0.02, 0.92))
     cos_bias = -cos_scale * open_set_cos_thr
 
     rng = np.random.default_rng(seed)
@@ -1071,33 +1079,52 @@ def train_and_evaluate_verifier(args: argparse.Namespace) -> dict[str, Any]:
     )
     augmentor = GPUCounterfactualAugmentor().to(device)
 
-    # 3. Independent 37.25M 3-branch WriterVerifier + SubCenterArcFace (margin warmup) + SupCon
+    # 3. Independent 37.26M 3-branch WriterVerifier (with BNNeck) + SubCenterArcFace + SupCon
     cfg = VerifierConfig.from_preset(preset)  # type: ignore[arg-type]
     model = WriterVerifier(cfg).to(device)
+    use_grad_ckpt = bool(args.grad_checkpoint and not args.smoke)
+    model.set_grad_checkpointing(use_grad_ckpt)
+
     n_train_classes = len(train_pool_list)
     target_margin = float(args.arcface_margin)
     branch_target_margin = round(target_margin * 0.65, 3)
+    init_scale = 14.0
+    target_scale = 26.0
+    branch_init_scale = 12.0
+    branch_target_scale = 20.0
 
     head = SubCenterArcFace(
         embed_dim=cfg.embed_dim,
         num_classes=n_train_classes,
         num_subcenters=3,
-        scale=30.0,
-        margin=0.0,  # Warmed up smoothly from 0.0 -> target_margin!
+        scale=init_scale,
+        margin=0.0,  # Pure cosine-CE warmup first, symmetry-gated ramp afterwards!
     ).to(device)
     branch_heads = nn.ModuleDict(
         {
-            bname: SubCenterArcFace(cfg.embed_dim, n_train_classes, num_subcenters=2, scale=24.0, margin=0.0)
+            bname: SubCenterArcFace(cfg.embed_dim, n_train_classes, num_subcenters=2, scale=branch_init_scale, margin=0.0)
             for bname in ("global", "local", "rhythm")
         }
     ).to(device)
-    supcon = SupConLoss(temperature=0.07)
+    supcon = SupConLoss(temperature=0.10)
 
-    all_params = list(model.parameters()) + list(head.parameters()) + list(branch_heads.parameters())
-    optimizer = AdamW(all_params, lr=args.lr, weight_decay=1e-2, betas=(0.9, 0.95))
+    # Separate param groups: ZERO weight decay on ArcFace class prototypes and norms/biases!
+    backbone_decay = [p for n, p in model.named_parameters() if p.requires_grad and p.ndim >= 2]
+    backbone_nodecay = [p for n, p in model.named_parameters() if p.requires_grad and p.ndim < 2]
+    head_params = [p for p in list(head.parameters()) + list(branch_heads.parameters()) if p.requires_grad]
+    all_params = backbone_decay + backbone_nodecay + head_params
+    optimizer = AdamW(
+        [
+            {"params": backbone_decay, "lr": args.lr, "weight_decay": 1e-2},
+            {"params": backbone_nodecay, "lr": args.lr, "weight_decay": 0.0},
+            {"params": head_params, "lr": args.lr * 2.0, "weight_decay": 0.0},
+        ],
+        betas=(0.9, 0.95),
+    )
 
-    warmup_steps = max(1, int(round(total_steps * 0.10)))
-    margin_warmup_steps = max(1, int(round(total_steps * 0.20)))
+    warmup_steps = max(1, int(round(total_steps * 0.06)))
+    margin_start_step = int(round(total_steps * 0.25))
+    margin_end_step = max(margin_start_step + 1, int(round(total_steps * 0.60)))
 
     def _lr_lambda(step: int) -> float:
         if step < warmup_steps:
@@ -1120,86 +1147,187 @@ def train_and_evaluate_verifier(args: argparse.Namespace) -> dict[str, Any]:
         start_step = int(ckpt["step"])
         best_val_eer = float(ckpt.get("best_val_eer", 1.0))
 
-    # 4. High-Throughput GPU Training Loop
+    # 4. High-Throughput GPU Training Loop with Live Telemetry & Symmetry-Gated Margin
     eval_bag_chars = 16 if args.smoke else args.eval_chars
     eval_every = max(1, total_steps // 2) if args.smoke else args.eval_every
+    log_every = max(1, total_steps // 4) if args.smoke else args.log_every
+    eval_bs = min(16, args.eval_batch_size) if args.smoke else args.eval_batch_size
+    grad_accum = 1 if args.smoke else max(1, int(args.grad_accum))
     last_ckpt_time = time.monotonic()
     history: list[dict[str, float]] = []
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
+    print(
+        f"[init] WriterVerifier({preset}, {model.count_parameters():,} params) | "
+        f"train/val/test={len(train_p)}/{len(val_p)}/{len(test_p)} writers | "
+        f"P={batch_writers}x2 bags (accum={grad_accum}), bag={bag_size}, steps={total_steps}, "
+        f"lr={args.lr:.1e}, grad_ckpt={use_grad_ckpt}, bf16={use_bf16}, eval_bs={eval_bs}",
+        flush=True,
+    )
+
     t_train_start = time.perf_counter()
     data_iter = iter(loader)
+    symmetry_broken = False
+    ema_acc = 0.0
+    ema_sep = 0.0
+    high_cos_neg_streak = 0
 
     for step in range(start_step, total_steps):
-        try:
-            patches_u8, pmask_t, rseq_t, labels_t = next(data_iter)
-        except StopIteration:
-            data_iter = iter(loader)
-            patches_u8, pmask_t, rseq_t, labels_t = next(data_iter)
-
-        # Smooth ArcFace margin warmup: 0.0 -> target_margin over first 20% of steps
-        m_frac = min(1.0, float(step + 1) / float(margin_warmup_steps))
-        cur_margin = target_margin * m_frac
+        # Symmetry-gated scale & ArcFace margin schedule:
+        # Phase 1 (0..25%): pure cosine CE (m=0, s=14->18) + SupCon breaks symmetry cleanly.
+        # Phase 2 (25..60%): ramp scale 14->26 & margin 0->target ONLY once symmetry is broken!
+        if step < margin_start_step:
+            ramp = 0.0
+            cur_scale = init_scale + 4.0 * (float(step) / float(max(margin_start_step, 1)))
+            cur_b_scale = branch_init_scale + 2.0 * (float(step) / float(max(margin_start_step, 1)))
+        else:
+            raw_ramp = min(1.0, float(step - margin_start_step) / float(max(margin_end_step - margin_start_step, 1)))
+            ramp = raw_ramp if symmetry_broken else 0.0
+            cur_scale = init_scale + 4.0 + (target_scale - (init_scale + 4.0)) * ramp
+            cur_b_scale = branch_init_scale + 2.0 + (branch_target_scale - (branch_init_scale + 2.0)) * ramp
+        cur_margin = target_margin * ramp
+        head.set_scale(cur_scale)
         head.set_margin(cur_margin)
         for bh in branch_heads.values():
-            bh.set_margin(branch_target_margin * m_frac)
-
-        patches_u8 = patches_u8.to(device, non_blocking=True)
-        pmask_t = pmask_t.to(device, non_blocking=True)
-        rseq_t = rseq_t.to(device, non_blocking=True)
-        labels_t = labels_t.to(device, non_blocking=True)
-
-        # Fused GPU counterfactual augmentation (<1 ms!)
-        with torch.no_grad():
-            imgs_t = augmentor(patches_u8, mode="random_counterfactual")
+            bh.set_scale(cur_b_scale)
+            bh.set_margin(branch_target_margin * ramp)
 
         model.train()
         head.train()
         branch_heads.train()
         optimizer.zero_grad(set_to_none=True)
 
-        if use_bf16:
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        step_loss = 0.0
+        step_arc = 0.0
+        step_aux = 0.0
+        step_supcon = 0.0
+        step_cos_pos = 0.0
+        step_cos_neg = 0.0
+        step_acc = 0.0
+        last_gates: list[float] = [0.333, 0.333, 0.333]
+
+        for _ in range(grad_accum):
+            try:
+                patches_u8, pmask_t, rseq_t, labels_t = next(data_iter)
+            except StopIteration:
+                data_iter = iter(loader)
+                patches_u8, pmask_t, rseq_t, labels_t = next(data_iter)
+
+            patches_u8 = patches_u8.to(device, non_blocking=True)
+            pmask_t = pmask_t.to(device, non_blocking=True)
+            rseq_t = rseq_t.to(device, non_blocking=True)
+            labels_t = labels_t.to(device, non_blocking=True)
+
+            with torch.no_grad():
+                imgs_t = augmentor(patches_u8, mode="random_counterfactual")
+
+            if use_bf16:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    out = model(imgs_t, rseq_t, patch_mask=pmask_t, rhythm_mask=pmask_t, return_branches=True)
+                    logits_main = head(out["embedding"], labels_t)
+                    loss_arc = F.cross_entropy(logits_main, labels_t)
+                    loss_aux = sum(
+                        F.cross_entropy(branch_heads[b](out[b], labels_t), labels_t)
+                        for b in ("global", "local", "rhythm")
+                    ) / 3.0
+                    loss_supcon = supcon(out["embedding"], labels_t)
+                    loss = (loss_arc + 0.25 * loss_aux + args.supcon_weight * loss_supcon) / float(grad_accum)
+            else:
                 out = model(imgs_t, rseq_t, patch_mask=pmask_t, rhythm_mask=pmask_t, return_branches=True)
-                loss_arc = F.cross_entropy(head(out["embedding"], labels_t), labels_t)
+                logits_main = head(out["embedding"], labels_t)
+                loss_arc = F.cross_entropy(logits_main, labels_t)
                 loss_aux = sum(
                     F.cross_entropy(branch_heads[b](out[b], labels_t), labels_t)
                     for b in ("global", "local", "rhythm")
                 ) / 3.0
                 loss_supcon = supcon(out["embedding"], labels_t)
-                loss = loss_arc + 0.25 * loss_aux + args.supcon_weight * loss_supcon
-        else:
-            out = model(imgs_t, rseq_t, patch_mask=pmask_t, rhythm_mask=pmask_t, return_branches=True)
-            loss_arc = F.cross_entropy(head(out["embedding"], labels_t), labels_t)
-            loss_aux = sum(
-                F.cross_entropy(branch_heads[b](out[b], labels_t), labels_t)
-                for b in ("global", "local", "rhythm")
-            ) / 3.0
-            loss_supcon = supcon(out["embedding"], labels_t)
-            loss = loss_arc + 0.25 * loss_aux + args.supcon_weight * loss_supcon
+                loss = (loss_arc + 0.25 * loss_aux + args.supcon_weight * loss_supcon) / float(grad_accum)
 
-        loss.backward()
+            loss.backward()
+
+            with torch.no_grad():
+                emb_f = out["embedding"].detach().float()
+                bsz = emb_f.shape[0]
+                half = bsz // 2
+                c_pos = float((emb_f[:half] * emb_f[half : 2 * half]).sum(dim=-1).mean().item()) if half > 0 else 0.0
+                c_mat = emb_f @ emb_f.T
+                lbl_eq = labels_t.view(-1, 1) == labels_t.view(1, -1)
+                neg_vals = c_mat[~lbl_eq]
+                c_neg = float(neg_vals.mean().item()) if neg_vals.numel() > 0 else 0.0
+                # Measure clean inference top-1 accuracy (no margin)
+                clean_logits = head(emb_f, None)
+                acc_b = float((clean_logits.argmax(dim=-1) == labels_t).float().mean().item())
+                step_loss += float(loss.detach().item())
+                step_arc += float(loss_arc.detach().item()) / float(grad_accum)
+                step_aux += float(loss_aux.detach().item()) / float(grad_accum)
+                step_supcon += float(loss_supcon.detach().item()) / float(grad_accum)
+                step_cos_pos += c_pos / float(grad_accum)
+                step_cos_neg += c_neg / float(grad_accum)
+                step_acc += acc_b / float(grad_accum)
+                last_gates = [round(float(v), 3) for v in out["gates"].detach().float().mean(dim=0).tolist()]
+
         grad_norm = float(torch.nn.utils.clip_grad_norm_(all_params, 1.0).item())
         optimizer.step()
         scheduler.step()
 
+        ema_acc = 0.90 * ema_acc + 0.10 * step_acc if step > start_step else step_acc
+        ema_sep = 0.90 * ema_sep + 0.10 * (step_cos_pos - step_cos_neg) if step > start_step else (step_cos_pos - step_cos_neg)
+        if ema_acc >= 0.12 or ema_sep >= 0.18:
+            symmetry_broken = True
+
         history.append(
             {
                 "step": float(step + 1),
-                "loss": float(loss.detach().item()),
-                "loss_arc": float(loss_arc.detach().item()),
-                "loss_supcon": float(loss_supcon.detach().item()),
+                "loss": step_loss,
+                "loss_arc": step_arc,
+                "loss_aux": step_aux,
+                "loss_supcon": step_supcon,
+                "cos_pos": step_cos_pos,
+                "cos_neg": step_cos_neg,
+                "train_acc": step_acc,
+                "scale": cur_scale,
                 "margin": cur_margin,
                 "grad_norm": grad_norm,
                 "lr": float(scheduler.get_last_lr()[0]),
             }
         )
 
-        # Periodic validation EER tracking & best checkpoint snapshot
+        if (step + 1) % log_every == 0 or (step + 1) == 1 or (step + 1) == total_steps:
+            el = max(time.perf_counter() - t_train_start, 1e-6)
+            sps = float(step + 1 - start_step) / el
+            print(
+                f"[step {step+1:4d}/{total_steps}] loss={step_loss:.3f} (arc={step_arc:.3f} aux={step_aux:.3f} supcon={step_supcon:.3f}) | "
+                f"s={cur_scale:.1f} m={cur_margin:.3f} | cos_pos={step_cos_pos:+.3f} cos_neg={step_cos_neg:+.3f} | "
+                f"acc={step_acc*100:5.1f}% | gates={last_gates} | gnorm={grad_norm:.2f} | {sps:.2f} step/s",
+                flush=True,
+            )
+            if step_cos_neg > 0.85:
+                high_cos_neg_streak += 1
+                if high_cos_neg_streak >= 3:
+                    print(
+                        f"[WARN] Potential embedding collapse detected at step {step+1}: cos_neg={step_cos_neg:.4f}!",
+                        flush=True,
+                    )
+            else:
+                high_cos_neg_streak = 0
+
+        # Periodic validation EER tracking (both clean W1 and U5 W1-CrossMaterial!) & best checkpoint snapshot
         if (step + 1) % eval_every == 0 or (step + 1) == total_steps:
-            val_wids_tmp, v_en_tmp, v_pr_tmp = extract_enroll_probe_embeddings(
+            val_wids_tmp, v_en_clean, v_pr_clean = extract_enroll_probe_embeddings(
+                model,
+                augmentor,
+                val_p,
+                bag_size=eval_bag_chars,
+                enroll_mode="clean_black_gel",
+                probe_mode="clean_black_gel",
+                device=device,
+                use_bf16=use_bf16,
+                seed=args.seed + 10,
+                eval_batch_size=eval_bs,
+            )
+            _, v_en_cm, v_pr_cm = extract_enroll_probe_embeddings(
                 model,
                 augmentor,
                 val_p,
@@ -1208,17 +1336,48 @@ def train_and_evaluate_verifier(args: argparse.Namespace) -> dict[str, Any]:
                 probe_mode="adversarial_pencil_ballpoint_grid",
                 device=device,
                 use_bf16=use_bf16,
-                seed=args.seed + 10,
+                seed=args.seed + 11,
+                eval_batch_size=eval_bs,
             )
-            cos_mat = v_pr_tmp @ v_en_tmp.T
             nv = len(val_wids_tmp)
-            v_eer = compute_eer(
-                np.concatenate([np.diag(cos_mat), cos_mat[~np.eye(nv, dtype=bool)]]),
+            eye = np.eye(nv, dtype=bool)
+            cos_clean = v_pr_clean @ v_en_clean.T
+            v_eer_clean = compute_eer(
+                np.concatenate([np.diag(cos_clean), cos_clean[~eye]]),
                 np.concatenate([np.ones(nv), np.zeros(nv * (nv - 1))]),
             ).eer
-            if v_eer <= best_val_eer or best_state_dict is None:
-                best_val_eer = float(v_eer)
+            cos_cm = v_pr_cm @ v_en_cm.T
+            v_eer_cm = compute_eer(
+                np.concatenate([np.diag(cos_cm), cos_cm[~eye]]),
+                np.concatenate([np.ones(nv), np.zeros(nv * (nv - 1))]),
+            ).eer
+            val_off_cos = float(cos_clean[~eye].mean())
+            if v_eer_clean < 0.35 or v_eer_cm < 0.35:
+                symmetry_broken = True
+
+            is_best = v_eer_cm <= best_val_eer or best_state_dict is None
+            if is_best:
+                best_val_eer = float(v_eer_cm)
                 best_state_dict = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                tmp_best = (output_dir / "verifier_best.pt").with_suffix(".pt.tmp")
+                torch.save(
+                    {
+                        "step": step + 1,
+                        "preset": preset,
+                        "config": cfg.to_dict(),
+                        "model_state_dict": best_state_dict,
+                        "best_val_eer": best_val_eer,
+                    },
+                    tmp_best,
+                )
+                os.replace(tmp_best, output_dir / "verifier_best.pt")
+
+            print(
+                f"[eval {step+1:4d}/{total_steps}] val_clean_EER={v_eer_clean*100:.2f}% | "
+                f"val_CrossMat_EER={v_eer_cm*100:.2f}% (best={best_val_eer*100:.2f}%{' *' if is_best else ''}) | "
+                f"val_cos_offdiag={val_off_cos:+.4f} | sym_broken={symmetry_broken}",
+                flush=True,
+            )
 
         if (time.monotonic() - last_ckpt_time) >= 900.0 or (step + 1) == total_steps:
             ckpt_path = output_dir / "verifier_latest.pt"
@@ -1258,6 +1417,7 @@ def train_and_evaluate_verifier(args: argparse.Namespace) -> dict[str, Any]:
         device=device,
         use_bf16=use_bf16,
         seed=args.seed + 101,
+        eval_batch_size=eval_bs,
     )
     plda_dim = min(96, cfg.embed_dim // 2, max(2, len(val_wids) - 1))
     scorer = PLDACalibratedLLRScorer(latent_dim=plda_dim)
@@ -1299,6 +1459,7 @@ def train_and_evaluate_verifier(args: argparse.Namespace) -> dict[str, Any]:
         device=device,
         use_bf16=use_bf16,
         seed=args.seed + 201,
+        eval_batch_size=eval_bs,
     )
     w1_metrics = evaluate_w1_cohort(
         test_wids, test_en, test_pr, scorer, cohort_provenance=cohort_prov, bag_chars=eval_bag_chars, protocol_name="W1"
@@ -1317,6 +1478,7 @@ def train_and_evaluate_verifier(args: argparse.Namespace) -> dict[str, Any]:
         device=device,
         use_bf16=use_bf16,
         seed=args.seed + 301,
+        eval_batch_size=eval_bs,
     )
     w1_cross_material = evaluate_w1_cohort(
         cm_wids,
@@ -1450,11 +1612,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--data-root", type=str, default="/content/openwriting/raw")
     p.add_argument("--output-dir", type=str, default="/tmp/openwriting_verifier")
     p.add_argument("--preset", choices=("tiny", "full"), default="full")
-    p.add_argument("--total-steps", type=int, default=5000, help="Total training steps for full A100 run (4000-6000 recommended).")
+    p.add_argument("--total-steps", type=int, default=4000, help="Total training steps for full GPU run (3000-5000 recommended).")
     p.add_argument("--smoke-steps", type=int, default=12, help="Training steps in --smoke mode.")
-    p.add_argument("--eval-every", type=int, default=500, help="Validate cosine EER & snapshot best weights every N steps.")
+    p.add_argument("--log-every", type=int, default=50, help="Print live training telemetry every N steps (flush=True).")
+    p.add_argument("--eval-every", type=int, default=250, help="Validate clean + CrossMat cosine EER & snapshot best weights every N steps.")
+    p.add_argument("--eval-batch-size", type=int, default=12, help="Eval batch size (default 12 fits L4 24GB cleanly without allocator spikes).")
     p.add_argument("--batch-writers", type=int, default=16, help="Number of distinct writers P per PK-batch (total bags = 2*P).")
-    p.add_argument("--bag-size", type=int, default=20, help="Max characters per training bag.")
+    p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation steps for larger effective batch.")
+    p.add_argument("--grad-checkpoint", action="store_true", default=True, help="Activation checkpointing on CNN branches (enables P=16 on L4 24GB).")
+    p.add_argument("--no-grad-checkpoint", dest="grad_checkpoint", action="store_false")
+    p.add_argument("--bag-size", type=int, default=16, help="Max characters per training bag.")
     p.add_argument("--eval-chars", type=int, default=30, help="Characters per text-independent eval bag.")
     p.add_argument("--max-writers", type=int, default=1020)
     p.add_argument("--max-chars-per-writer", type=int, default=400, help="Real characters cached in uint8 RAM per writer.")
@@ -1463,9 +1630,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--val-ratio", type=float, default=0.20)
     p.add_argument("--test-ratio", type=float, default=0.25)
     p.add_argument("--w3-writers", type=int, default=10_000)
-    p.add_argument("--arcface-margin", type=float, default=0.30, help="Target ArcFace angular margin after 20%% linear warmup.")
+    p.add_argument("--arcface-margin", type=float, default=0.25, help="Target ArcFace angular margin after symmetry-gated warmup.")
     p.add_argument("--supcon-weight", type=float, default=0.5, help="Weight of PK-batch Supervised Contrastive Loss.")
-    p.add_argument("--lr", type=float, default=4e-4)
+    p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--bf16", action="store_true", default=True)

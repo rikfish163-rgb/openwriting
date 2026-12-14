@@ -1106,3 +1106,79 @@ def test_u4_drop_segment_training_only_and_clutter_counterfactuals() -> None:
     assert torch.isfinite(ref_gpu.rgb).all() and torch.isfinite(ref_gpu.handwriting).all()
 
 
+def test_bf16_nll_kl_and_motor_dictionary_no_catastrophic_cancellation() -> None:
+    """Regression test for BF16 catastrophic cancellation in predictive NLL, TTA NLL, and KL."""
+    import importlib.util
+    import math
+    import sys
+
+    from openwriting.enrollment.adapt import _expected_evidence_nll
+    from openwriting.enrollment.motor_dictionary import gaussian_kl_divergence
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "train_enrollment_colab.py"
+    spec = importlib.util.spec_from_file_location("train_enrollment_colab_bf16", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["train_enrollment_colab_bf16"] = mod
+    spec.loader.exec_module(mod)
+
+    device = torch.device("cuda" if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else "cpu")
+    b, m = 4, 32
+
+    # Stress-test large identical mean magnitudes (|mu| = |y| = 50.0) & sharp logvar (-6.0)
+    # under BF16 autocast: algebraic t1 + t2 + t3 would suffer massive negative cancellation!
+    mu = torch.full((b, 96, 32), 50.0, device=device, dtype=torch.float32, requires_grad=True)
+    lv = torch.full((b, 96, 32), -6.0, device=device, dtype=torch.float32, requires_grad=True)
+    y = torch.full((b, m, 32), 50.0, device=device, dtype=torch.float32, requires_grad=True)
+    obs_lv = torch.full((b, m, 32), -6.0, device=device, dtype=torch.float32, requires_grad=True)
+    fam_p = torch.full((b, m, 96), 1.0 / 96.0, device=device, dtype=torch.float32)
+    rel = torch.ones((b, m), device=device, dtype=torch.float32)
+    val = torch.ones((b, m), device=device, dtype=torch.bool)
+    pid = torch.arange(m, device=device, dtype=torch.int32).unsqueeze(0).expand(b, -1)
+
+    w_post = WriterPosterior(
+        global_mean=torch.zeros(b, 256, device=device),
+        global_logvar=torch.zeros(b, 256, device=device),
+        gesture_mean=mu,
+        gesture_logvar=lv,
+        gesture_evidence=torch.ones(b, 96, device=device),
+        rhythm=torch.zeros(b, 32, device=device),
+        constraint_style=torch.zeros(b, 32, device=device),
+        quality=torch.ones(b, 1, device=device),
+    )
+    ev = GestureEvidence(
+        family_prob=fam_p,
+        mean=y,
+        logvar=obs_lv,
+        reliability=rel,
+        patch_id=pid,
+        valid=val,
+    )
+
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
+        nll = mod.compute_gesture_predictive_nll(w_post, ev)
+        tta_nll = _expected_evidence_nll(w_post, ev)
+        kl = gaussian_kl_divergence(mu, lv, mu.detach(), lv.detach(), reduce_dims=(-2, -1))
+        dict_mod = MotorDictionary().to(device)
+        post_md = dict_mod(ev)
+        gid = mod.compute_gesture_dictionary_contrastive_loss(w_post, w_post)
+
+    # Exact mathematical lower bound for post_lv=-4, obs_lv=-3 (diff_sq == 0 here!).
+    expected_lower = 0.5 * math.log(max(0.05, math.exp(-4.0) + math.exp(-3.0)))
+    assert nll.dtype == torch.float32
+    assert torch.isfinite(nll)
+    assert abs(float(nll.item()) - expected_lower) < 1e-4, f"Expected {expected_lower}, got {nll.item()}"
+    assert tta_nll.dtype == torch.float32 and float(tta_nll.item()) >= 0.0
+    assert kl.dtype == torch.float32 and float(kl.min().item()) >= 0.0 and float(kl.max().item()) < 1e-4
+    assert post_md.gesture_mean.dtype == torch.float32
+    assert torch.isfinite(post_md.gesture_mean).all() and torch.isfinite(post_md.gesture_logvar).all()
+    assert torch.isfinite(gid) and float(gid.item()) >= 0.0
+
+    # Gradients must be finite and non-exploding.
+    (nll + tta_nll + gid).backward()
+    assert mu.grad is not None and torch.isfinite(mu.grad).all()
+    assert lv.grad is not None and torch.isfinite(lv.grad).all()
+    assert y.grad is not None and torch.isfinite(y.grad).all()
+
+
+

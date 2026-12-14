@@ -136,6 +136,7 @@ class EnrollmentTrainConfig:
     # Loss weights (Breakthrough I E02 + Breakthrough III E05 + SoftSeg clutter supervision)
     w_writer_id: float = 1.0
     w_gesture_pred: float = 0.5
+    w_gest_id: float = 0.25
     w_geom_stat: float = 0.3
     w_inv: float = 0.5
     w_swap: float = 0.5
@@ -145,11 +146,12 @@ class EnrollmentTrainConfig:
     w_prior_kl: float = 1e-3
     w_fam_balance: float = 0.05
 
-    # Counterfactual tile rendering
+    # Counterfactual tile rendering (run once per optimizer step / cf_every_steps for high GPU util)
     cf_tiles_per_step: int = 4
+    cf_every_steps: int = 1
     cf_use_r2: bool = True
     cf_apply_camera: bool = True
-    cf_samples_per_segment: int = 12
+    cf_samples_per_segment: int = 10
 
     # Checkpointing & evaluation
     checkpoint_interval_sec: float = 900.0  # 15 minutes
@@ -1481,10 +1483,10 @@ def build_counterfactual_reference_batches(
 
     # 12mm x 12mm tile at 203.2 DPI == exact 96x96 pixels!
     tile_dpi = 203.2
-    for i, mir in enumerate(motor_irs):
-        swap_idx = (i + 1) % k
-        seed_base = int(rng.integers(1, 100_000))
-        with torch.no_grad():
+    with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
+        for i, mir in enumerate(motor_irs):
+            swap_idx = (i + 1) % k
+            seed_base = int(rng.integers(1, 100_000))
             rendered = render_counterfactual_tiles(
                 mir,
                 materials=[mats_a[i], mats_b[i], mats_b[swap_idx]],
@@ -1499,9 +1501,9 @@ def build_counterfactual_reference_batches(
                 samples_per_segment=samples_per_segment,
                 device=device,
             )  # [3, 3, 96, 96]
-        tiles_a_list.append(rendered[0])
-        tiles_b_list.append(rendered[1])
-        tiles_swap_list.append(rendered[2])
+            tiles_a_list.append(rendered[0])
+            tiles_b_list.append(rendered[1])
+            tiles_swap_list.append(rendered[2])
 
     seg_losses: List[torch.Tensor] = []
 
@@ -1515,12 +1517,13 @@ def build_counterfactual_reference_batches(
                 max_rot_deg=max_rot_deg,
             )
             seg = pipeline.preprocessor.segmenter(clut_rgb)
-            # Auxiliary continuous soft-segmentation supervision against known synthetic clutter.
-            l_seg = (
-                F.l1_loss(seg.ruling_grid, gt_rule)
-                + F.l1_loss(seg.printed_text, gt_print)
-                + F.l1_loss(seg.occlusion, gt_occ)
-            )
+            # Auxiliary continuous soft-segmentation supervision in FP32 against synthetic clutter.
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                l_seg = (
+                    F.l1_loss(seg.ruling_grid.float(), gt_rule.float())
+                    + F.l1_loss(seg.printed_text.float(), gt_print.float())
+                    + F.l1_loss(seg.occlusion.float(), gt_occ.float())
+                )
             seg_losses.append(l_seg)
             used_rgb = clut_rgb
         else:
@@ -1605,45 +1608,119 @@ class EnrollmentAuxHeads(nn.Module):
             g_m = w.gesture_mean     # [B, 96, 32]
             g_lv = w.gesture_logvar  # [B, 96, 32]
             assert isinstance(ev, torch.Tensor) and isinstance(g_m, torch.Tensor) and isinstance(g_lv, torch.Tensor)
-            ev_w = ev / ev.sum(dim=-1, keepdim=True).clamp(min=1e-6)  # [B, 96]
-            pooled_mean = (g_m * ev_w.unsqueeze(-1)).sum(dim=1)  # [B, 32]
-            pooled_prec = (torch.exp(-g_lv.clamp(-6.0, 6.0)) * ev_w.unsqueeze(-1)).sum(dim=1)  # [B, 32]
-            g_feat = self.gesture_pool_proj(torch.cat([pooled_mean, torch.log1p(pooled_prec)], dim=-1))
+            with torch.amp.autocast(device_type=gm.device.type, enabled=False):
+                ev_f = ev.float()
+                ev_w = ev_f / ev_f.sum(dim=-1, keepdim=True).clamp(min=1e-6)  # [B, 96]
+                pooled_mean = (g_m.float() * ev_w.unsqueeze(-1)).sum(dim=1)  # [B, 32]
+                pooled_prec = (torch.exp(-g_lv.float().clamp(-4.0, 4.0)) * ev_w.unsqueeze(-1)).sum(dim=1)  # [B, 32]
+                g_in = torch.cat([pooled_mean, torch.log1p(pooled_prec)], dim=-1)
+            g_feat = self.gesture_pool_proj(g_in.to(dtype=gm.dtype))
             raw = torch.cat([gm, g_feat, rh, cs], dim=-1)
             emb = self.full_id_proj(raw)
-        return F.normalize(emb, dim=-1)
+        return F.normalize(emb.float(), dim=-1)
 
     def temperature(self) -> torch.Tensor:
-        return torch.exp(self.log_temp).clamp(0.03, 0.25)
+        return torch.exp(self.log_temp.float()).clamp(0.03, 0.25)
 
 
 def compute_gesture_predictive_nll(
     enroll_writer: WriterPosterior,
     query_evidence: GestureEvidence,
+    *,
+    detach_query: bool = False,
 ) -> torch.Tensor:
-    """Breakthrough I core loss: Gaussian NLL of unseen-text query gestures under enrollment posterior."""
-    mu = enroll_writer.gesture_mean  # [B, 96, 32]
-    lv = enroll_writer.gesture_logvar.clamp(-6.0, 6.0)  # [B, 96, 32]
-    var = torch.exp(lv)
-    assert isinstance(mu, torch.Tensor)
+    """Breakthrough I core loss: exact FP32 posterior predictive Gaussian NLL of unseen-text gestures.
 
-    fam_p = query_evidence.family_prob.detach()  # [B, M, 96]
-    y = query_evidence.mean.detach()             # [B, M, 32]
-    rel = query_evidence.reliability.detach()    # [B, M]
-    val = query_evidence.valid.detach()          # [B, M]
-    assert isinstance(fam_p, torch.Tensor) and isinstance(y, torch.Tensor)
-    assert isinstance(rel, torch.Tensor) and isinstance(val, torch.Tensor)
+    Uses the conjugate posterior predictive variance ``var_pred = var_post + var_obs`` (>= 0.05)
+    and direct non-negative squared residuals ``(y - mu)^2`` strictly in FP32 so BF16
+    catastrophic cancellation and epistemic variance collapse are mathematically impossible
+    (strict lower bound ``0.5 * log(0.05) = -1.498``).
+    """
+    mu_raw = enroll_writer.gesture_mean
+    lv_raw = enroll_writer.gesture_logvar
+    assert isinstance(mu_raw, torch.Tensor) and isinstance(lv_raw, torch.Tensor)
+    fam_p_raw = query_evidence.family_prob
+    y_raw = query_evidence.mean
+    obs_lv_raw = query_evidence.logvar
+    rel_raw = query_evidence.reliability
+    val_raw = query_evidence.valid
+    assert isinstance(fam_p_raw, torch.Tensor) and isinstance(y_raw, torch.Tensor)
+    assert isinstance(obs_lv_raw, torch.Tensor) and isinstance(rel_raw, torch.Tensor) and isinstance(val_raw, torch.Tensor)
 
-    w = torch.where(val, rel, torch.zeros_like(rel)).unsqueeze(-1) * fam_p  # [B, M, 96]
-    w_sum = w.sum().clamp(min=1e-6)
-    prec = 1.0 / var  # [B, 96, 32]
+    with torch.amp.autocast(device_type=mu_raw.device.type, enabled=False):
+        mu = mu_raw.float()                                # [B, 96, 32]
+        post_lv = lv_raw.float().clamp(-4.0, 4.0)          # [B, 96, 32]
+        fam_p = fam_p_raw.float().detach()                 # [B, M, 96]
+        y = y_raw.float()                                  # [B, M, 32]
+        obs_lv = obs_lv_raw.float().clamp(-3.0, 4.0)       # [B, M, 32]
+        if detach_query:
+            y = y.detach()
+            obs_lv = obs_lv.detach()
+        rel = rel_raw.float().detach()                     # [B, M]
+        val = val_raw.detach()                             # [B, M]
 
-    # Exact weighted Gaussian NLL: 0.5 * (log(var) + (y - mu)^2 / var)
-    t1 = torch.einsum("bmf,bmd,bfd->bmf", w, y * y, prec)
-    t2 = -2.0 * torch.einsum("bmf,bmd,bfd->bmf", w, y, mu * prec)
-    t3 = torch.einsum("bmf,bfd->bmf", w, (mu * mu) * prec + lv)
-    nll = 0.5 * (t1 + t2 + t3).sum() / (w_sum * float(mu.shape[-1]))
-    return nll
+        w = torch.where(val, rel, torch.zeros_like(rel)).clamp(0.0, 1.0).unsqueeze(-1) * fam_p  # [B, M, 96]
+        w_sum = w.sum().clamp(min=1e-6)
+
+        # Exact posterior predictive variance: epistemic var_post + aleatoric var_obs.
+        # Direct squared residual (y - mu)^2 >= 0 eliminates t1 + t2 + t3 cancellation completely.
+        var_pred = (torch.exp(post_lv).unsqueeze(1) + torch.exp(obs_lv).unsqueeze(2)).clamp(min=0.05)  # [B, M, 96, 32]
+        diff_sq = (y.unsqueeze(2) - mu.unsqueeze(1)).pow(2)                                            # [B, M, 96, 32]
+        nll_per_obs_fam = (0.5 * (torch.log(var_pred) + diff_sq / var_pred)).mean(dim=-1)              # [B, M, 96]
+        nll = (w * nll_per_obs_fam).sum() / w_sum
+        return nll
+
+
+def compute_gesture_dictionary_contrastive_loss(
+    enroll_writer: WriterPosterior,
+    query_writer: WriterPosterior,
+    *,
+    temp: float = 0.5,
+) -> torch.Tensor:
+    """Pairwise Bayesian 96x32 dictionary InfoNCE loss in FP32.
+
+    Computes evidence-weighted variance-normalized squared distance between enrollment
+    and query gesture posteriors across the batch ``[B, B]``. Prevents scale collapse
+    of ``gesture_mean`` (unlike scale-invariant cosine alone) while directly optimizing
+    writer-discriminative separation across all 96 gesture families.
+    """
+    e_m_raw = enroll_writer.gesture_mean
+    q_m_raw = query_writer.gesture_mean
+    e_lv_raw = enroll_writer.gesture_logvar
+    q_lv_raw = query_writer.gesture_logvar
+    e_ev_raw = enroll_writer.gesture_evidence
+    q_ev_raw = query_writer.gesture_evidence
+    assert (
+        isinstance(e_m_raw, torch.Tensor)
+        and isinstance(q_m_raw, torch.Tensor)
+        and isinstance(e_lv_raw, torch.Tensor)
+        and isinstance(q_lv_raw, torch.Tensor)
+        and isinstance(e_ev_raw, torch.Tensor)
+        and isinstance(q_ev_raw, torch.Tensor)
+    )
+    b = e_m_raw.shape[0]
+    if b < 2:
+        return torch.zeros((), device=e_m_raw.device, dtype=torch.float32)
+
+    with torch.amp.autocast(device_type=e_m_raw.device.type, enabled=False):
+        e_m = e_m_raw.float()                              # [B, 96, 32]
+        q_m = q_m_raw.float()                              # [B, 96, 32]
+        e_var = torch.exp(e_lv_raw.float().clamp(-4.0, 4.0))
+        q_var = torch.exp(q_lv_raw.float().clamp(-4.0, 4.0))
+        e_ev = e_ev_raw.float().clamp(min=0.0)             # [B, 96]
+        q_ev = q_ev_raw.float().clamp(min=0.0)             # [B, 96]
+
+        # Symmetric predictive squared Mahalanobis distance [B, B, 96] (only ~0.8 MB for B=8).
+        diff_sq = (e_m.unsqueeze(1) - q_m.unsqueeze(0)).pow(2)                      # [B, B, 96, 32]
+        var_sum = (e_var.unsqueeze(1) + q_var.unsqueeze(0)).clamp(min=0.10)         # [B, B, 96, 32]
+        fam_dist = (diff_sq / var_sum).mean(dim=-1)                                 # [B, B, 96]
+
+        joint_w = torch.sqrt((e_ev.unsqueeze(1) * q_ev.unsqueeze(0)).clamp(min=0.0) + 1e-8)
+        pair_dist = (fam_dist * joint_w).sum(dim=-1) / joint_w.sum(dim=-1).clamp(min=1e-6)  # [B, B]
+
+        logits = -pair_dist / float(temp)
+        labels = torch.arange(b, device=e_m.device, dtype=torch.long)
+        return 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels))
 
 
 def compute_material_supervision_loss(
@@ -1651,18 +1728,22 @@ def compute_material_supervision_loss(
     targets: Sequence[MaterialPosterior],
     target_pens: Sequence[PenType],
 ) -> torch.Tensor:
-    """Supervised E05 material loss on pen type, linear-RGB ink, and 24-D parameters."""
+    """Supervised E05 material loss on pen type, linear-RGB ink, and 24-D parameters (FP32)."""
     device = pred.pen_logits.device
-    dtype = pred.pen_logits.dtype
-    pen_ids = torch.tensor([int(p) for p in target_pens], dtype=torch.long, device=device)
-    tgt_ink = torch.cat([t.ink_rgb_linear.to(device=device, dtype=dtype) for t in targets], dim=0)
-    tgt_params = torch.cat([t.params.to(device=device, dtype=dtype) for t in targets], dim=0)
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        pen_ids = torch.tensor([int(p) for p in target_pens], dtype=torch.long, device=device)
+        tgt_ink = torch.cat([t.ink_rgb_linear.to(device=device, dtype=torch.float32) for t in targets], dim=0)
+        tgt_params = torch.cat([t.params.to(device=device, dtype=torch.float32) for t in targets], dim=0)
 
-    l_pen = F.cross_entropy(pred.pen_logits, pen_ids)
-    l_ink = F.l1_loss(pred.ink_rgb_linear, tgt_ink) + F.mse_loss(pred.ink_rgb_linear, tgt_ink)
-    lv = pred.logvar.clamp(-6.0, 4.0)
-    l_params = 0.5 * (lv + ((pred.params - tgt_params) ** 2) * torch.exp(-lv)).mean()
-    return l_pen + 4.0 * l_ink + 0.25 * l_params
+        p_logits = pred.pen_logits.float()
+        p_ink = pred.ink_rgb_linear.float()
+        p_params = pred.params.float()
+        lv = pred.logvar.float().clamp(-4.0, 4.0)
+
+        l_pen = F.cross_entropy(p_logits, pen_ids)
+        l_ink = F.l1_loss(p_ink, tgt_ink) + F.mse_loss(p_ink, tgt_ink)
+        l_params = 0.5 * (lv + (p_params - tgt_params).pow(2) * torch.exp(-lv)).mean()
+        return l_pen + 4.0 * l_ink + 0.25 * l_params
 
 
 # ---------------------------------------------------------------------------
@@ -2216,6 +2297,8 @@ class EnrollmentTrainer:
 
     def _sample_writer_episode_batch(
         self,
+        *,
+        need_cf: bool = True,
     ) -> Tuple[ReferenceBatch, ReferenceBatch, torch.Tensor, List[MotorIR]]:
         """Sample ``B`` distinct train writers via multi-worker DataLoader + GPU clutter composition."""
         if self._episode_loader is not None:
@@ -2254,15 +2337,18 @@ class EnrollmentTrainer:
             )
             qu_geom_stats = batch["qu_geom_target"].to(self.device, non_blocking=non_blocking)
             cf_mirs: List[MotorIR] = []
-            for w_idx in batch["writer_idx"].tolist():
-                if len(cf_mirs) >= self.config.cf_tiles_per_step:
-                    break
-                wid = self._train_writer_ids[int(w_idx) % len(self._train_writer_ids)]
-                recs = self.corpus.train_writers[wid]
-                r_pick = recs[int(self._step_rng.integers(0, len(recs)))]
-                mir = r_pick.get_motor_ir()
-                if mir is not None and mir.num_segments > 0:
-                    cf_mirs.append(mir)
+            if need_cf and self.config.cf_tiles_per_step > 0:
+                for w_idx in batch["writer_idx"].tolist():
+                    if len(cf_mirs) >= self.config.cf_tiles_per_step:
+                        break
+                    wid = self._train_writer_ids[int(w_idx) % len(self._train_writer_ids)]
+                    recs = self.corpus.train_writers[wid]
+                    # Draw from up to 16 online records per writer so MotorIR Bézier fits cache quickly.
+                    pool_len = min(len(recs), 16)
+                    r_pick = recs[int(self._step_rng.integers(0, pool_len))]
+                    mir = r_pick.get_motor_ir()
+                    if mir is not None and mir.num_segments > 0:
+                        cf_mirs.append(mir)
             return ref_en, ref_qu, qu_geom_stats, cf_mirs
 
         b = min(self.config.batch_size, len(self._train_writer_ids))
@@ -2292,8 +2378,8 @@ class EnrollmentTrainer:
             qu_recs = [r for h in hashes[split_idx:] for r in by_hash[h]][: self.config.query_chars]
             en_batch.append(en_recs)
             qu_batch.append(qu_recs)
-            if len(cf_mirs) < self.config.cf_tiles_per_step:
-                for r in en_recs:
+            if need_cf and len(cf_mirs) < self.config.cf_tiles_per_step:
+                for r in en_recs[:16]:
                     mir = r.get_motor_ir()
                     if mir is not None and mir.num_segments > 0:
                         cf_mirs.append(mir)
@@ -2341,67 +2427,85 @@ class EnrollmentTrainer:
         )
         return ref_en, ref_qu, qu_geom_stats, cf_mirs
 
-    def _compute_microbatch_loss(self) -> Tuple[torch.Tensor, Dict[str, float]]:
-        ref_en, ref_qu, qu_geom_stats, cf_mirs = self._sample_writer_episode_batch()
+    def _compute_microbatch_loss(
+        self,
+        *,
+        run_cf: bool = True,
+        cf_loss_scale: float = 1.0,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        ref_en, ref_qu, qu_geom_stats, cf_mirs = self._sample_writer_episode_batch(need_cf=run_cf)
 
+        # Heavy encoder/backbone forward passes run in BF16 Tensor Cores;
+        # all statistical losses (NLL, KL, InfoNCE, disentanglement) run strictly in FP32.
         with torch.amp.autocast(
             device_type=self.device.type,
             dtype=self._amp_dtype,
             enabled=self._amp_enabled,
         ):
-            # --- 1. Breakthrough I (E02): Writer identity + predictive gesture NLL + geom stats ---
             w_en, ev_en = self.pipeline.reference_encoder(ref_en, return_evidence=True)
             w_qu, ev_qu = self.pipeline.reference_encoder(ref_qu, return_evidence=True)
             assert isinstance(w_en, WriterPosterior) and isinstance(w_qu, WriterPosterior)
 
             emb_en = self.aux_heads.writer_embedding(w_en, global_only=self.config.ablation_global_only)
             emb_qu = self.aux_heads.writer_embedding(w_qu, global_only=self.config.ablation_global_only)
+            pred_stats = self.aux_heads.geom_stat_head(emb_en)
+
+        with torch.amp.autocast(device_type=self.device.type, enabled=False):
+            # --- 1. Breakthrough I (E02): Writer identity + predictive gesture NLL + geom stats ---
             temp = self.aux_heads.temperature()
-            logits = (emb_en @ emb_qu.T) / temp
+            logits = (emb_en.float() @ emb_qu.float().T) / temp
             labels = torch.arange(logits.shape[0], device=self.device, dtype=torch.long)
             l_id = 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels))
 
             # Held-out unseen-text geometry statistics prediction
-            pred_stats = self.aux_heads.geom_stat_head(emb_en)
-            l_stat = F.smooth_l1_loss(pred_stats, qu_geom_stats)
+            l_stat = F.smooth_l1_loss(pred_stats.float(), qu_geom_stats.float())
 
-            # Predictive Gaussian gesture NLL (only active in full Breakthrough I dictionary mode)
+            # Predictive Gaussian gesture NLL + Bayesian dictionary contrastive loss (FP32)
             if self.config.ablation_global_only:
-                l_gest = torch.zeros((), device=self.device, dtype=l_id.dtype)
-                l_bal = torch.zeros((), device=self.device, dtype=l_id.dtype)
+                l_gest = torch.zeros((), device=self.device, dtype=torch.float32)
+                l_gest_id = torch.zeros((), device=self.device, dtype=torch.float32)
+                l_bal = torch.zeros((), device=self.device, dtype=torch.float32)
             else:
-                l_gest = compute_gesture_predictive_nll(w_en, ev_qu)
+                l_gest = compute_gesture_predictive_nll(w_en, ev_qu, detach_query=False)
+                l_gest_id = compute_gesture_dictionary_contrastive_loss(w_en, w_qu)
                 # Gesture family utilization entropy regularizer (encourages diverse 96-family usage)
-                val_f = ev_en.valid.to(ev_en.family_prob.dtype).unsqueeze(-1)
-                mean_p = (ev_en.family_prob * val_f).sum(dim=(0, 1)) / val_f.sum().clamp(min=1.0)
+                val_f = ev_en.valid.to(torch.float32).unsqueeze(-1)
+                mean_p = (ev_en.family_prob.float() * val_f).sum(dim=(0, 1)) / val_f.sum().clamp(min=1.0)
                 mean_p = mean_p.clamp(min=1e-6)
                 ent = -(mean_p * torch.log(mean_p)).sum()
                 l_bal = (math.log(96.0) - ent) / math.log(96.0)
 
             l_kl = self.pipeline.motor_dictionary.kl_to_prior(w_en).mean() / 256.0
 
-            # --- 2. Breakthrough III (E05): Clutter-Robust Counterfactual Re-Rendering Disentanglement ---
-            if len(cf_mirs) >= 2:
-                (
-                    ref_a,
-                    ref_b,
-                    ref_swap,
-                    mats_a,
-                    mats_b,
-                    pens_a,
-                    pens_b,
-                    l_seg,
-                ) = build_counterfactual_reference_batches(
-                    self.pipeline,
-                    cf_mirs,
-                    rng=self._step_rng,
-                    device=self.device,
-                    use_r2=self.config.cf_use_r2,
-                    apply_camera=self.config.cf_apply_camera,
-                    samples_per_segment=self.config.cf_samples_per_segment,
-                    clutter_prob=self.config.clutter_prob,
-                    max_rot_deg=self.config.clutter_max_rot_deg,
-                )
+        # --- 2. Breakthrough III (E05): Clutter-Robust Counterfactual Re-Rendering Disentanglement ---
+        ran_cf = False
+        if run_cf and len(cf_mirs) >= 2:
+            ran_cf = True
+            (
+                ref_a,
+                ref_b,
+                ref_swap,
+                mats_a,
+                mats_b,
+                pens_a,
+                pens_b,
+                l_seg,
+            ) = build_counterfactual_reference_batches(
+                self.pipeline,
+                cf_mirs,
+                rng=self._step_rng,
+                device=self.device,
+                use_r2=self.config.cf_use_r2,
+                apply_camera=self.config.cf_apply_camera,
+                samples_per_segment=self.config.cf_samples_per_segment,
+                clutter_prob=self.config.clutter_prob,
+                max_rot_deg=self.config.clutter_max_rot_deg,
+            )
+            with torch.amp.autocast(
+                device_type=self.device.type,
+                dtype=self._amp_dtype,
+                enabled=self._amp_enabled,
+            ):
                 w_a = self.pipeline.reference_encoder(ref_a)
                 w_b = self.pipeline.reference_encoder(ref_b)
                 w_sw = self.pipeline.reference_encoder(ref_swap)
@@ -2410,6 +2514,7 @@ class EnrollmentTrainer:
                 m_sw = self.pipeline.material_estimator(ref_swap)
                 assert isinstance(w_a, WriterPosterior) and isinstance(w_b, WriterPosterior) and isinstance(w_sw, WriterPosterior)
 
+            with torch.amp.autocast(device_type=self.device.type, enabled=False):
                 # Cyclic shift of target materials for L_swap consistency
                 k_cf = len(cf_mirs)
                 shift_idx = [(i + 1) % k_cf for i in range(k_cf)]
@@ -2432,39 +2537,43 @@ class EnrollmentTrainer:
                     compute_material_supervision_loss(m_a, mats_a, pens_a)
                     + compute_material_supervision_loss(m_b, mats_b, pens_b)
                 )
-                l_dis_total = dis.total
+                l_dis_total = dis.total.float()
+                l_seg = l_seg.float()
                 l_inv_v = float(dis.l_inv.detach().item())
                 l_swap_v = float(dis.l_swap.detach().item())
                 l_seg_v = float(l_seg.detach().item())
-            else:
-                l_dis_total = torch.zeros((), device=self.device, dtype=l_id.dtype)
-                l_mat_sup = torch.zeros((), device=self.device, dtype=l_id.dtype)
-                l_seg = torch.zeros((), device=self.device, dtype=l_id.dtype)
-                l_inv_v = 0.0
-                l_swap_v = 0.0
-                l_seg_v = 0.0
+        else:
+            l_dis_total = torch.zeros((), device=self.device, dtype=torch.float32)
+            l_mat_sup = torch.zeros((), device=self.device, dtype=torch.float32)
+            l_seg = torch.zeros((), device=self.device, dtype=torch.float32)
+            l_inv_v = 0.0
+            l_swap_v = 0.0
+            l_seg_v = 0.0
 
+        with torch.amp.autocast(device_type=self.device.type, enabled=False):
+            cf_block = l_dis_total + self.config.w_material * l_mat_sup + self.config.w_seg * l_seg
             total = (
                 self.config.w_writer_id * l_id
                 + self.config.w_gesture_pred * l_gest
+                + self.config.w_gest_id * l_gest_id
                 + self.config.w_geom_stat * l_stat
-                + l_dis_total
-                + self.config.w_material * l_mat_sup
-                + self.config.w_seg * l_seg
+                + float(cf_loss_scale) * cf_block
                 + self.config.w_prior_kl * l_kl
                 + self.config.w_fam_balance * l_bal
             )
 
         metrics = {
-            "total": float(total.detach().item()),
+            "total": float((total - (float(cf_loss_scale) - 1.0) * cf_block).detach().item()),
             "l_id": float(l_id.detach().item()),
             "l_gest": float(l_gest.detach().item()),
+            "l_gest_id": float(l_gest_id.detach().item()),
             "l_stat": float(l_stat.detach().item()),
             "l_inv": l_inv_v,
             "l_swap": l_swap_v,
             "l_mat": float(l_mat_sup.detach().item()),
             "l_seg": l_seg_v,
             "l_kl": float(l_kl.detach().item()),
+            "_ran_cf": 1.0 if ran_cf else 0.0,
         }
         return total, metrics
 
@@ -2475,13 +2584,31 @@ class EnrollmentTrainer:
         self.optimizer.zero_grad(set_to_none=True)
 
         accum = max(1, int(self.config.grad_accum_steps))
-        agg: Dict[str, float] = defaultdict(float)
+        cf_every = max(1, int(self.config.cf_every_steps))
+        step_runs_cf = (self.config.cf_tiles_per_step >= 2) and ((self.step % cf_every) == 0)
 
-        for _ in range(accum):
-            loss, m = self._compute_microbatch_loss()
+        agg: Dict[str, float] = defaultdict(float)
+        cf_keys = {"l_inv", "l_swap", "l_mat", "l_seg"}
+        cf_metrics: Dict[str, float] = {}
+
+        for micro_idx in range(accum):
+            # Run physical counterfactual tile rendering at most ONCE per optimizer step
+            # (micro_idx == 0) and scale its gradient by `accum` so effective weight is preserved
+            # without paying `accum`-times redundant sequential tile rendering latency.
+            run_cf_here = step_runs_cf and (micro_idx == 0)
+            cf_scale = float(accum) if run_cf_here else 1.0
+            loss, m = self._compute_microbatch_loss(run_cf=run_cf_here, cf_loss_scale=cf_scale)
             (loss / float(accum)).backward()
+            ran_cf = m.pop("_ran_cf", 0.0) > 0.5
             for k, v in m.items():
-                agg[k] += v / float(accum)
+                if k in cf_keys:
+                    if ran_cf:
+                        cf_metrics[k] = v
+                else:
+                    agg[k] += v / float(accum)
+
+        for k in cf_keys:
+            agg[k] = cf_metrics.get(k, 0.0)
 
         all_params = list(self.pipeline.parameters()) + list(self.aux_heads.parameters())
         grad_norm = float(torch.nn.utils.clip_grad_norm_(all_params, self.config.grad_clip_norm).item())
@@ -2530,8 +2657,9 @@ class EnrollmentTrainer:
                 print(
                     f"[step {self.step}/{self.config.max_steps}] "
                     f"total={m['total']:.4f} id={m['l_id']:.3f} gest={m['l_gest']:.3f} "
-                    f"inv={m['l_inv']:.3f} mat={m['l_mat']:.3f} lr={m['lr']:.2e} "
-                    f"vram={m['peak_vram_gb']:.2f}GB",
+                    f"gid={m.get('l_gest_id', 0.0):.3f} inv={m['l_inv']:.3f} mat={m['l_mat']:.3f} "
+                    f"seg={m['l_seg']:.3f} gnorm={m['grad_norm']:.2f} lr={m['lr']:.2e} "
+                    f"dt={m['step_sec']:.2f}s vram={m['peak_vram_gb']:.2f}GB",
                     flush=True,
                 )
 
@@ -2556,6 +2684,15 @@ class EnrollmentTrainer:
                     device=self.device,
                 )
                 val_eer = float(val_res["e02"]["eer"]["point"])
+                val_r1 = float(val_res["e02"]["rank1"]["point"])
+                val_gnll = float(val_res["e02"]["gesture_nll"]["point"])
+                val_cm = float(val_res["e05"].get("cross_material_clutter_eer", float("nan")))
+                val_pen = float(val_res["e05"].get("pen_type_accuracy", float("nan")))
+                print(
+                    f"[val step {self.step}] eer={val_eer:.4f} rank1={val_r1:.4f} "
+                    f"gest_nll={val_gnll:.3f} cm_eer={val_cm:.4f} pen_acc={val_pen:.3f}",
+                    flush=True,
+                )
                 if val_eer <= self.best_eer:
                     self.best_eer = val_eer
                     self.save_checkpoint(best_ckpt)
@@ -2664,6 +2801,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--min-heldout-writers", type=int, default=100)
     p.add_argument("--max-writers-load", type=int, default=None)
     p.add_argument("--cf-tiles-per-step", type=int, default=4)
+    p.add_argument("--cf-every-steps", type=int, default=1)
+    p.add_argument("--no-cf-r2", action="store_true", help="Use fast R1+camera instead of R2 Kubelka-Munk for counterfactual tiles.")
+    p.add_argument("--cf-samples-per-segment", type=int, default=10)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--drop-segment-prob", type=float, default=0.50)
     p.add_argument("--drop-patch-prob", type=float, default=0.10)
@@ -2757,6 +2897,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             device=args.device,
             seed=args.seed,
             cf_tiles_per_step=args.cf_tiles_per_step,
+            cf_every_steps=args.cf_every_steps,
+            cf_use_r2=not args.no_cf_r2,
+            cf_samples_per_segment=args.cf_samples_per_segment,
             checkpoint_interval_sec=args.checkpoint_interval_sec,
             checkpoint_every_steps=args.checkpoint_every_steps,
             eval_every_steps=args.eval_every_steps,

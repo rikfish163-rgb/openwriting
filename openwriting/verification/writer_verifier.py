@@ -163,10 +163,7 @@ class GlobalGeometryBranch(nn.Module):
         self.stage3 = self._make_stage(c1, c2, blocks[2], stride=2)
         self.stage4 = self._make_stage(c2, c3, blocks[3], stride=2)
         self.pool = GeM2d()
-        self.proj = nn.Sequential(
-            nn.Linear(c3, embed_dim),
-            nn.LayerNorm(embed_dim),
-        )
+        self.proj = nn.Linear(c3, embed_dim)
 
     @staticmethod
     def _make_stage(
@@ -234,10 +231,7 @@ class LocalGestureBranch(nn.Module):
         self.stage2 = self._make_stage(c0, c1, blocks[1], stride=2, dilation=2)
         self.stage3 = self._make_stage(c1, c2, blocks[2], stride=2, dilation=1)
         self.pool = AttentiveStatsPool2d(c2)
-        self.proj = nn.Sequential(
-            nn.Linear(c2 * 2, embed_dim),
-            nn.LayerNorm(embed_dim),
-        )
+        self.proj = nn.Linear(c2 * 2, embed_dim)
 
     @staticmethod
     def _make_stage(
@@ -293,10 +287,7 @@ class RhythmSpacingBranch(nn.Module):
             enable_nested_tensor=False,
         )
         self.attn_score = nn.Linear(d_model, 1)
-        self.out_proj = nn.Sequential(
-            nn.Linear(d_model * 2, embed_dim),
-            nn.LayerNorm(embed_dim),
-        )
+        self.out_proj = nn.Linear(d_model * 2, embed_dim)
 
     def forward(
         self,
@@ -380,13 +371,17 @@ class SubCenterArcFace(nn.Module):
         self.set_margin(margin)
 
     def set_margin(self, margin: float) -> None:
-        """Dynamically update angular margin (e.g., linear warmup 0.0 -> 0.30)."""
+        """Dynamically update angular margin (e.g., linear warmup 0.0 -> 0.25)."""
         m = float(max(0.0, margin))
         self.margin = m
         self.cos_m = math.cos(m)
         self.sin_m = math.sin(m)
         self.th = math.cos(math.pi - m)
         self.mm = math.sin(math.pi - m) * m
+
+    def set_scale(self, scale: float) -> None:
+        """Dynamically update logit scale (e.g., warmup 14.0 -> 26.0)."""
+        self.scale = float(max(1.0, scale))
 
     def forward(
         self,
@@ -479,6 +474,13 @@ class WriterVerifier(nn.Module):
             dropout=cfg.dropout,
         )
 
+        # Bag-level BNNeck (zero-centered bias frozen to 0.0) on every branch and fused head.
+        # Eliminates positive-cone / antipodal collapse from GeM + bag averaging while preserving
+        # exact padding invariance (applied strictly after masked bag pooling).
+        self.bn_global = self._make_bn_neck(cfg.embed_dim)
+        self.bn_local = self._make_bn_neck(cfg.embed_dim)
+        self.bn_rhythm = self._make_bn_neck(cfg.embed_dim)
+
         # Gated branch fusion combining global geometry, local gesture, and rhythm.
         self.branch_gate = nn.Sequential(
             nn.Linear(cfg.embed_dim * 3, cfg.embed_dim),
@@ -491,11 +493,61 @@ class WriterVerifier(nn.Module):
             nn.GELU(),
             nn.Dropout(cfg.dropout),
             nn.Linear(cfg.fusion_hidden_dim, cfg.embed_dim),
-            nn.LayerNorm(cfg.embed_dim),
         )
+        self.bn_fused = self._make_bn_neck(cfg.embed_dim)
+        self.grad_checkpoint: bool = False
+
+    @staticmethod
+    def _make_bn_neck(dim: int) -> nn.BatchNorm1d:
+        bn = nn.BatchNorm1d(dim)
+        nn.init.ones_(bn.weight)
+        nn.init.zeros_(bn.bias)
+        bn.bias.requires_grad_(False)
+        return bn
+
+    def _apply_bn_neck(self, bn: nn.BatchNorm1d, x: torch.Tensor) -> torch.Tensor:
+        if self.training and x.shape[0] <= 1:
+            return x
+        # Compute BNNeck in FP32 for exact zero-mean centering stability under BF16 autocast.
+        return bn(x.float()).to(x.dtype)
+
+    def set_grad_checkpointing(self, enabled: bool = True) -> None:
+        """Enable/disable activation checkpointing on visual branches to reduce peak VRAM."""
+        self.grad_checkpoint = bool(enabled)
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
+
+    def _run_visual_branches(self, flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.training and self.grad_checkpoint:
+            # GroupNorm-only patch CNNs are strictly sample-independent, so chunking patches
+            # into 64-patch checkpointed blocks gives bit-exact gradients while capping peak
+            # activation VRAM to ~3 GB even at P=16, bag=20 (640 patches/step) on L4 24GB!
+            from torch.utils.checkpoint import checkpoint
+
+            flat_in = flat if flat.requires_grad else flat.detach().requires_grad_(True)
+            chunk_sz = 64
+            if flat_in.shape[0] <= chunk_sz:
+                g = checkpoint(self.global_branch, flat_in, use_reentrant=False)
+                l = checkpoint(self.local_branch, flat_in, use_reentrant=False)
+                return g, l
+            gs: list[torch.Tensor] = []
+            ls: list[torch.Tensor] = []
+            for start in range(0, flat_in.shape[0], chunk_sz):
+                chunk = flat_in[start : start + chunk_sz]
+                gs.append(checkpoint(self.global_branch, chunk, use_reentrant=False))
+                ls.append(checkpoint(self.local_branch, chunk, use_reentrant=False))
+            return torch.cat(gs, dim=0), torch.cat(ls, dim=0)
+        if not torch.is_grad_enabled() and flat.shape[0] > 256:
+            # Chunk large eval bags cleanly so eval never spikes VRAM on 24GB GPUs.
+            gs_ev: list[torch.Tensor] = []
+            ls_ev: list[torch.Tensor] = []
+            for start in range(0, flat.shape[0], 256):
+                chunk = flat[start : start + 256]
+                gs_ev.append(self.global_branch(chunk))
+                ls_ev.append(self.local_branch(chunk))
+            return torch.cat(gs_ev, dim=0), torch.cat(ls_ev, dim=0)
+        return self.global_branch(flat), self.local_branch(flat)
 
     def _encode_visual_bag(
         self,
@@ -503,15 +555,16 @@ class WriterVerifier(nn.Module):
         patch_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if images.ndim == 4:
-            return self.global_branch(images), self.local_branch(images)
+            return self._run_visual_branches(images)
         if images.ndim != 5:
             raise ValueError(
                 f"Expected images of shape [B,C,H,W] or [B,N,C,H,W], got {tuple(images.shape)}"
             )
         b, n, c, h, w = images.shape
         flat = images.reshape(b * n, c, h, w)
-        g_all = self.global_branch(flat).reshape(b, n, -1)
-        l_all = self.local_branch(flat).reshape(b, n, -1)
+        g_flat, l_flat = self._run_visual_branches(flat)
+        g_all = g_flat.reshape(b, n, -1)
+        l_all = l_flat.reshape(b, n, -1)
         if patch_mask is None:
             weights = torch.full((b, n, 1), 1.0 / max(n, 1), device=images.device, dtype=g_all.dtype)
         else:
@@ -530,7 +583,7 @@ class WriterVerifier(nn.Module):
         return_branches: bool = False,
     ) -> torch.Tensor | dict[str, torch.Tensor]:
         """Return L2-normalized biometric writer embedding ``[B, embed_dim]``."""
-        g_emb, l_emb = self._encode_visual_bag(images, patch_mask=patch_mask)
+        g_raw, l_raw = self._encode_visual_bag(images, patch_mask=patch_mask)
 
         if rhythm_seq is None:
             rhythm_seq = _derive_rhythm_tensor_from_images(
@@ -538,22 +591,29 @@ class WriterVerifier(nn.Module):
             )
             rhythm_mask = patch_mask if images.ndim == 5 else None
 
-        r_emb = self.rhythm_branch(rhythm_seq, rhythm_mask=rhythm_mask)
+        r_raw = self.rhythm_branch(rhythm_seq, rhythm_mask=rhythm_mask)
+
+        # Zero-mean BNNeck per branch prevents GeM/bag-averaging positive-cone collapse.
+        g_emb = self._apply_bn_neck(self.bn_global, g_raw)
+        l_emb = self._apply_bn_neck(self.bn_local, l_raw)
+        r_emb = self._apply_bn_neck(self.bn_rhythm, r_raw)
 
         concat = torch.cat([g_emb, l_emb, r_emb], dim=-1)
-        gates = F.softmax(self.branch_gate(concat), dim=-1)
+        # Tempered + residual-floored branch gates guarantee no branch dies to 0.0 during training.
+        gate_logits = self.branch_gate(concat).clamp(-3.0, 3.0)
+        gates = (0.15 / 3.0) + 0.85 * F.softmax(gate_logits, dim=-1)
         gated_res = (
             gates[:, 0:1] * g_emb + gates[:, 1:2] * l_emb + gates[:, 2:3] * r_emb
         )
-        fused = self.fusion_mlp(concat) + gated_res
-        embedding = F.normalize(fused, p=2, dim=-1)
+        fused = self._apply_bn_neck(self.bn_fused, self.fusion_mlp(concat) + gated_res)
+        embedding = F.normalize(fused.float(), p=2, dim=-1).to(fused.dtype)
 
         if return_branches:
             return {
                 "embedding": embedding,
-                "global": F.normalize(g_emb, p=2, dim=-1),
-                "local": F.normalize(l_emb, p=2, dim=-1),
-                "rhythm": F.normalize(r_emb, p=2, dim=-1),
+                "global": F.normalize(g_emb.float(), p=2, dim=-1).to(g_emb.dtype),
+                "local": F.normalize(l_emb.float(), p=2, dim=-1).to(l_emb.dtype),
+                "rhythm": F.normalize(r_emb.float(), p=2, dim=-1).to(r_emb.dtype),
                 "gates": gates,
             }
         return embedding

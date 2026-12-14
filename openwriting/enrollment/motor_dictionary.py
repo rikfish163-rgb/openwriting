@@ -41,6 +41,11 @@ def _as_tensor(
     return t
 
 
+def _fp32_work_dtype(dtype: torch.dtype) -> torch.dtype:
+    """Keep FP64 when requested, otherwise promote low-precision dtypes (BF16/FP16) to FP32."""
+    return torch.float64 if dtype == torch.float64 else torch.float32
+
+
 def gaussian_kl_divergence(
     q_mean: torch.Tensor,
     q_logvar: torch.Tensor,
@@ -48,13 +53,18 @@ def gaussian_kl_divergence(
     p_logvar: torch.Tensor,
     reduce_dims: Tuple[int, ...] = (-1,),
 ) -> torch.Tensor:
-    """Exact diagonal Gaussian KL divergence ``D_KL(N(q) || N(p))``."""
-    q_lv = q_logvar.clamp(-8.0, 8.0)
-    p_lv = p_logvar.clamp(-8.0, 8.0)
-    var_ratio = torch.exp(q_lv - p_lv)
-    diff_sq = ((q_mean - p_mean) ** 2) * torch.exp(-p_lv)
-    kl = 0.5 * (var_ratio + diff_sq - 1.0 + (p_lv - q_lv))
-    return kl.sum(dim=reduce_dims)
+    """Exact diagonal Gaussian KL divergence ``D_KL(N(q) || N(p))`` computed in FP32+."""
+    work_dtype = _fp32_work_dtype(q_mean.dtype)
+    with torch.amp.autocast(device_type=q_mean.device.type, enabled=False):
+        qm = q_mean.to(dtype=work_dtype)
+        qlv = q_logvar.to(dtype=work_dtype).clamp(-8.0, 8.0)
+        pm = p_mean.to(dtype=work_dtype)
+        plv = p_logvar.to(dtype=work_dtype).clamp(-8.0, 8.0)
+        var_ratio = torch.exp(qlv - plv)
+        diff_sq = (qm - pm).pow(2) * torch.exp(-plv)
+        # Mathematically >= 0 (e^x - 1 - x >= 0); clamp guards against tiny float rounding.
+        kl = (0.5 * (var_ratio + diff_sq - 1.0 + (plv - qlv))).clamp(min=0.0)
+        return kl.sum(dim=reduce_dims)
 
 
 def writer_posterior_kl(
@@ -66,34 +76,36 @@ def writer_posterior_kl(
 ) -> torch.Tensor:
     """Analytical KL divergence ``D_KL(q_w || p_w)`` between two ``WriterPosterior``s.
 
-    Returns a per-batch tensor of shape ``[B]``.
+    Returns a per-batch FP32+ tensor of shape ``[B]``.
     """
     device = q.global_mean.device if isinstance(q.global_mean, torch.Tensor) else torch.device("cpu")
-    dtype = q.global_mean.dtype if isinstance(q.global_mean, torch.Tensor) else torch.float32
+    raw_dtype = q.global_mean.dtype if isinstance(q.global_mean, torch.Tensor) else torch.float32
+    dtype = _fp32_work_dtype(raw_dtype)
 
-    qg_m = _as_tensor(q.global_mean, device, dtype)
-    qg_lv = _as_tensor(q.global_logvar, device, dtype)
-    pg_m = _as_tensor(p.global_mean, device, dtype)
-    pg_lv = _as_tensor(p.global_logvar, device, dtype)
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        qg_m = _as_tensor(q.global_mean, device, dtype)
+        qg_lv = _as_tensor(q.global_logvar, device, dtype)
+        pg_m = _as_tensor(p.global_mean, device, dtype)
+        pg_lv = _as_tensor(p.global_logvar, device, dtype)
 
-    qgest_m = _as_tensor(q.gesture_mean, device, dtype)
-    qgest_lv = _as_tensor(q.gesture_logvar, device, dtype)
-    pgest_m = _as_tensor(p.gesture_mean, device, dtype)
-    pgest_lv = _as_tensor(p.gesture_logvar, device, dtype)
+        qgest_m = _as_tensor(q.gesture_mean, device, dtype)
+        qgest_lv = _as_tensor(q.gesture_logvar, device, dtype)
+        pgest_m = _as_tensor(p.gesture_mean, device, dtype)
+        pgest_lv = _as_tensor(p.gesture_logvar, device, dtype)
 
-    kl_global = gaussian_kl_divergence(qg_m, qg_lv, pg_m, pg_lv, reduce_dims=(-1,))
-    kl_gesture = gaussian_kl_divergence(qgest_m, qgest_lv, pgest_m, pgest_lv, reduce_dims=(-2, -1))
-    total = kl_global + kl_gesture
+        kl_global = gaussian_kl_divergence(qg_m, qg_lv, pg_m, pg_lv, reduce_dims=(-1,))
+        kl_gesture = gaussian_kl_divergence(qgest_m, qgest_lv, pgest_m, pgest_lv, reduce_dims=(-2, -1))
+        total = kl_global + kl_gesture
 
-    if include_aux_l2:
-        qr = _as_tensor(q.rhythm, device, dtype)
-        pr = _as_tensor(p.rhythm, device, dtype)
-        qc = _as_tensor(q.constraint_style, device, dtype)
-        pc = _as_tensor(p.constraint_style, device, dtype)
-        total = total + aux_weight * (
-            ((qr - pr) ** 2).sum(dim=-1) + ((qc - pc) ** 2).sum(dim=-1)
-        )
-    return total
+        if include_aux_l2:
+            qr = _as_tensor(q.rhythm, device, dtype)
+            pr = _as_tensor(p.rhythm, device, dtype)
+            qc = _as_tensor(q.constraint_style, device, dtype)
+            pc = _as_tensor(p.constraint_style, device, dtype)
+            total = total + aux_weight * (
+                (qr - pr).pow(2).sum(dim=-1) + (qc - pc).pow(2).sum(dim=-1)
+            )
+        return total
 
 
 class MotorDictionary(nn.Module):
@@ -190,81 +202,85 @@ class MotorDictionary(nn.Module):
         self,
         evidence: GestureEvidence,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Exact conjugate precision-weighted Gaussian update over 96 gesture families.
+        """Exact conjugate precision-weighted Gaussian update over 96 gesture families (FP32+).
 
         Returns ``(gesture_mean [B,96,32], gesture_logvar [B,96,32], gesture_evidence [B,96])``.
         """
         device = self.prior_gesture_mean.device
-        dtype = self.prior_gesture_mean.dtype
+        dtype = _fp32_work_dtype(self.prior_gesture_mean.dtype)
 
-        family_prob = _as_tensor(evidence.family_prob, device, dtype)
-        obs_mean = _as_tensor(evidence.mean, device, dtype)
-        obs_logvar = _as_tensor(evidence.logvar, device, dtype)
-        reliability = _as_tensor(evidence.reliability, device, dtype)
-        patch_id = _as_tensor(evidence.patch_id, device, torch.long)
-        valid = _as_tensor(evidence.valid, device, torch.bool)
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            family_prob = _as_tensor(evidence.family_prob, device, dtype)
+            obs_mean = _as_tensor(evidence.mean, device, dtype)
+            obs_logvar = _as_tensor(evidence.logvar, device, dtype)
+            reliability = _as_tensor(evidence.reliability, device, dtype)
+            patch_id = _as_tensor(evidence.patch_id, device, torch.long)
+            valid = _as_tensor(evidence.valid, device, torch.bool)
 
-        b, m = valid.shape
-        prior_mu = self.prior_gesture_mean.unsqueeze(0).expand(b, -1, -1)
-        prior_lv = (
-            self.prior_gesture_logvar.clamp(self.logvar_min, self.logvar_max)
-            .unsqueeze(0)
-            .expand(b, -1, -1)
-        )
+            b, m = valid.shape
+            prior_mu = self.prior_gesture_mean.to(dtype=dtype).unsqueeze(0).expand(b, -1, -1)
+            prior_lv = (
+                self.prior_gesture_logvar.to(dtype=dtype)
+                .clamp(self.logvar_min, self.logvar_max)
+                .unsqueeze(0)
+                .expand(b, -1, -1)
+            )
 
-        if m == 0:
-            zero_ev = torch.zeros(b, self.num_families, device=device, dtype=dtype)
-            return prior_mu.clone(), prior_lv.clone(), zero_ev
+            if m == 0:
+                zero_ev = torch.zeros(b, self.num_families, device=device, dtype=dtype)
+                return prior_mu.clone(), prior_lv.clone(), zero_ev
 
-        # Sanitize padded entries so even NaN/Inf in invalid slots cannot leak.
-        valid_2d = valid.unsqueeze(-1)
-        safe_prob = torch.where(valid_2d, family_prob, torch.zeros_like(family_prob)).clamp(0.0, 1.0)
-        safe_rel = torch.where(valid, reliability, torch.zeros_like(reliability)).clamp(0.0, 1.0)
-        safe_mean = torch.where(valid_2d, obs_mean, torch.zeros_like(obs_mean))
-        safe_logvar = torch.where(valid_2d, obs_logvar, torch.zeros_like(obs_logvar)).clamp(
-            self.logvar_min, self.logvar_max
-        )
+            # Sanitize padded entries so even NaN/Inf in invalid slots cannot leak.
+            valid_2d = valid.unsqueeze(-1)
+            safe_prob = torch.where(valid_2d, family_prob, torch.zeros_like(family_prob)).clamp(0.0, 1.0)
+            safe_rel = torch.where(valid, reliability, torch.zeros_like(reliability)).clamp(0.0, 1.0)
+            safe_mean = torch.where(valid_2d, obs_mean, torch.zeros_like(obs_mean))
+            safe_logvar = torch.where(valid_2d, obs_logvar, torch.zeros_like(obs_logvar)).clamp(
+                self.logvar_min, self.logvar_max
+            )
 
-        # Raw per-observation, per-family weights; strictly 0 whenever valid == False.
-        w = safe_prob * safe_rel.unsqueeze(-1)  # [B, M, 96]
+            # Raw per-observation, per-family weights; strictly 0 whenever valid == False.
+            w = safe_prob * safe_rel.unsqueeze(-1)  # [B, M, 96]
 
-        # Intra-patch correlation downweighting via equicorrelated design effect:
-        # DEFF(p, f) = 1 + rho * (S^2 - Q) / (Q + eps), where S = sum w, Q = sum w^2
-        # over valid observations sharing the same patch_id.
-        # Negative patch_ids on valid slots are treated as unique singleton patches.
-        unique_fallback = -(torch.arange(1, m + 1, device=device, dtype=torch.long).unsqueeze(0))
-        effective_pid = torch.where(patch_id >= 0, patch_id, unique_fallback)
-        same_patch = (
-            (effective_pid.unsqueeze(2) == effective_pid.unsqueeze(1))
-            & valid.unsqueeze(2)
-            & valid.unsqueeze(1)
-        ).to(dtype)  # [B, M, M]
+            # Intra-patch correlation downweighting via equicorrelated design effect:
+            # DEFF(p, f) = 1 + rho * (S^2 - Q) / (Q + eps), where S = sum w, Q = sum w^2
+            # over valid observations sharing the same patch_id.
+            # Negative patch_ids on valid slots are treated as unique singleton patches.
+            unique_fallback = -(torch.arange(1, m + 1, device=device, dtype=torch.long).unsqueeze(0))
+            effective_pid = torch.where(patch_id >= 0, patch_id, unique_fallback)
+            same_patch = (
+                (effective_pid.unsqueeze(2) == effective_pid.unsqueeze(1))
+                & valid.unsqueeze(2)
+                & valid.unsqueeze(1)
+            ).to(dtype)  # [B, M, M]
 
-        sum_w = torch.einsum("bmk,bkf->bmf", same_patch, w)
-        sum_w2 = torch.einsum("bmk,bkf->bmf", same_patch, w * w)
-        rho = self.intra_patch_correlation.to(device=device, dtype=dtype)
-        excess = torch.clamp(sum_w * sum_w - sum_w2, min=0.0)
-        deff = 1.0 + rho * excess / (sum_w2 + 1e-12)
-        w_eff = torch.where(w > 0.0, w / deff, torch.zeros_like(w))  # [B, M, 96]
+            sum_w = torch.einsum("bmk,bkf->bmf", same_patch, w)
+            sum_w2 = torch.einsum("bmk,bkf->bmf", same_patch, w * w)
+            rho = self.intra_patch_correlation.to(device=device, dtype=dtype)
+            excess = torch.clamp(sum_w * sum_w - sum_w2, min=0.0)
+            deff = 1.0 + rho * excess / (sum_w2 + 1e-12)
+            w_eff = torch.where(w > 0.0, w / deff, torch.zeros_like(w))  # [B, M, 96]
 
-        gesture_evidence = w_eff.sum(dim=1)  # [B, 96]
+            gesture_evidence = w_eff.sum(dim=1)  # [B, 96]
 
-        # Precision-weighted conjugate Gaussian update:
-        #   tau_post = tau_0 + sum_m w_eff[m,f] * obs_prec[m]
-        #   mu_post  = mu_0 + (sum_m w_eff[m,f] * obs_prec[m] * (y_m - mu_0)) / tau_post
-        #   lv_post  = lv_0 - log1p(delta_tau / tau_0)
-        # At zero evidence, delta_tau == 0 and delta_num == 0 -> exact prior bitwise.
-        tau_0 = torch.exp(-prior_lv)  # [B, 96, 32]
-        obs_prec = torch.exp(-safe_logvar)  # [B, M, 32]
+            # Precision-weighted conjugate Gaussian update in FP32+:
+            #   tau_post = tau_0 + sum_m w_eff[m,f] * obs_prec[m]
+            #   mu_post  = mu_0 + (sum_m w_eff[m,f] * obs_prec[m] * (y_m - mu_0)) / tau_post
+            #   lv_post  = lv_0 - log1p(delta_tau / tau_0)
+            # At zero evidence, delta_tau == 0 and delta_num == 0 -> exact prior bitwise.
+            tau_0 = torch.exp(-prior_lv)  # [B, 96, 32]
+            obs_prec = torch.exp(-safe_logvar)  # [B, M, 32]
 
-        delta_tau = torch.einsum("bmf,bmd->bfd", w_eff, obs_prec)
-        weighted_y = torch.einsum("bmf,bmd->bfd", w_eff, obs_prec * safe_mean)
-        delta_num = weighted_y - delta_tau * prior_mu
+            delta_tau = torch.einsum("bmf,bmd->bfd", w_eff, obs_prec)
+            weighted_y = torch.einsum("bmf,bmd->bfd", w_eff, obs_prec * safe_mean)
+            delta_num = weighted_y - delta_tau * prior_mu
 
-        tau_post = tau_0 + delta_tau
-        gesture_mean = prior_mu + delta_num / tau_post
-        gesture_logvar = prior_lv - torch.log1p(delta_tau / tau_0)
-        return gesture_mean, gesture_logvar, gesture_evidence
+            tau_post = tau_0 + delta_tau
+            gesture_mean = prior_mu + delta_num / tau_post
+            gesture_logvar = (prior_lv - torch.log1p(delta_tau / tau_0)).clamp(
+                self.logvar_min, self.logvar_max
+            )
+            return gesture_mean, gesture_logvar, gesture_evidence
 
     def update_global(
         self,
@@ -273,39 +289,47 @@ class MotorDictionary(nn.Module):
         reliability: torch.Tensor,
         valid: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Exact precision-weighted Gaussian update for ``global_mean/logvar [B, 256]``."""
+        """Exact precision-weighted Gaussian update for ``global_mean/logvar [B, 256]`` (FP32+)."""
         device = self.prior_global_mean.device
-        dtype = self.prior_global_mean.dtype
+        dtype = _fp32_work_dtype(self.prior_global_mean.dtype)
 
-        obs_m = _as_tensor(obs_mean, device, dtype)
-        obs_lv = _as_tensor(obs_logvar, device, dtype)
-        rel = _as_tensor(reliability, device, dtype)
-        val = _as_tensor(valid, device, torch.bool)
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            obs_m = _as_tensor(obs_mean, device, dtype)
+            obs_lv = _as_tensor(obs_logvar, device, dtype)
+            rel = _as_tensor(reliability, device, dtype)
+            val = _as_tensor(valid, device, torch.bool)
 
-        b, n = val.shape
-        prior_mu = self.prior_global_mean.unsqueeze(0).expand(b, -1)
-        prior_lv = self.prior_global_logvar.clamp(self.logvar_min, self.logvar_max).unsqueeze(0).expand(b, -1)
+            b, n = val.shape
+            prior_mu = self.prior_global_mean.to(dtype=dtype).unsqueeze(0).expand(b, -1)
+            prior_lv = (
+                self.prior_global_logvar.to(dtype=dtype)
+                .clamp(self.logvar_min, self.logvar_max)
+                .unsqueeze(0)
+                .expand(b, -1)
+            )
 
-        if n == 0:
-            return prior_mu.clone(), prior_lv.clone()
+            if n == 0:
+                return prior_mu.clone(), prior_lv.clone()
 
-        val_2d = val.unsqueeze(-1)
-        safe_m = torch.where(val_2d, obs_m, torch.zeros_like(obs_m))
-        safe_lv = torch.where(val_2d, obs_lv, torch.zeros_like(obs_lv)).clamp(
-            self.logvar_min, self.logvar_max
-        )
-        w = torch.where(val, rel, torch.zeros_like(rel)).clamp(0.0, 1.0).unsqueeze(-1)  # [B, N, 1]
+            val_2d = val.unsqueeze(-1)
+            safe_m = torch.where(val_2d, obs_m, torch.zeros_like(obs_m))
+            safe_lv = torch.where(val_2d, obs_lv, torch.zeros_like(obs_lv)).clamp(
+                self.logvar_min, self.logvar_max
+            )
+            w = torch.where(val, rel, torch.zeros_like(rel)).clamp(0.0, 1.0).unsqueeze(-1)  # [B, N, 1]
 
-        tau_0 = torch.exp(-prior_lv)
-        obs_prec = torch.exp(-safe_lv)
-        delta_tau = (w * obs_prec).sum(dim=1)
-        weighted_y = (w * obs_prec * safe_m).sum(dim=1)
-        delta_num = weighted_y - delta_tau * prior_mu
+            tau_0 = torch.exp(-prior_lv)
+            obs_prec = torch.exp(-safe_lv)
+            delta_tau = (w * obs_prec).sum(dim=1)
+            weighted_y = (w * obs_prec * safe_m).sum(dim=1)
+            delta_num = weighted_y - delta_tau * prior_mu
 
-        tau_post = tau_0 + delta_tau
-        post_mean = prior_mu + delta_num / tau_post
-        post_logvar = prior_lv - torch.log1p(delta_tau / tau_0)
-        return post_mean, post_logvar
+            tau_post = tau_0 + delta_tau
+            post_mean = prior_mu + delta_num / tau_post
+            post_logvar = (prior_lv - torch.log1p(delta_tau / tau_0)).clamp(
+                self.logvar_min, self.logvar_max
+            )
+            return post_mean, post_logvar
 
     def kl_to_prior(self, posterior: WriterPosterior) -> torch.Tensor:
         """Compute ``D_KL(posterior || population_prior)`` per batch element."""
