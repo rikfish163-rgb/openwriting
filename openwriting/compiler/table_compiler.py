@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from openwriting.compiler.layout import PageSpec, estimate_char_advance_mm
+from openwriting.compiler.layout import PageSpec, compute_glyph_box_mm, estimate_char_advance_mm
 from openwriting.contracts.document_graph import (
     ConstraintFlag,
     DocumentGraphBuilder,
@@ -212,8 +212,13 @@ def compile_table(
             if ch.isspace():
                 cursor_x += adv
                 continue
-            gx0 = max(cx0 + 0.5, cursor_x + 0.1 * adv)
-            gx1 = min(cx1 - 0.5, max(gx0 + 0.6, cursor_x + 0.9 * adv))
+            gx0, g_y0, gx1, g_y1 = compute_glyph_box_mm(
+                ch, cursor_x, adv, gy0, gy1, baseline_y
+            )
+            gx0 = max(cx0 + 0.4, gx0)
+            gx1 = min(cx1 - 0.4, max(gx0 + 0.6, gx1))
+            g_y0 = max(cy0 + 0.3, g_y0)
+            g_y1 = min(cy1 - 0.3, max(g_y0 + 0.6, g_y1))
             payload = {"role": "table_cell_glyph", "cell_text": clean}
             if is_locked:
                 payload["expected_content"] = ch
@@ -222,7 +227,7 @@ def compile_table(
                 payload["numeric_token"] = clean
             gid = builder.add_node(
                 NodeType.GLYPH,
-                [gx0, gy0, gx1, gy1],
+                [gx0, g_y0, gx1, g_y1],
                 parent_id=cell_id,
                 content=ch,
                 anchor_mm=[0.5 * (gx0 + gx1), baseline_y],

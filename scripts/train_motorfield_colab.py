@@ -23,12 +23,15 @@ Features:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import pickle
 import random
 import shutil
 import sys
@@ -62,7 +65,10 @@ from openwriting.contracts import (
     NodeType,
     Observation,
     Operation,
+    PenType,
+    ReferenceBatch,
     WriterPosterior,
+    make_sample_material_posterior,
     make_sample_motor_ir,
     validate,
 )
@@ -510,25 +516,513 @@ def _render_motor_ir_to_reference_image(ref_ir: MotorIR, size_px: int = 384) -> 
     return img
 
 
+@dataclass
+class _RenderedRefLine:
+    """Cached R0/R1 tile representation of one held-out writer line on CPU."""
+
+    rgb_fp16: torch.Tensor  # [P, 3, 96, 96] float16
+    hw_fp16: torch.Tensor  # [P, 1, 96, 96] float16
+    skel_fp16: torch.Tensor  # [P, 1, 96, 96] float16
+    boxes_f32: torch.Tensor  # [P, 4] float32 in local virtual line pixel coords
+    line_feat_f32: torch.Tensor  # [128] float32
+
+
+class ReferenceTileCache:
+    """Bounded LRU cache of R0/R1 rendered reference lines for fast A100 joint enrollment training."""
+
+    def __init__(self, max_entries: int = 2048) -> None:
+        self.max_entries = max(16, int(max_entries))
+        self._store: "OrderedDict[Tuple[int, str], _RenderedRefLine]" = OrderedDict()
+
+    def get(self, key: Tuple[int, str]) -> Optional[_RenderedRefLine]:
+        val = self._store.get(key)
+        if val is not None:
+            self._store.move_to_end(key)
+        return val
+
+    def put(self, key: Tuple[int, str], val: _RenderedRefLine) -> None:
+        self._store[key] = val
+        self._store.move_to_end(key)
+        while len(self._store) > self.max_entries:
+            self._store.popitem(last=False)
+
+
+@torch.no_grad()
+def _render_single_line_to_ref_patches(
+    ref_ir: MotorIR,
+    *,
+    mode: str = "r0",
+    max_patches_per_line: int = 16,
+    render_device: torch.device = torch.device("cpu"),
+    seed: int = 42,
+) -> Optional[_RenderedRefLine]:
+    """Render one writer's held-out MotorIR line into 96x96 R0/R1 tiles + authentic 128-D line features."""
+    from openwriting.enrollment.preprocess import (
+        LINE_FEATURE_DIM,
+        PATCH_SIZE,
+        _compute_line_feature,
+        compute_soft_skeleton,
+    )
+    from openwriting.renderer.r0_coverage import render_r0_tile
+    from openwriting.renderer.r1_deposition import render_r1_motor_ir_tile
+
+    contact = np.flatnonzero(ref_ir.is_contact_mask())
+    if len(contact) == 0:
+        return None
+
+    # Group contact segments by node_id (one glyph patch per character, ordered left-to-right)
+    by_node: Dict[int, List[int]] = {}
+    for seg_i in contact.tolist():
+        nid = int(ref_ir.node_id[seg_i])
+        by_node.setdefault(nid, []).append(seg_i)
+
+    node_groups: List[Tuple[float, np.ndarray]] = []
+    for seg_indices in by_node.values():
+        idx_arr = np.asarray(seg_indices, dtype=np.int64)
+        mean_x = float(ref_ir.bezier_mm[idx_arr, :, 0].mean())
+        node_groups.append((mean_x, idx_arr))
+    node_groups.sort(key=lambda item: item[0])
+
+    if len(node_groups) > max_patches_per_line:
+        pick = np.linspace(0, len(node_groups) - 1, max_patches_per_line, dtype=np.int64)
+        node_groups = [node_groups[int(k)] for k in pick]
+
+    all_bez_np = ref_ir.bezier_mm[contact]
+    line_x0 = float(all_bez_np[..., 0].min())
+    line_y0 = float(all_bez_np[..., 1].min())
+    line_x1 = float(all_bez_np[..., 0].max())
+    line_y1 = float(all_bez_np[..., 1].max())
+    line_w_mm = max(line_x1 - line_x0, 2.0)
+    line_h_mm = max(line_y1 - line_y0, 2.0)
+    px_per_mm = 6.0
+
+    # Choose R1 material deterministically per line when in R1 mode for material invariance
+    mat_r1 = None
+    if mode == "r1":
+        pens = (PenType.GEL, PenType.BALLPOINT, PenType.FOUNTAIN, PenType.PENCIL)
+        inks = (
+            (0.04, 0.05, 0.14),  # blue-black gel
+            (0.05, 0.05, 0.06),  # black
+            (0.04, 0.12, 0.36),  # royal blue
+            (0.22, 0.22, 0.24),  # graphite
+        )
+        p_idx = abs(int(seed) + len(contact)) % len(pens)
+        mat_r1 = make_sample_material_posterior(
+            batch_size=1,
+            pen_type=pens[p_idx],
+            ink_rgb_linear=inks[p_idx],
+            seed=seed + p_idx,
+        )
+
+    rgb_list: List[torch.Tensor] = []
+    hw_list: List[torch.Tensor] = []
+    boxes_list: List[Tuple[float, float, float, float]] = []
+
+    for _, idx_arr in node_groups:
+        bez_g = ref_ir.bezier_mm[idx_arr]
+        pts_g = bez_g.reshape(-1, 2)
+        gx0, gy0 = float(pts_g[:, 0].min()), float(pts_g[:, 1].min())
+        gx1, gy1 = float(pts_g[:, 0].max()), float(pts_g[:, 1].max())
+        bw = max(gx1 - gx0, 0.8)
+        bh = max(gy1 - gy0, 0.8)
+        cx, cy = 0.5 * (gx0 + gx1), 0.5 * (gy0 + gy1)
+        side_mm = max(bw, bh) * 1.18
+        origin_mm = (cx - 0.5 * side_mm, cy - 0.5 * side_mm)
+        dpi = float(PATCH_SIZE) * 25.4 / max(side_mm, 0.5)
+
+        if mode == "r1" and mat_r1 is not None:
+            sub_ir = MotorIR(
+                node_id=ref_ir.node_id[idx_arr],
+                stroke_id=ref_ir.stroke_id[idx_arr],
+                operation=ref_ir.operation[idx_arr],
+                bezier_mm=bez_g,
+                duration_ms=ref_ir.duration_ms[idx_arr],
+                time_warp=ref_ir.time_warp[idx_arr],
+                pressure=ref_ir.pressure[idx_arr],
+                tilt_xy=ref_ir.tilt_xy[idx_arr],
+                nib_angle=ref_ir.nib_angle[idx_arr],
+                observation=ref_ir.observation[idx_arr],
+                confidence=ref_ir.confidence[idx_arr],
+                metadata=dict(ref_ir.metadata),
+            )
+            r1_out = render_r1_motor_ir_tile(
+                sub_ir,
+                mat_r1,
+                tile_origin_mm=origin_mm,
+                tile_size_px=(PATCH_SIZE, PATCH_SIZE),
+                dpi=dpi,
+                samples_per_segment=10,
+                seed=seed,
+                device=render_device,
+            )
+            hw_patch = r1_out.alpha.clamp(0.0, 1.0).unsqueeze(0)
+            rgb_patch = r1_out.rgb_linear.clamp(0.0, 1.0)
+        else:
+            bez_t = torch.from_numpy(bez_g).to(device=render_device, dtype=torch.float32)
+            press_t = torch.from_numpy(ref_ir.pressure[idx_arr]).to(device=render_device, dtype=torch.float32)
+            op_t = torch.from_numpy(ref_ir.operation[idx_arr]).to(device=render_device, dtype=torch.int64)
+            width_mm = max(0.28, min(0.55, 0.048 * side_mm))
+            r0_out = render_r0_tile(
+                bezier_mm=bez_t,
+                pressure=press_t,
+                width_mm=width_mm,
+                operation=op_t,
+                tile_origin_mm=origin_mm,
+                tile_size_px=(PATCH_SIZE, PATCH_SIZE),
+                dpi=dpi,
+                samples_per_segment=12,
+                chunk_size=256,
+            )
+            hw_patch = r0_out.coverage.clamp(0.0, 1.0).unsqueeze(0)
+            rgb_patch = r0_out.rgb_linear.clamp(0.0, 1.0)
+
+        rgb_list.append(rgb_patch)
+        hw_list.append(hw_patch)
+        bx1 = (gx0 - line_x0) * px_per_mm + 4.0
+        by1 = (gy0 - line_y0) * px_per_mm + 4.0
+        bx2 = max((gx1 - line_x0) * px_per_mm + 4.0, bx1 + 2.0)
+        by2 = max((gy1 - line_y0) * px_per_mm + 4.0, by1 + 2.0)
+        boxes_list.append((bx1, by1, bx2, by2))
+
+    if not hw_list:
+        return None
+
+    rgb_stack = torch.stack(rgb_list, dim=0)  # [P, 3, 96, 96]
+    hw_stack = torch.stack(hw_list, dim=0)  # [P, 1, 96, 96]
+    skel_stack = compute_soft_skeleton(hw_stack)  # [P, 1, 96, 96]
+
+    # Render compact full-line R0 strip to compute authentic 128-D Enrollment line features
+    strip_h = 48
+    strip_w = int(max(48, min(384, round(strip_h * (line_w_mm / line_h_mm)))))
+    pad_mm = 0.08 * line_h_mm
+    strip_dpi = float(strip_h) * 25.4 / max(line_h_mm + 2.0 * pad_mm, 1.0)
+    bez_all_t = torch.from_numpy(all_bez_np).to(device=render_device, dtype=torch.float32)
+    press_all_t = torch.from_numpy(ref_ir.pressure[contact]).to(device=render_device, dtype=torch.float32)
+    op_all_t = torch.from_numpy(ref_ir.operation[contact]).to(device=render_device, dtype=torch.int64)
+    strip_out = render_r0_tile(
+        bezier_mm=bez_all_t,
+        pressure=press_all_t,
+        width_mm=max(0.32, 0.048 * line_h_mm),
+        operation=op_all_t,
+        tile_origin_mm=(line_x0 - pad_mm, line_y0 - pad_mm),
+        tile_size_px=(strip_h, strip_w),
+        dpi=strip_dpi,
+        samples_per_segment=8,
+        chunk_size=512,
+    )
+    strip_hw_np = strip_out.coverage.detach().float().cpu().numpy()
+    strip_scale = float(strip_h) / max((line_h_mm + 2.0 * pad_mm) * px_per_mm, 1.0)
+    strip_boxes = [
+        (b[0] * strip_scale, b[1] * strip_scale, b[2] * strip_scale, b[3] * strip_scale)
+        for b in boxes_list
+    ]
+    lf_np = _compute_line_feature(
+        strip_hw_np,
+        (0, 0, strip_w, strip_h),
+        strip_boxes,
+        strip_h,
+        strip_w,
+    )
+    if lf_np.shape[0] != LINE_FEATURE_DIM:
+        lf_pad = np.zeros(LINE_FEATURE_DIM, dtype=np.float32)
+        lf_pad[: min(len(lf_np), LINE_FEATURE_DIM)] = lf_np[:LINE_FEATURE_DIM]
+        lf_np = lf_pad
+
+    return _RenderedRefLine(
+        rgb_fp16=rgb_stack.detach().to(device="cpu", dtype=torch.float16),
+        hw_fp16=hw_stack.detach().to(device="cpu", dtype=torch.float16),
+        skel_fp16=skel_stack.detach().to(device="cpu", dtype=torch.float16),
+        boxes_f32=torch.tensor(boxes_list, dtype=torch.float32),
+        line_feat_f32=torch.from_numpy(lf_np.astype(np.float32)),
+    )
+
+
+@torch.no_grad()
+def build_reference_batch_from_motor_irs(
+    ref_lines: Sequence[MotorIR],
+    *,
+    cache: Optional[ReferenceTileCache] = None,
+    mode: str = "r0",
+    max_patches: int = 16,
+    device: torch.device = torch.device("cpu"),
+    rng: Optional[random.Random] = None,
+) -> Optional[ReferenceBatch]:
+    """Assemble a Contract v1.0 ReferenceBatch [1, N, ...] from held-out writer lines via R0/R1 tiles."""
+    from openwriting.enrollment.preprocess import LINE_FEATURE_DIM, MAX_LINES, MAX_PATCHES, PATCH_SIZE
+
+    max_p = max(1, min(int(max_patches), MAX_PATCHES))
+    rendered: List[_RenderedRefLine] = []
+    for li_idx, ref_ir in enumerate(ref_lines[:MAX_LINES]):
+        if mode == "fast_r0_r1":
+            line_mode = "r1" if (rng is not None and rng.random() < 0.30) else "r0"
+        else:
+            line_mode = mode
+        key = (id(ref_ir), line_mode)
+        item = cache.get(key) if cache is not None else None
+        if item is None:
+            item = _render_single_line_to_ref_patches(
+                ref_ir,
+                mode=line_mode,
+                max_patches_per_line=max_p,
+                render_device=device,
+                seed=42 + li_idx,
+            )
+            if item is not None and cache is not None:
+                cache.put(key, item)
+        if item is not None:
+            rendered.append(item)
+
+    if not rendered:
+        return None
+
+    per_line_cap = max(2, math.ceil(max_p / float(len(rendered))))
+    rgb_parts: List[torch.Tensor] = []
+    hw_parts: List[torch.Tensor] = []
+    skel_parts: List[torch.Tensor] = []
+    box_parts: List[torch.Tensor] = []
+    lid_parts: List[torch.Tensor] = []
+    lf_list: List[torch.Tensor] = []
+
+    total_p = 0
+    for li, item in enumerate(rendered):
+        remain = max_p - total_p
+        if remain <= 0:
+            break
+        n_avail = int(item.hw_fp16.shape[0])
+        take = min(n_avail, per_line_cap, remain)
+        if take < n_avail:
+            idx = torch.linspace(0, n_avail - 1, take).long()
+            rgb_sel = item.rgb_fp16[idx]
+            hw_sel = item.hw_fp16[idx]
+            skel_sel = item.skel_fp16[idx]
+            box_sel = item.boxes_f32[idx].clone()
+        else:
+            rgb_sel = item.rgb_fp16
+            hw_sel = item.hw_fp16
+            skel_sel = item.skel_fp16
+            box_sel = item.boxes_f32.clone()
+        # Offset y by line index so multi-line layout matches multi-line photos
+        box_sel[:, 1] += float(li) * 80.0
+        box_sel[:, 3] += float(li) * 80.0
+        rgb_parts.append(rgb_sel)
+        hw_parts.append(hw_sel)
+        skel_parts.append(skel_sel)
+        box_parts.append(box_sel)
+        lid_parts.append(torch.full((take,), li, dtype=torch.int32))
+        lf_list.append(item.line_feat_f32)
+        total_p += take
+
+    if total_p == 0:
+        return None
+
+    rgb_t = torch.cat(rgb_parts, dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
+    hw_t = torch.cat(hw_parts, dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
+    skel_t = torch.cat(skel_parts, dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
+    occ_t = torch.zeros_like(hw_t)
+    valid_t = torch.ones((1, total_p), device=device, dtype=torch.bool)
+    box_t = torch.cat(box_parts, dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
+    lid_t = torch.cat(lid_parts, dim=0).unsqueeze(0).to(device=device, dtype=torch.int32)
+    cid_t = torch.full((1, total_p), -1, device=device, dtype=torch.int32)
+    cconf_t = torch.zeros((1, total_p), device=device, dtype=torch.float32)
+    n_lines = len(lf_list)
+    lf_t = torch.stack(lf_list, dim=0).unsqueeze(0).to(device=device, dtype=torch.float32)
+    if lf_t.shape[-1] != LINE_FEATURE_DIM:
+        lf_t = F.pad(lf_t, (0, max(0, LINE_FEATURE_DIM - lf_t.shape[-1])))[..., :LINE_FEATURE_DIM]
+    lvalid_t = torch.ones((1, n_lines), device=device, dtype=torch.bool)
+
+    return ReferenceBatch(
+        rgb=rgb_t,
+        handwriting=hw_t,
+        occlusion=occ_t,
+        valid=valid_t,
+        box_xyxy=box_t,
+        line_id=lid_t,
+        content_id=cid_t,
+        content_conf=cconf_t,
+        skeleton=skel_t,
+        line_features=lf_t,
+        line_valid=lvalid_t,
+    )
+
+
+def _infer_enrollment_preset(ckpt: Dict[str, Any], state: Optional[Dict[str, Any]]) -> str:
+    """Infer EnrollmentPipeline preset ('tiny'/'small'/'full') from checkpoint metadata or tensor shapes."""
+    for key in ("enrollment_preset", "preset", "model_preset"):
+        val = ckpt.get(key)
+        if val in ("tiny", "small", "full"):
+            return str(val)
+    ckpt_args = ckpt.get("args")
+    if isinstance(ckpt_args, dict) and ckpt_args.get("preset") in ("tiny", "small", "full"):
+        return str(ckpt_args["preset"])
+    if isinstance(state, dict):
+        for k, v in state.items():
+            if k.endswith("spatial_proj.weight") and isinstance(v, torch.Tensor) and v.ndim == 2:
+                d_model = int(v.shape[0])
+                if d_model <= 128:
+                    return "tiny"
+                if d_model <= 256:
+                    return "small"
+                return "full"
+    return "full"
+
+
 def _load_optional_enrollment_pipeline(
     ckpt_path: Optional[str],
     device: torch.device,
+    *,
+    preset_override: str = "auto",
+    create_fresh_if_missing: bool = False,
 ) -> Optional[nn.Module]:
-    """Load a trained EnrollmentPipeline checkpoint when supplied via --enrollment-ckpt."""
-    if not ckpt_path or not Path(ckpt_path).exists():
-        return None
+    """Load a trained EnrollmentPipeline checkpoint (or instantiate fresh) for end-to-end joint training."""
     from openwriting.enrollment.pipeline import EnrollmentPipeline
 
-    ckpt = torch.load(Path(ckpt_path), map_location=device, weights_only=False)
-    preset = str(ckpt.get("preset", ckpt.get("model_preset", "tiny")))
-    pipe = EnrollmentPipeline(preset=preset, device=device)
-    state = ckpt.get("model_state_dict", ckpt.get("pipeline_state_dict", ckpt))
-    if isinstance(state, dict):
-        pipe.load_state_dict(state, strict=False)
-    pipe.eval()
-    for p in pipe.parameters():
+    if ckpt_path and Path(ckpt_path).exists():
+        ckpt = torch.load(Path(ckpt_path), map_location=device, weights_only=False)
+        state = (
+            ckpt.get("enrollment_state_dict")
+            or ckpt.get("pipeline_state_dict")
+            or ckpt.get("pipeline")
+            or ckpt.get("model_state_dict")
+            or ckpt.get("state_dict")
+            or (ckpt if isinstance(ckpt, dict) else None)
+        )
+        preset = (
+            preset_override
+            if preset_override in ("tiny", "small", "full")
+            else _infer_enrollment_preset(ckpt if isinstance(ckpt, dict) else {}, state)
+        )
+        pipe = EnrollmentPipeline(preset=preset, device=device)
+        if isinstance(state, dict):
+            incompat = pipe.load_state_dict(state, strict=False)
+            print(
+                f"[MotorField] Loaded EnrollmentPipeline(preset={preset}) from {ckpt_path} "
+                f"(missing={len(incompat.missing_keys)}, unexpected={len(incompat.unexpected_keys)})",
+                flush=True,
+            )
+        # Keep preprocessor & material_estimator permanently frozen; reference_encoder is scheduled below
+        for p in pipe.preprocessor.parameters():
+            p.requires_grad = False
+        for p in pipe.material_estimator.parameters():
+            p.requires_grad = False
+        pipe.preprocessor.eval()
+        pipe.material_estimator.eval()
+        return pipe
+
+    if create_fresh_if_missing:
+        preset = preset_override if preset_override in ("tiny", "small", "full") else "tiny"
+        pipe = EnrollmentPipeline(preset=preset, device=device)
+        for p in pipe.preprocessor.parameters():
+            p.requires_grad = False
+        for p in pipe.material_estimator.parameters():
+            p.requires_grad = False
+        pipe.preprocessor.eval()
+        pipe.material_estimator.eval()
+        return pipe
+
+    return None
+
+
+def _set_enrollment_frozen(enrollment_pipe: Optional[nn.Module], frozen: bool) -> None:
+    """Toggle ReferenceEncoder (+ shared MotorDictionary) trainability while keeping preprocessor/material frozen."""
+    if enrollment_pipe is None:
+        return
+    enrollment_pipe.preprocessor.eval()
+    enrollment_pipe.material_estimator.eval()
+    for p in enrollment_pipe.preprocessor.parameters():
         p.requires_grad = False
-    return pipe
+    for p in enrollment_pipe.material_estimator.parameters():
+        p.requires_grad = False
+    for p in enrollment_pipe.reference_encoder.parameters():
+        p.requires_grad = not frozen
+    if frozen:
+        enrollment_pipe.reference_encoder.eval()
+    else:
+        enrollment_pipe.reference_encoder.train()
+
+
+def _convert_diffink_line_to_record(args_tuple: Tuple[Any, float]) -> Optional[TrainingRecord]:
+    """Worker-safe helper converting one DiffInkLineSample into a TrainingRecord."""
+    line, max_error_mm = args_tuple
+    from openwriting.data import fit_strokes_to_motor_ir
+
+    fit_cfg = BezierFitConfig(max_error_mm=max_error_mm)
+    chars = line.to_char_strokes(target_height_mm=9.0)
+    if not chars:
+        return None
+    b = DocumentGraphBuilder(
+        metadata={"dataset": "casia_olhwdb2", "writer_id": line.writer_id}
+    )
+    page = b.add_node(NodeType.PAGE, [0.0, 0.0, 210.0, 40.0], parent_id=-1)
+    ln = b.add_node(NodeType.LINE, [8.0, 6.0, 200.0, 24.0], parent_id=page, content=line.text)
+    irs: List[MotorIR] = []
+    prev_gid = None
+    x_cur = 10.0
+    for ch, raw_strokes in chars[:16]:
+        ir_c = fit_strokes_to_motor_ir(
+            raw_strokes,
+            config=fit_cfg,
+            source_provenance="real_single_writer",
+        )
+        if ir_c.num_segments == 0:
+            continue
+        bez = ir_c.bezier_mm.copy()
+        min_x = float(bez[..., 0].min())
+        min_y = float(bez[..., 1].min())
+        bez[..., 0] = bez[..., 0] - min_x + x_cur
+        bez[..., 1] = bez[..., 1] - min_y + 10.0
+        x0, y0 = float(bez[..., 0].min()), float(bez[..., 1].min())
+        x1, y1 = max(float(bez[..., 0].max()), x0 + 2.0), max(float(bez[..., 1].max()), y0 + 2.0)
+        gid = b.add_node(
+            NodeType.GLYPH,
+            [x0, y0, x1, y1],
+            parent_id=ln,
+            content=ch,
+            constraints=ConstraintFlag.MANDATORY | ConstraintFlag.HANDWRITTEN,
+        )
+        if prev_gid is not None:
+            b.add_edge(prev_gid, gid, EdgeType.NEXT)
+        prev_gid = gid
+        irs.append(
+            MotorIR(
+                node_id=np.full((ir_c.num_segments,), gid, dtype=np.int32),
+                stroke_id=ir_c.stroke_id,
+                operation=ir_c.operation,
+                bezier_mm=bez.astype(np.float32),
+                duration_ms=ir_c.duration_ms,
+                time_warp=ir_c.time_warp,
+                pressure=ir_c.pressure,
+                tilt_xy=ir_c.tilt_xy,
+                nib_angle=ir_c.nib_angle,
+                observation=ir_c.observation,
+                confidence=ir_c.confidence,
+                metadata=dict(ir_c.metadata),
+            )
+        )
+        x_cur = x1 + 2.0
+    if not irs:
+        return None
+    merged = MotorIR.concat(irs, reindex_strokes=True, metadata={"source_provenance": "real_single_writer"})
+    return TrainingRecord(
+        sample_id=f"olhwdb2:{line.writer_id}:{line.line_key}",
+        dataset="casia_olhwdb2",
+        domain="zh_prose",
+        source_provenance="real_single_writer",
+        writer_id=line.writer_id,
+        graph=b.build(),
+        motor_ir=merged,
+    )
+
+
+def _convert_inkml_path_to_record(args_tuple: Tuple[str, float]) -> Optional[TrainingRecord]:
+    """Worker-safe helper converting one MathWriting .inkml file into a TrainingRecord."""
+    path_str, max_error_mm = args_tuple
+    from openwriting.data import parse_inkml_file
+
+    try:
+        sample = parse_inkml_file(Path(path_str))
+        return _build_record_from_mathwriting(sample, fit_cfg=BezierFitConfig(max_error_mm=max_error_mm))
+    except Exception:
+        return None
 
 
 def load_real_training_corpus(
@@ -539,6 +1033,8 @@ def load_real_training_corpus(
     max_mathwriting: int = 2000,
     num_mixed_docs: int = 4,
     val_fraction: float = 0.15,
+    num_workers: int = 1,
+    corpus_cache: Optional[Path] = None,
     seed: int = 42,
 ) -> Tuple[List[TrainingRecord], List[TrainingRecord], Dict[str, List[MotorIR]], set[str]]:
     """Load real writer-disjoint train & val corpora from CASIA-OLHWDB (.h5/.pot) & MathWriting.
@@ -546,90 +1042,61 @@ def load_real_training_corpus(
     Returns:
         (train_records, val_records, writer_ref_pool, train_writer_ids)
     """
+    if corpus_cache is not None and corpus_cache.exists():
+        t_c = time.monotonic()
+        with corpus_cache.open("rb") as fh:
+            cached = pickle.load(fh)
+        print(
+            f"[MotorField] Loaded cached corpus from {corpus_cache} in {time.monotonic() - t_c:.2f}s "
+            f"(train={len(cached[0])}, val={len(cached[1])}, writers={len(cached[3])})",
+            flush=True,
+        )
+        return cached
+
+    t_load = time.monotonic()
     rng = random.Random(seed)
     fit_cfg = BezierFitConfig(max_error_mm=0.25)
     all_records: List[TrainingRecord] = []
+    workers = max(1, int(num_workers))
 
     # 1. DiffInk / CASIA-OLHWDB 2.x online Chinese text lines (.h5)
     h5_files = sorted(list(data_root.rglob("*.h5")) + list(data_root.rglob("*.hdf5")))
     casia_count = 0
+    raw_lines: List[Any] = []
     for hf in h5_files:
-        if casia_count >= max_casia_lines:
+        if len(raw_lines) >= max_casia_lines:
             break
         try:
-            for line in iter_diffink_h5_lines(hf, max_lines=max_casia_lines - casia_count):
-                chars = line.to_char_strokes(target_height_mm=9.0)
-                if not chars:
-                    continue
-                b = DocumentGraphBuilder(
-                    metadata={"dataset": "casia_olhwdb2", "writer_id": line.writer_id}
-                )
-                page = b.add_node(NodeType.PAGE, [0.0, 0.0, 210.0, 40.0], parent_id=-1)
-                ln = b.add_node(NodeType.LINE, [8.0, 6.0, 200.0, 24.0], parent_id=page, content=line.text)
-                irs: List[MotorIR] = []
-                prev_gid = None
-                x_cur = 10.0
-                for ch, raw_strokes in chars[:16]:
-                    from openwriting.data import fit_strokes_to_motor_ir
-
-                    ir_c = fit_strokes_to_motor_ir(
-                        raw_strokes,
-                        config=fit_cfg,
-                        source_provenance="real_single_writer",
-                    )
-                    if ir_c.num_segments == 0:
-                        continue
-                    bez = ir_c.bezier_mm.copy()
-                    # Offset character into sequential horizontal line layout
-                    min_x = float(bez[..., 0].min())
-                    min_y = float(bez[..., 1].min())
-                    bez[..., 0] = bez[..., 0] - min_x + x_cur
-                    bez[..., 1] = bez[..., 1] - min_y + 10.0
-                    x0, y0 = float(bez[..., 0].min()), float(bez[..., 1].min())
-                    x1, y1 = max(float(bez[..., 0].max()), x0 + 2.0), max(float(bez[..., 1].max()), y0 + 2.0)
-                    gid = b.add_node(
-                        NodeType.GLYPH,
-                        [x0, y0, x1, y1],
-                        parent_id=ln,
-                        content=ch,
-                        constraints=ConstraintFlag.MANDATORY | ConstraintFlag.HANDWRITTEN,
-                    )
-                    if prev_gid is not None:
-                        b.add_edge(prev_gid, gid, EdgeType.NEXT)
-                    prev_gid = gid
-                    irs.append(
-                        MotorIR(
-                            node_id=np.full((ir_c.num_segments,), gid, dtype=np.int32),
-                            stroke_id=ir_c.stroke_id,
-                            operation=ir_c.operation,
-                            bezier_mm=bez.astype(np.float32),
-                            duration_ms=ir_c.duration_ms,
-                            time_warp=ir_c.time_warp,
-                            pressure=ir_c.pressure,
-                            tilt_xy=ir_c.tilt_xy,
-                            nib_angle=ir_c.nib_angle,
-                            observation=ir_c.observation,
-                            confidence=ir_c.confidence,
-                            metadata=dict(ir_c.metadata),
-                        )
-                    )
-                    x_cur = x1 + 2.0
-                if irs:
-                    merged = MotorIR.concat(irs, reindex_strokes=True, metadata={"source_provenance": "real_single_writer"})
-                    all_records.append(
-                        TrainingRecord(
-                            sample_id=f"olhwdb2:{line.writer_id}:{line.line_key}",
-                            dataset="casia_olhwdb2",
-                            domain="zh_prose",
-                            source_provenance="real_single_writer",
-                            writer_id=line.writer_id,
-                            graph=b.build(),
-                            motor_ir=merged,
-                        )
-                    )
-                    casia_count += 1
+            for line in iter_diffink_h5_lines(hf, max_lines=max_casia_lines - len(raw_lines)):
+                raw_lines.append(line)
         except ImportError:
             break
+
+    if raw_lines:
+        print(
+            f"[MotorField] Fitting {len(raw_lines)} CASIA-OLHWDB2 lines with {workers} worker(s)...",
+            flush=True,
+        )
+        if workers > 1 and len(raw_lines) >= 32:
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                for rec in ex.map(
+                    _convert_diffink_line_to_record,
+                    [(ln, fit_cfg.max_error_mm) for ln in raw_lines],
+                    chunksize=16,
+                ):
+                    if rec is not None:
+                        all_records.append(rec)
+                        casia_count += 1
+        else:
+            for ln in raw_lines:
+                rec = _convert_diffink_line_to_record((ln, fit_cfg.max_error_mm))
+                if rec is not None:
+                    all_records.append(rec)
+                    casia_count += 1
+        print(
+            f"[MotorField] Fitted {casia_count} CASIA lines in {time.monotonic() - t_load:.1f}s",
+            flush=True,
+        )
 
     # 2. CASIA-OLHWDB 1.x isolated characters (.pot) grouped per single writer into lines
     pot_files = sorted(data_root.rglob("*.pot"))
@@ -659,22 +1126,60 @@ def load_real_training_corpus(
                 all_records.append(rec)
                 casia_count += 1
 
-    # 3. Google MathWriting (.inkml dir or .tgz) with REAL MEASURED timing
+    # 3. Google MathWriting (.inkml via manifest / dir / .tgz) with REAL MEASURED timing
     mw_count = 0
-    inkml_files = sorted(data_root.rglob("*.inkml"))
-    tgz_files = sorted(data_root.rglob("mathwriting*.tgz"))
-    if inkml_files:
-        for sample in iter_mathwriting_dir(data_root, max_samples=max_mathwriting):
-            rec = _build_record_from_mathwriting(sample, fit_cfg=fit_cfg)
-            if rec is not None:
-                all_records.append(rec)
-                mw_count += 1
-    elif tgz_files:
-        for sample in iter_mathwriting_tgz(tgz_files[0], max_samples=max_mathwriting):
-            rec = _build_record_from_mathwriting(sample, fit_cfg=fit_cfg)
-            if rec is not None:
-                all_records.append(rec)
-                mw_count += 1
+    mw_manifest = (manifest_dir / "mathwriting.jsonl") if (manifest_dir and (manifest_dir / "mathwriting.jsonl").exists()) else None
+    mw_paths: List[str] = []
+    if mw_manifest is not None and max_mathwriting > 0:
+        n_val_mw = max(1, int(max_mathwriting * val_fraction))
+        n_train_mw = max_mathwriting - n_val_mw
+        tr_paths: List[str] = []
+        va_paths: List[str] = []
+        for mrec in iter_manifest(mw_manifest):
+            if mrec.split == "train" and len(tr_paths) < n_train_mw:
+                tr_paths.append(str(mrec.shard_path))
+            elif mrec.split == "val" and len(va_paths) < n_val_mw:
+                va_paths.append(str(mrec.shard_path))
+            if len(tr_paths) >= n_train_mw and len(va_paths) >= n_val_mw:
+                break
+        mw_paths = tr_paths + va_paths
+
+    if mw_paths:
+        print(
+            f"[MotorField] Loading {len(mw_paths)} MathWriting InkMLs from manifest with {workers} worker(s)...",
+            flush=True,
+        )
+        if workers > 1 and len(mw_paths) >= 32:
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                for rec in ex.map(
+                    _convert_inkml_path_to_record,
+                    [(p, fit_cfg.max_error_mm) for p in mw_paths],
+                    chunksize=32,
+                ):
+                    if rec is not None:
+                        all_records.append(rec)
+                        mw_count += 1
+        else:
+            for p in mw_paths:
+                rec = _convert_inkml_path_to_record((p, fit_cfg.max_error_mm))
+                if rec is not None:
+                    all_records.append(rec)
+                    mw_count += 1
+    else:
+        has_inkml = next(data_root.rglob("*.inkml"), None) is not None
+        tgz_files = sorted(data_root.rglob("mathwriting*.tgz"))
+        if has_inkml:
+            for sample in iter_mathwriting_dir(data_root, max_samples=max_mathwriting):
+                rec = _build_record_from_mathwriting(sample, fit_cfg=fit_cfg)
+                if rec is not None:
+                    all_records.append(rec)
+                    mw_count += 1
+        elif tgz_files:
+            for sample in iter_mathwriting_tgz(tgz_files[0], max_samples=max_mathwriting):
+                rec = _build_record_from_mathwriting(sample, fit_cfg=fit_cfg)
+                if rec is not None:
+                    all_records.append(rec)
+                    mw_count += 1
 
     # Writer-disjoint split (respects frozen manifests if present, else deterministic writer hash)
     manifest_splits = _load_manifest_writer_splits(manifest_dir)
@@ -711,7 +1216,36 @@ def load_real_training_corpus(
         train_recs.append(val_recs.pop())
 
     rng.shuffle(train_recs)
-    return train_recs, val_recs, writer_ref_pool, train_writers
+    result = (train_recs, val_recs, writer_ref_pool, train_writers)
+    print(
+        f"[MotorField] Corpus ready in {time.monotonic() - t_load:.1f}s: "
+        f"train={len(train_recs)} val={len(val_recs)} casia={casia_count} mw={mw_count} train_writers={len(train_writers)}",
+        flush=True,
+    )
+    if corpus_cache is not None:
+        corpus_cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp_c = corpus_cache.with_suffix(corpus_cache.suffix + ".tmp")
+        with tmp_c.open("wb") as fh:
+            pickle.dump(result, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_c, corpus_cache)
+    return result
+
+
+def _pick_heldout_writer_lines(
+    rec: TrainingRecord,
+    writer_ref_pool: Dict[str, List[MotorIR]],
+    rng: random.Random,
+    max_lines: int = 2,
+) -> List[MotorIR]:
+    """Select 1..max_lines held-out MotorIR lines of the SAME writer (never target leakage!)."""
+    if rec.writer_id is None:
+        return []
+    pool = writer_ref_pool.get(rec.writer_id, [])
+    others = [m for m in pool if m is not rec.motor_ir]
+    if not others:
+        return []
+    k = min(max(1, int(max_lines)), len(others))
+    return rng.sample(others, k=k)
 
 
 def _pick_heldout_writer_ref(
@@ -720,13 +1254,9 @@ def _pick_heldout_writer_ref(
     rng: random.Random,
 ) -> Optional[MotorIR]:
     """Select a reference MotorIR from OTHER samples of the same writer (never target leakage!)."""
-    if rec.writer_id is None:
+    chosen = _pick_heldout_writer_lines(rec, writer_ref_pool, rng, max_lines=3)
+    if not chosen:
         return None
-    pool = writer_ref_pool.get(rec.writer_id, [])
-    others = [m for m in pool if m is not rec.motor_ir]
-    if not others:
-        return None
-    chosen = rng.sample(others, k=min(3, len(others)))
     return MotorIR.concat(chosen, reindex_strokes=True) if len(chosen) > 1 else chosen[0]
 
 
@@ -735,30 +1265,49 @@ def _pick_heldout_writer_ref(
 # ---------------------------------------------------------------------------
 
 
-def _build_adamw(modules: Sequence[nn.Module], lr: float, weight_decay: float) -> AdamW:
-    decay, no_decay = [], []
-    for mod in modules:
-        for name, param in mod.named_parameters():
-            if not param.requires_grad:
-                continue
-            if (
-                param.ndim <= 1
-                or name.endswith(".bias")
-                or "norm" in name.lower()
-                or "emb" in name.lower()
-                or "prior" in name.lower()
-            ):
-                no_decay.append(param)
-            else:
-                decay.append(param)
-    return AdamW(
-        [
-            {"params": decay, "weight_decay": weight_decay},
-            {"params": no_decay, "weight_decay": 0.0},
-        ],
-        lr=lr,
-        betas=(0.9, 0.95),
-    )
+def _build_adamw(
+    modules: Sequence[nn.Module],
+    lr: float,
+    weight_decay: float,
+    *,
+    extra_module_lrs: Optional[Sequence[Tuple[nn.Module, float]]] = None,
+) -> AdamW:
+    """Build AdamW with decoupled decay/no-decay groups and optional differential-LR modules."""
+    seen_ids: set[int] = set()
+    param_groups: List[Dict[str, Any]] = []
+
+    def _collect(mod_list: Sequence[nn.Module], group_lr: float, *, include_frozen: bool = False) -> None:
+        decay, no_decay = [], []
+        for mod in mod_list:
+            for name, param in mod.named_parameters():
+                pid = id(param)
+                if pid in seen_ids:
+                    continue
+                if not include_frozen and not param.requires_grad:
+                    continue
+                seen_ids.add(pid)
+                if (
+                    param.ndim <= 1
+                    or name.endswith(".bias")
+                    or "norm" in name.lower()
+                    or "emb" in name.lower()
+                    or "prior" in name.lower()
+                ):
+                    no_decay.append(param)
+                else:
+                    decay.append(param)
+        if decay:
+            param_groups.append({"params": decay, "lr": group_lr, "weight_decay": weight_decay})
+        if no_decay:
+            param_groups.append({"params": no_decay, "lr": group_lr, "weight_decay": 0.0})
+
+    _collect(modules, lr, include_frozen=False)
+    if extra_module_lrs:
+        for mod, sub_lr in extra_module_lrs:
+            # Include scheduled-unfreeze modules from step 0 so resume & cosine LR stay exact
+            _collect([mod], sub_lr, include_frozen=True)
+
+    return AdamW(param_groups, lr=lr, betas=(0.9, 0.95))
 
 
 def _build_cosine_lr(optimizer: AdamW, warmup_steps: int, max_steps: int, min_ratio: float = 0.05) -> LambdaLR:
@@ -781,6 +1330,7 @@ def _save_colab_checkpoint(
     *,
     model: MotorFieldModel,
     writer_encoder: Optional[OnlineWriterEncoder],
+    enrollment_pipe: Optional[nn.Module] = None,
     optimizer: AdamW,
     scheduler: LambdaLR,
     step: int,
@@ -793,6 +1343,8 @@ def _save_colab_checkpoint(
     payload: Dict[str, Any] = {
         "model_state_dict": model.state_dict(),
         "writer_encoder_state_dict": writer_encoder.state_dict() if writer_encoder is not None else None,
+        "enrollment_state_dict": enrollment_pipe.state_dict() if enrollment_pipe is not None else None,
+        "enrollment_preset": getattr(enrollment_pipe, "preset", None) if enrollment_pipe is not None else None,
         "optimizer_state_dict": optimizer.state_dict(),
         "scheduler_state_dict": scheduler.state_dict(),
         "step": int(step),
@@ -807,11 +1359,36 @@ def _save_colab_checkpoint(
     return path
 
 
+def _save_standalone_enrollment_checkpoint(
+    path: Path,
+    enrollment_pipe: nn.Module,
+    *,
+    step: int,
+    best_val_loss: float,
+) -> Path:
+    """Save jointly fine-tuned EnrollmentPipeline in standard Enrollment checkpoint format."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    sd = enrollment_pipe.state_dict()
+    payload: Dict[str, Any] = {
+        "preset": getattr(enrollment_pipe, "preset", "full"),
+        "model_state_dict": sd,
+        "pipeline_state_dict": sd,
+        "step": int(step),
+        "best_val_loss": float(best_val_loss),
+        "joint_motorfield_tuned": True,
+    }
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+    return path
+
+
 def _load_colab_checkpoint(
     path: Path,
     *,
     model: MotorFieldModel,
     writer_encoder: Optional[OnlineWriterEncoder],
+    enrollment_pipe: Optional[nn.Module] = None,
     optimizer: AdamW,
     scheduler: LambdaLR,
     device: torch.device,
@@ -820,11 +1397,167 @@ def _load_colab_checkpoint(
     model.load_state_dict(ckpt["model_state_dict"])
     if writer_encoder is not None and ckpt.get("writer_encoder_state_dict") is not None:
         writer_encoder.load_state_dict(ckpt["writer_encoder_state_dict"])
+    if enrollment_pipe is not None and ckpt.get("enrollment_state_dict") is not None:
+        enrollment_pipe.load_state_dict(ckpt["enrollment_state_dict"], strict=False)
     optimizer.load_state_dict(ckpt["optimizer_state_dict"])
     scheduler.load_state_dict(ckpt["scheduler_state_dict"])
     if "rng_state" in ckpt:
         restore_rng_state(ckpt["rng_state"])
     return int(ckpt["step"]), int(ckpt["epoch"]), float(ckpt.get("best_val_loss", float("inf")))
+
+
+def _load_optional_human_critic(
+    ckpt_path: Optional[str],
+    device: torch.device,
+) -> Optional[nn.Module]:
+    """Lazily load frozen HumanVsAICritic for differentiable Phase 2 human-casualness guidance."""
+    if not ckpt_path or not Path(ckpt_path).exists():
+        return None
+    from openwriting.verification.human_critic import load_human_critic
+
+    critic = load_human_critic(Path(ckpt_path), device=device)
+    critic.eval()
+    for p in critic.parameters():
+        p.requires_grad = False
+    print(f"[MotorField] Loaded frozen HumanVsAICritic from {ckpt_path}", flush=True)
+    return critic
+
+
+def render_pred_line_strip_r0(
+    bezier_mm: torch.Tensor,
+    pressure: torch.Tensor,
+    operation: torch.Tensor,
+    *,
+    node_id: Optional[torch.Tensor] = None,
+    graph: Optional[DocumentGraph] = None,
+    strip_h: int = 96,
+    strip_w: int = 512,
+    samples_per_segment: int = 8,
+    max_segments: int = 180,
+) -> Optional[torch.Tensor]:
+    """Differentiably rasterize one predicted horizontal text line into `(1, 1, 96, 512)` ink strip in `[0, 1]`.
+
+    For multi-line mixed documents, cleanly slices a single prose LINE so HumanVsAICritic
+    always receives a true horizontal line strip (matching CASIA-HWDB2) at fast GPU speed.
+    """
+    from openwriting.renderer.r0_coverage import render_r0_tile
+
+    is_ink = (operation != int(Operation.LIFT)) & (operation != int(Operation.AIR_MOVE))
+    if not bool(is_ink.any().item()):
+        return None
+
+    # If multi-line document, isolate one prose LINE (never squish a whole A4 page into 96x512!)
+    sel_mask = is_ink
+    if graph is not None and node_id is not None:
+        nid_np = node_id.detach().cpu().numpy()
+        ink_np = is_ink.detach().cpu().numpy()
+        line_to_segs: Dict[int, List[int]] = {}
+        for s_i in np.flatnonzero(ink_np).tolist():
+            nid = int(nid_np[s_i])
+            if 0 <= nid < graph.num_nodes and int(graph.node_type[nid]) == int(NodeType.GLYPH):
+                pid = int(graph.parent_id[nid])
+                if 0 <= pid < graph.num_nodes and int(graph.node_type[pid]) == int(NodeType.LINE):
+                    line_to_segs.setdefault(pid, []).append(s_i)
+        if line_to_segs:
+            # Pick the richest prose line (capped to max_segments for bounded A100 step time)
+            best_line_segs = max(line_to_segs.values(), key=len)[:max_segments]
+            sel_idx = torch.tensor(best_line_segs, device=bezier_mm.device, dtype=torch.long)
+            bezier_mm = bezier_mm[sel_idx]
+            pressure = pressure[sel_idx]
+            operation = operation[sel_idx]
+            sel_mask = torch.ones((bezier_mm.shape[0],), device=bezier_mm.device, dtype=torch.bool)
+        elif int(is_ink.sum().item()) > max_segments:
+            sel_idx = torch.nonzero(is_ink, as_tuple=False).squeeze(-1)[:max_segments]
+            bezier_mm = bezier_mm[sel_idx]
+            pressure = pressure[sel_idx]
+            operation = operation[sel_idx]
+            sel_mask = torch.ones((bezier_mm.shape[0],), device=bezier_mm.device, dtype=torch.bool)
+    elif int(is_ink.sum().item()) > max_segments:
+        sel_idx = torch.nonzero(is_ink, as_tuple=False).squeeze(-1)[:max_segments]
+        bezier_mm = bezier_mm[sel_idx]
+        pressure = pressure[sel_idx]
+        operation = operation[sel_idx]
+        sel_mask = torch.ones((bezier_mm.shape[0],), device=bezier_mm.device, dtype=torch.bool)
+
+    device = bezier_mm.device
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        bez_f = bezier_mm.float()
+        press_f = pressure.float()
+        with torch.no_grad():
+            pts_ink = bez_f[sel_mask].reshape(-1, 2)
+            x0 = float(pts_ink[:, 0].min().item())
+            y0 = float(pts_ink[:, 1].min().item())
+            x1 = float(pts_ink[:, 0].max().item())
+            y1 = float(pts_ink[:, 1].max().item())
+            span_x = max(x1 - x0, 2.0)
+            span_y = max(y1 - y0, 2.0)
+            pad_y = 0.18 * span_y
+            pad_x = 0.20 * span_y
+            vis_h_mm = span_y + 2.0 * pad_y
+            vis_w_mm = span_x + 2.0 * pad_x
+            # Fit height into strip_h, shrinking DPI if line is wider than strip_w/strip_h aspect
+            dpi_h = float(strip_h) * 25.4 / max(vis_h_mm, 1.0)
+            dpi_w = float(strip_w) * 25.4 / max(vis_w_mm, 1.0)
+            dpi = min(dpi_h, dpi_w)
+            px_mm = 25.4 / max(dpi, 1e-3)
+            actual_h_mm = float(strip_h) * px_mm
+            origin_x = x0 - pad_x
+            origin_y = 0.5 * (y0 + y1) - 0.5 * actual_h_mm
+            stroke_w_mm = max(0.30, min(0.65, 0.052 * span_y))
+
+        r0_out = render_r0_tile(
+            bezier_mm=bez_f,
+            pressure=press_f,
+            width_mm=stroke_w_mm,
+            operation=operation,
+            tile_origin_mm=(origin_x, origin_y),
+            tile_size_px=(int(strip_h), int(strip_w)),
+            dpi=dpi,
+            samples_per_segment=samples_per_segment,
+            chunk_size=256,
+        )
+        return r0_out.coverage.clamp(0.0, 1.0).unsqueeze(0).unsqueeze(0)
+
+
+def _compute_line_rhythm_stats(graph: DocumentGraph, motor_ir: MotorIR) -> Tuple[float, float]:
+    """Compute `(char_height_cv, spacing_cv)` across prose line glyphs of a generated MotorIR."""
+    line_glyphs: Dict[int, List[Tuple[float, float, float, float]]] = {}
+    for nid in range(graph.num_nodes):
+        if int(graph.node_type[nid]) != int(NodeType.GLYPH):
+            continue
+        pid = int(graph.parent_id[nid])
+        if pid < 0 or pid >= graph.num_nodes or int(graph.node_type[pid]) != int(NodeType.LINE):
+            continue
+        segs = np.flatnonzero((motor_ir.node_id == nid) & motor_ir.is_contact_mask())
+        if len(segs) == 0:
+            continue
+        pts = motor_ir.bezier_mm[segs].reshape(-1, 2)
+        gx0, gy0 = float(pts[:, 0].min()), float(pts[:, 1].min())
+        gx1, gy1 = float(pts[:, 0].max()), float(pts[:, 1].max())
+        line_glyphs.setdefault(pid, []).append((gx0, gy0, gx1, gy1))
+
+    h_cvs: List[float] = []
+    s_cvs: List[float] = []
+    for boxes in line_glyphs.values():
+        if len(boxes) < 3:
+            continue
+        boxes.sort(key=lambda b: 0.5 * (b[0] + b[2]))
+        hs = np.array([max(b[3] - b[1], 0.2) for b in boxes], dtype=np.float32)
+        cxs = np.array([0.5 * (b[0] + b[2]) for b in boxes], dtype=np.float32)
+        # Filter tiny punctuation dots from height CV
+        h_q75 = float(np.percentile(hs, 75))
+        body_hs = hs[hs >= 0.40 * h_q75]
+        if len(body_hs) >= 3 and float(body_hs.mean()) > 1e-3:
+            h_cvs.append(float(body_hs.std() / body_hs.mean()))
+        pitches = np.diff(cxs)
+        pos_p = pitches[pitches > 0.5]
+        if len(pos_p) >= 2 and float(pos_p.mean()) > 1e-3:
+            s_cvs.append(float(pos_p.std() / pos_p.mean()))
+
+    return (
+        float(np.mean(h_cvs)) if h_cvs else 0.0,
+        float(np.mean(s_cvs)) if s_cvs else 0.0,
+    )
 
 
 @torch.no_grad()
@@ -834,26 +1567,58 @@ def evaluate_motorfield(
     val_records: Sequence[TrainingRecord],
     writer_ref_pool: Dict[str, List[MotorIR]],
     *,
+    enrollment_pipe: Optional[nn.Module] = None,
+    human_critic: Optional[nn.Module] = None,
+    ref_cache: Optional[ReferenceTileCache] = None,
+    ref_render_mode: str = "r0",
+    max_ref_patches: int = 16,
+    casualness_loss_weight: float = 0.35,
     ablation_canonical_only: bool = False,
     max_eval_samples: int = 32,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Evaluate validation loss, Chamfer error, E04 variant accuracy, D_repeat, and 9/9 report gate."""
+    """Evaluate validation loss, Chamfer, style, casualness, P_human, height/spacing CV, D_repeat, and 9/9 gate."""
     model.eval()
     writer_encoder.eval()
+    if enrollment_pipe is not None:
+        enrollment_pipe.eval()
+    if human_critic is not None:
+        human_critic.eval()
     rng = random.Random(seed)
     device = next(model.parameters()).device
 
-    losses, chamfers, geoms, times, var_accs, bounds = [], [], [], [], [], []
-    for idx, rec in enumerate(val_records[:max_eval_samples]):
+    def _eval_encode(rec: TrainingRecord) -> WriterPosterior:
+        if enrollment_pipe is not None:
+            ref_lines = _pick_heldout_writer_lines(rec, writer_ref_pool, rng, max_lines=2)
+            if ref_lines:
+                eval_mode = "r0" if ref_render_mode == "fast_r0_r1" else ref_render_mode
+                rb = build_reference_batch_from_motor_irs(
+                    ref_lines,
+                    cache=ref_cache,
+                    mode=eval_mode,
+                    max_patches=max_ref_patches,
+                    device=device,
+                    rng=rng,
+                )
+                if rb is not None:
+                    wp_e, _ = enrollment_pipe.encode(rb, seed=None)
+                    return wp_e.to(device)
+            return enrollment_pipe.motor_dictionary.prior_posterior(batch_size=1, device=device)
         ref_ir = _pick_heldout_writer_ref(rec, writer_ref_pool, rng)
-        wp, _ = writer_encoder(ref_ir, drop_evidence=False)
+        wp_o, _ = writer_encoder(ref_ir, drop_evidence=False)
+        return wp_o
+
+    losses, chamfers, geoms, times, var_accs, bounds, styles, casuals, p_humans = [], [], [], [], [], [], [], [], []
+    for idx, rec in enumerate(val_records[:max_eval_samples]):
+        wp = _eval_encode(rec)
         out = model.compute_variant_loss(
             rec.graph,
             wp,
             rec.motor_ir,
             seed=seed + idx,
             ablation_canonical_only=ablation_canonical_only,
+            lambda_casualness=casualness_loss_weight,
+            return_pred_geometry=(human_critic is not None),
         )
         losses.append(float(out["loss"].item()))
         chamfers.append(float(out["l_chamfer"].item()))
@@ -861,14 +1626,40 @@ def evaluate_motorfield(
         times.append(float(out["l_time"].item()))
         var_accs.append(float(out["variant_acc"].item()))
         bounds.append(float(out.get("l_boundary", torch.tensor(0.0)).item()))
+        styles.append(float(out.get("l_style", torch.tensor(0.0)).item()))
+        casuals.append(float(out.get("l_casualness", torch.tensor(0.0)).item()))
+        if human_critic is not None and out.get("_pred_geometry") is not None:
+            pg = out["_pred_geometry"]
+            strip = render_pred_line_strip_r0(
+                pg["bezier_mm"], pg["pressure"], pg["operation"], node_id=pg["node_id"], graph=rec.graph
+            )
+            if strip is not None:
+                c_out = human_critic(strip)
+                p_humans.append(float(c_out["prob_human"].mean().item()))
 
     # Vertical-slice & full-page physics lab report Contract v1.0 9/9 validation + U2 boundary stats
     report_graph = compile_physics_lab_report()
-    wp_eval = writer_encoder.prior_posterior(device)
-    if writer_ref_pool:
-        first_pool = next(iter(writer_ref_pool.values()))
-        if first_pool:
-            wp_eval, _ = writer_encoder(first_pool[0], drop_evidence=False)
+    if enrollment_pipe is not None:
+        wp_eval = enrollment_pipe.motor_dictionary.prior_posterior(batch_size=1, device=device)
+        if writer_ref_pool:
+            first_pool = next(iter(writer_ref_pool.values()))
+            if first_pool:
+                rb0 = build_reference_batch_from_motor_irs(
+                    first_pool[:2],
+                    cache=ref_cache,
+                    mode="r0",
+                    max_patches=max_ref_patches,
+                    device=device,
+                )
+                if rb0 is not None:
+                    wp_eval, _ = enrollment_pipe.encode(rb0, seed=None)
+                    wp_eval = wp_eval.to(device)
+    else:
+        wp_eval = writer_encoder.prior_posterior(device)
+        if writer_ref_pool:
+            first_pool = next(iter(writer_ref_pool.values()))
+            if first_pool:
+                wp_eval, _ = writer_encoder(first_pool[0], drop_evidence=False)
 
     gen_ir = model.generate(
         report_graph,
@@ -911,6 +1702,9 @@ def evaluate_motorfield(
                     else:
                         rep_diffs.append(0.05)
 
+    val_height_cv, val_spacing_cv = _compute_line_rhythm_stats(full_graph, full_ir)
+    d_repeat_mean = float(np.mean(rep_diffs)) if rep_diffs else 0.0
+
     return {
         "ablation_canonical_only": bool(ablation_canonical_only),
         "val_samples": len(losses),
@@ -919,8 +1713,14 @@ def evaluate_motorfield(
         "val_l_geom": float(np.mean(geoms)) if geoms else 0.0,
         "val_l_time": float(np.mean(times)) if times else 0.0,
         "val_l_boundary": float(np.mean(bounds)) if bounds else 0.0,
+        "val_l_style": float(np.mean(styles)) if styles else 0.0,
+        "val_l_casualness": float(np.mean(casuals)) if casuals else 0.0,
+        "val_p_human": float(np.mean(p_humans)) if p_humans else 0.0,
+        "val_height_cv": val_height_cv,
+        "val_spacing_cv": val_spacing_cv,
+        "val_d_repeat": d_repeat_mean,
         "val_variant_acc": float(np.mean(var_accs)) if var_accs else 0.0,
-        "d_repeat_mean": float(np.mean(rep_diffs)) if rep_diffs else 0.0,
+        "d_repeat_mean": d_repeat_mean,
         "vertical_slice_passed": bool(val_rep.passed),
         "vertical_slice_realization_rate": float(val_rep.metrics.get("realization_rate", 0.0)),
         "vertical_slice_table_cell_rate": float(val_rep.metrics.get("table_cell_assignment_rate", 0.0)),
@@ -1029,6 +1829,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
 
     # 1. Load writer-disjoint real corpus (+ procedural mixed documents)
     manifest_dir = Path(args.manifest_dir) if args.manifest_dir else None
+    corpus_cache = Path(args.corpus_cache) if getattr(args, "corpus_cache", None) else None
     train_recs, val_recs, writer_ref_pool, train_writers = load_real_training_corpus(
         data_root=data_root,
         manifest_dir=manifest_dir,
@@ -1036,6 +1837,8 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         max_mathwriting=args.max_mathwriting,
         num_mixed_docs=args.num_mixed_docs,
         val_fraction=args.val_fraction,
+        num_workers=getattr(args, "num_workers", 1),
+        corpus_cache=corpus_cache,
         seed=args.seed,
     )
     if not train_recs:
@@ -1071,19 +1874,48 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         MotorFieldConfig.from_preset(args.preset, num_variants=args.num_variants),
         stroke_bank=stroke_bank,
     ).to(device)
+    if getattr(args, "init_from", None) and not args.resume:
+        init_path = Path(args.init_from)
+        if init_path.exists():
+            init_ckpt = torch.load(init_path, map_location=device, weights_only=False)
+            init_state = init_ckpt.get("model_state_dict", init_ckpt.get("state_dict", init_ckpt))
+            if isinstance(init_state, dict):
+                incompat = model.load_state_dict(init_state, strict=False)
+                print(
+                    f"[MotorField] Warm-started weights from {init_path} "
+                    f"(missing={len(incompat.missing_keys)}, unexpected={len(incompat.unexpected_keys)})",
+                    flush=True,
+                )
+
     writer_encoder = OnlineWriterEncoder(d_model=128 if args.preset == "tiny" else 256).to(device)
-    enrollment_pipe = _load_optional_enrollment_pipeline(args.enrollment_ckpt, device)
+    enrollment_pipe = _load_optional_enrollment_pipeline(
+        args.enrollment_ckpt,
+        device,
+        preset_override=getattr(args, "enrollment_preset", "auto"),
+        create_fresh_if_missing=bool(getattr(args, "use_enrollment_pipeline", False)),
+    )
+    ref_cache = ReferenceTileCache(max_entries=2048) if enrollment_pipe is not None else None
+    human_critic = _load_optional_human_critic(getattr(args, "human_critic_ckpt", None), device)
+    human_loss_weight = float(getattr(args, "human_loss_weight", 0.80))
+    human_critic_warmup = max(0, int(getattr(args, "human_critic_warmup_steps", 200)))
+    casualness_loss_weight = float(getattr(args, "casualness_loss_weight", 0.35))
+    freeze_enr_steps = max(0, int(getattr(args, "freeze_enrollment_steps", 300)))
+    enr_lr_scale = max(1e-4, float(getattr(args, "unfreeze_enrollment_lr_scale", 0.1)))
+    ref_render_mode = str(getattr(args, "ref_render_mode", "r0"))
+    max_ref_patches = int(getattr(args, "max_ref_patches", 16))
+    enr_kl_weight = float(getattr(args, "enrollment_kl_weight", 1e-3))
+    style_loss_weight = float(getattr(args, "style_loss_weight", 0.20))
 
-    def _encode_writer(ref_ir: Optional[MotorIR], *, drop_ev: bool) -> Tuple[WriterPosterior, torch.Tensor]:
-        if enrollment_pipe is not None and ref_ir is not None and not drop_ev:
-            with torch.no_grad():
-                img = _render_motor_ir_to_reference_image(ref_ir)
-                wp_enr, _ = enrollment_pipe.encode(img, seed=args.seed)
-                return wp_enr.to(device), torch.zeros((), device=device)
-        return writer_encoder(ref_ir, drop_evidence=drop_ev)
-
-    trainable_mods: List[nn.Module] = [model] if enrollment_pipe is not None else [model, writer_encoder]
-    optimizer = _build_adamw(trainable_mods, lr=args.lr, weight_decay=args.weight_decay)
+    if enrollment_pipe is not None:
+        _set_enrollment_frozen(enrollment_pipe, frozen=(freeze_enr_steps > 0))
+        optimizer = _build_adamw(
+            [model],
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+            extra_module_lrs=[(enrollment_pipe.reference_encoder, args.lr * enr_lr_scale)],
+        )
+    else:
+        optimizer = _build_adamw([model, writer_encoder], lr=args.lr, weight_decay=args.weight_decay)
     scheduler = _build_cosine_lr(optimizer, warmup_steps=args.warmup_steps, max_steps=args.max_steps)
 
     step = 0
@@ -1095,10 +1927,49 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             resume_path,
             model=model,
             writer_encoder=writer_encoder,
+            enrollment_pipe=enrollment_pipe,
             optimizer=optimizer,
             scheduler=scheduler,
             device=device,
         )
+
+    def _encode_writer(
+        rec: TrainingRecord,
+        sample_rng: random.Random,
+        *,
+        drop_ev: bool,
+        enr_frozen: bool,
+    ) -> Tuple[WriterPosterior, torch.Tensor]:
+        if enrollment_pipe is not None:
+            ref_lines = _pick_heldout_writer_lines(rec, writer_ref_pool, sample_rng, max_lines=2)
+            if drop_ev or not ref_lines:
+                return (
+                    enrollment_pipe.motor_dictionary.prior_posterior(batch_size=1, device=device),
+                    torch.zeros((), device=device),
+                )
+            ref_batch = build_reference_batch_from_motor_irs(
+                ref_lines,
+                cache=ref_cache,
+                mode=ref_render_mode,
+                max_patches=max_ref_patches,
+                device=device,
+                rng=sample_rng,
+            )
+            if ref_batch is None:
+                return (
+                    enrollment_pipe.motor_dictionary.prior_posterior(batch_size=1, device=device),
+                    torch.zeros((), device=device),
+                )
+            if enr_frozen:
+                with torch.no_grad():
+                    wp_enr, _ = enrollment_pipe.encode(ref_batch, seed=None)
+                return wp_enr.to(device), torch.zeros((), device=device)
+            wp_enr, _ = enrollment_pipe.encode(ref_batch, seed=None)
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                kl_enr = enrollment_pipe.motor_dictionary.kl_to_prior(wp_enr).float().mean()
+            return wp_enr, kl_enr
+        ref_ir = _pick_heldout_writer_ref(rec, writer_ref_pool, sample_rng)
+        return writer_encoder(ref_ir, drop_evidence=drop_ev)
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -1108,11 +1979,22 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
     rng = random.Random(args.seed + step)
     grad_accum = max(1, int(args.grad_accum))
     history: List[Dict[str, float]] = []
+    announced_unfreeze = False
 
     target_steps = int(args.max_steps)
     while step < target_steps:
         model.train()
         writer_encoder.train()
+        enr_frozen = step < freeze_enr_steps
+        if enrollment_pipe is not None:
+            _set_enrollment_frozen(enrollment_pipe, frozen=enr_frozen)
+            if not enr_frozen and not announced_unfreeze:
+                print(
+                    f"[MotorField] Unfreezing EnrollmentPipeline.reference_encoder at step={step} "
+                    f"(lr_scale={enr_lr_scale}, mode={ref_render_mode})",
+                    flush=True,
+                )
+                announced_unfreeze = True
         optimizer.zero_grad(set_to_none=True)
 
         accum_loss = 0.0
@@ -1120,45 +2002,101 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         accum_variant = 0.0
         accum_time = 0.0
         accum_bound = 0.0
+        accum_style = 0.0
+        accum_casual = 0.0
+        accum_human = 0.0
+        accum_p_human = 0.0
+        n_human_evals = 0
+
+        critic_ramp = (
+            min(1.0, float(step + 1) / float(human_critic_warmup))
+            if human_critic_warmup > 0
+            else 1.0
+        )
+        eff_human_w = human_loss_weight * critic_ramp if human_critic is not None else 0.0
 
         for micro in range(grad_accum):
             rec_idx = (step * grad_accum + micro) % len(train_recs)
             epoch = (step * grad_accum + micro) // len(train_recs)
             rec = train_recs[rec_idx]
-            ref_ir = _pick_heldout_writer_ref(rec, writer_ref_pool, rng)
             drop_ev = rng.random() < 0.10
+            kl_scale = enr_kl_weight if enrollment_pipe is not None else 1e-3
 
             if use_bf16:
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
-                    wp, kl_w = _encode_writer(ref_ir, drop_ev=drop_ev)
+                    wp, kl_w = _encode_writer(rec, rng, drop_ev=drop_ev, enr_frozen=enr_frozen)
                     loss_dict = model.compute_variant_loss(
                         rec.graph,
                         wp,
                         rec.motor_ir,
                         seed=args.seed + step * grad_accum + micro,
                         ablation_canonical_only=args.ablation_canonical_only,
+                        lambda_style=style_loss_weight,
+                        lambda_casualness=casualness_loss_weight,
+                        return_pred_geometry=(human_critic is not None and eff_human_w > 0.0),
                     )
-                    micro_loss = (loss_dict["loss"] + 1e-3 * kl_w) / float(grad_accum)
+                    base_micro = loss_dict["loss"] + kl_scale * kl_w
             else:
-                wp, kl_w = _encode_writer(ref_ir, drop_ev=drop_ev)
+                wp, kl_w = _encode_writer(rec, rng, drop_ev=drop_ev, enr_frozen=enr_frozen)
                 loss_dict = model.compute_variant_loss(
                     rec.graph,
                     wp,
                     rec.motor_ir,
                     seed=args.seed + step * grad_accum + micro,
                     ablation_canonical_only=args.ablation_canonical_only,
+                    lambda_style=style_loss_weight,
+                    lambda_casualness=casualness_loss_weight,
+                    return_pred_geometry=(human_critic is not None and eff_human_w > 0.0),
                 )
-                micro_loss = (loss_dict["loss"] + 1e-3 * kl_w) / float(grad_accum)
+                base_micro = loss_dict["loss"] + kl_scale * kl_w
 
+            # High-weight differentiable Human-vs-AI authenticity guidance through GPU Tier-R0 strips
+            l_human_val = 0.0
+            if human_critic is not None and eff_human_w > 0.0 and loss_dict.get("_pred_geometry") is not None:
+                pg = loss_dict["_pred_geometry"]
+                pred_strip = render_pred_line_strip_r0(
+                    pg["bezier_mm"], pg["pressure"], pg["operation"], node_id=pg["node_id"], graph=rec.graph
+                )
+                if pred_strip is not None:
+                    real_feats = None
+                    with torch.no_grad():
+                        tgt_t = rec.motor_ir.to_torch(device=device)
+                        real_strip = render_pred_line_strip_r0(
+                            tgt_t["bezier_mm"],
+                            tgt_t["pressure"],
+                            tgt_t["operation"],
+                            node_id=tgt_t["node_id"],
+                            graph=rec.graph,
+                        )
+                        if real_strip is not None:
+                            real_out = human_critic(real_strip)
+                            real_feats = [f.detach() for f in real_out["features"]]
+                    with torch.amp.autocast(device_type=device.type, enabled=False):
+                        l_human, h_metrics = human_critic.authenticity_loss(
+                            pred_strip, target_real_features=real_feats
+                        )
+                    base_micro = base_micro + eff_human_w * l_human
+                    l_human_val = float(l_human.detach().item())
+                    accum_p_human += float(h_metrics.get("p_human", h_metrics.get("prob_human", 0.0)))
+                    n_human_evals += 1
+
+            micro_loss = base_micro / float(grad_accum)
             micro_loss.backward()
             accum_loss += float(micro_loss.detach().item())
             accum_chamfer += float(loss_dict["l_chamfer"].item()) / float(grad_accum)
             accum_variant += float(loss_dict["l_variant"].item()) / float(grad_accum)
             accum_time += float(loss_dict["l_time"].item()) / float(grad_accum)
             accum_bound += float(loss_dict.get("l_boundary", torch.tensor(0.0)).item()) / float(grad_accum)
+            accum_style += float(loss_dict.get("l_style", torch.tensor(0.0)).item()) / float(grad_accum)
+            accum_casual += float(loss_dict.get("l_casualness", torch.tensor(0.0)).item()) / float(grad_accum)
+            accum_human += l_human_val / float(grad_accum)
 
-        all_params = list(model.parameters()) + list(writer_encoder.parameters())
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(all_params, args.grad_clip_norm))
+        clip_params: List[nn.Parameter] = [p for p in model.parameters() if p.requires_grad]
+        if enrollment_pipe is not None and not enr_frozen:
+            clip_params.extend(p for p in enrollment_pipe.reference_encoder.parameters() if p.requires_grad)
+        elif enrollment_pipe is None:
+            clip_params.extend(p for p in writer_encoder.parameters() if p.requires_grad)
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(clip_params, args.grad_clip_norm))
         optimizer.step()
         scheduler.step()
         step += 1
@@ -1169,6 +2107,8 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             else 0.0
         )
         elapsed = max(time.monotonic() - t_start, 1e-6)
+        enr_lr = float(optimizer.param_groups[-1]["lr"]) if (enrollment_pipe is not None and not enr_frozen) else 0.0
+        mean_p_human = accum_p_human / float(n_human_evals) if n_human_evals > 0 else 0.0
         row = {
             "step": float(step),
             "loss": accum_loss,
@@ -1176,19 +2116,30 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             "l_variant": accum_variant,
             "l_time": accum_time,
             "l_boundary": accum_bound,
+            "l_style": accum_style,
+            "l_casualness": accum_casual,
+            "l_human": accum_human,
+            "p_human": mean_p_human,
             "grad_norm": grad_norm,
             "lr": float(optimizer.param_groups[0]["lr"]),
+            "enrollment_lr": enr_lr,
+            "enrollment_unfrozen": float(0.0 if enr_frozen or enrollment_pipe is None else 1.0),
             "peak_vram_mb": peak_vram_mb,
             "steps_per_sec": float(len(history) + 1) / elapsed,
         }
         history.append(row)
 
         if step % max(1, args.log_every) == 0 or step == target_steps:
+            enr_tag = ""
+            if enrollment_pipe is not None:
+                enr_tag = f" enr={'frozen' if enr_frozen else f'unfrozen({enr_lr:.1e})'}"
+            hum_tag = f" hum={accum_human:.4f}(P={mean_p_human:.3f})" if human_critic is not None else ""
             print(
                 f"[MotorField:{args.preset}{':E04-canon' if args.ablation_canonical_only else ''}] "
                 f"step={step}/{target_steps} loss={accum_loss:.4f} chamfer={accum_chamfer:.4f} "
-                f"var={accum_variant:.4f} bound={accum_bound:.4f} time={accum_time:.4f} lr={row['lr']:.2e} "
-                f"vram={peak_vram_mb:.1f}MB"
+                f"style={accum_style:.4f} cas={accum_casual:.4f}{hum_tag} var={accum_variant:.4f} "
+                f"bound={accum_bound:.4f} time={accum_time:.4f} lr={row['lr']:.2e}{enr_tag} vram={peak_vram_mb:.1f}MB",
+                flush=True,
             )
 
         now = time.monotonic()
@@ -1204,9 +2155,25 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                 writer_encoder,
                 val_recs,
                 writer_ref_pool,
+                enrollment_pipe=enrollment_pipe,
+                human_critic=human_critic,
+                ref_cache=ref_cache,
+                ref_render_mode=ref_render_mode,
+                max_ref_patches=max_ref_patches,
+                casualness_loss_weight=casualness_loss_weight,
                 ablation_canonical_only=args.ablation_canonical_only,
                 max_eval_samples=args.max_eval_samples,
                 seed=args.seed,
+            )
+            print(
+                f"[MotorField:EVAL] step={step} val_loss={eval_res['val_loss']:.4f} "
+                f"val_chamfer={eval_res['val_l_chamfer']:.4f} val_style={eval_res['val_l_style']:.4f} "
+                f"val_cas={eval_res['val_l_casualness']:.4f} val_p_human={eval_res['val_p_human']:.3f} "
+                f"h_cv={eval_res['val_height_cv']:.3f} s_cv={eval_res['val_spacing_cv']:.3f} "
+                f"val_bound={eval_res['val_l_boundary']:.4f} var_acc={eval_res['val_variant_acc']:.3f} "
+                f"d_repeat={eval_res['val_d_repeat']:.4f} report_pass={eval_res['full_report_passed']} "
+                f"ligs={eval_res['full_report_visible_ligatures']}/{eval_res['full_report_eligible_boundaries']}",
+                flush=True,
             )
             if eval_res["val_loss"] < best_val_loss:
                 best_val_loss = eval_res["val_loss"]
@@ -1214,6 +2181,7 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                     output_dir / "best.pt",
                     model=model,
                     writer_encoder=writer_encoder,
+                    enrollment_pipe=enrollment_pipe,
                     optimizer=optimizer,
                     scheduler=scheduler,
                     step=step,
@@ -1221,11 +2189,19 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                     best_val_loss=best_val_loss,
                     args_dict=vars(args),
                 )
+                if enrollment_pipe is not None:
+                    _save_standalone_enrollment_checkpoint(
+                        output_dir / "enrollment_best.pt",
+                        enrollment_pipe,
+                        step=step,
+                        best_val_loss=best_val_loss,
+                    )
         if need_ckpt:
             _save_colab_checkpoint(
                 output_dir / "latest.pt",
                 model=model,
                 writer_encoder=writer_encoder,
+                enrollment_pipe=enrollment_pipe,
                 optimizer=optimizer,
                 scheduler=scheduler,
                 step=step,
@@ -1240,6 +2216,12 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         writer_encoder,
         val_recs,
         writer_ref_pool,
+        enrollment_pipe=enrollment_pipe,
+        human_critic=human_critic,
+        ref_cache=ref_cache,
+        ref_render_mode=ref_render_mode,
+        max_ref_patches=max_ref_patches,
+        casualness_loss_weight=casualness_loss_weight,
         ablation_canonical_only=args.ablation_canonical_only,
         max_eval_samples=args.max_eval_samples,
         seed=args.seed,
@@ -1250,6 +2232,14 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         "parameter_breakdown": model.parameter_breakdown(),
         "stroke_bank_stats": stroke_bank.stats(),
         "ablation_canonical_only": bool(args.ablation_canonical_only),
+        "enrollment_joint_training": bool(enrollment_pipe is not None),
+        "human_critic_enabled": bool(human_critic is not None),
+        "human_loss_weight": human_loss_weight if human_critic is not None else 0.0,
+        "casualness_loss_weight": casualness_loss_weight,
+        "enrollment_preset": getattr(enrollment_pipe, "preset", None) if enrollment_pipe is not None else None,
+        "freeze_enrollment_steps": freeze_enr_steps if enrollment_pipe is not None else None,
+        "unfreeze_enrollment_lr_scale": enr_lr_scale if enrollment_pipe is not None else None,
+        "ref_render_mode": ref_render_mode if enrollment_pipe is not None else None,
         "train_records": len(train_recs),
         "val_records": len(val_recs),
         "train_writers": len(train_writers),
@@ -1289,6 +2279,8 @@ def run_smoke_test(args: argparse.Namespace) -> Dict[str, Any]:
         a1.log_every = 1
         a1.ablation_canonical_only = False
         a1.resume = None
+        a1.num_workers = 1
+        a1.corpus_cache = None
         sum_part = run_training(a1)
         assert (run_full_dir / "latest.pt").exists()
         assert (run_full_dir / "best.pt").exists()
@@ -1312,6 +2304,51 @@ def run_smoke_test(args: argparse.Namespace) -> Dict[str, Any]:
         sum_canon = run_training(a_canon)
         assert sum_canon["eval"]["vertical_slice_passed"], f"E04 canonical smoke failed 9/9 invariants: {sum_canon['eval']}"
 
+        # 3. Phase 2 End-to-End Enrollment + Human-vs-AI Critic Joint Training + Warm-Start
+        from openwriting.enrollment.pipeline import EnrollmentPipeline
+        from openwriting.verification.human_critic import HumanVsAICritic
+
+        enr_init_path = tmp_dir / "enrollment_init.pt"
+        enr_init = EnrollmentPipeline(preset="tiny", device="cpu")
+        enr_init_head_before = enr_init.reference_encoder.rhythm_head[1].weight.detach().clone()
+        torch.save(
+            {"preset": "tiny", "model_state_dict": enr_init.state_dict()},
+            enr_init_path,
+        )
+        hc_init_path = tmp_dir / "human_critic_smoke.pt"
+        HumanVsAICritic(preset="smoke").save_checkpoint(hc_init_path)
+
+        run_joint_dir = tmp_dir / "run_joint"
+        a_joint = argparse.Namespace(**vars(a1))
+        a_joint.output_dir = str(run_joint_dir)
+        a_joint.stroke_bank_cache = str(run_full_dir / "stroke_bank_cache.npz")
+        a_joint.init_from = str(run_full_dir / "best.pt")
+        a_joint.enrollment_ckpt = str(enr_init_path)
+        a_joint.enrollment_preset = "auto"
+        a_joint.freeze_enrollment_steps = 1
+        a_joint.unfreeze_enrollment_lr_scale = 0.1
+        a_joint.human_critic_ckpt = str(hc_init_path)
+        a_joint.human_loss_weight = 0.80
+        a_joint.human_critic_warmup_steps = 1
+        a_joint.casualness_loss_weight = 0.35
+        a_joint.ref_render_mode = "fast_r0_r1"
+        a_joint.max_ref_patches = 8
+        a_joint.grad_accum = 2
+        a_joint.max_steps = 2
+        a_joint.eval_every = 2
+        a_joint.checkpoint_every = 2
+        sum_joint = run_training(a_joint)
+        assert sum_joint["enrollment_joint_training"] is True
+        assert sum_joint["human_critic_enabled"] is True
+        assert sum_joint["eval"]["val_p_human"] > 0.0
+        assert sum_joint["eval"]["vertical_slice_passed"], f"Joint smoke failed 9/9 invariants: {sum_joint['eval']}"
+        assert sum_joint["eval"]["full_report_passed"], f"Joint full report failed 9/9 invariants: {sum_joint['eval']}"
+        assert (run_joint_dir / "enrollment_best.pt").exists()
+        enr_after_ckpt = torch.load(run_joint_dir / "enrollment_best.pt", map_location="cpu", weights_only=False)
+        enr_head_after = enr_after_ckpt["model_state_dict"]["reference_encoder.rhythm_head.1.weight"]
+        enr_updated = not torch.allclose(enr_init_head_before, enr_head_after)
+        assert enr_updated, "Unfrozen EnrollmentPipeline.reference_encoder weights must update during joint training!"
+
         elapsed = time.monotonic() - t0
         result = {
             "smoke_passed": True,
@@ -1321,6 +2358,10 @@ def run_smoke_test(args: argparse.Namespace) -> Dict[str, Any]:
                 "steps": sum_full["steps_completed"],
                 "final_loss": round(sum_full["final_train_loss"], 4),
                 "val_loss": round(sum_full["eval"]["val_loss"], 4),
+                "val_l_style": round(sum_full["eval"]["val_l_style"], 4),
+                "val_l_casualness": round(sum_full["eval"]["val_l_casualness"], 4),
+                "val_height_cv": round(sum_full["eval"]["val_height_cv"], 4),
+                "val_spacing_cv": round(sum_full["eval"]["val_spacing_cv"], 4),
                 "d_repeat_mean": round(sum_full["eval"]["d_repeat_mean"], 5),
                 "val_l_boundary": round(sum_full["eval"]["val_l_boundary"], 4),
                 "vertical_slice_passed": sum_full["eval"]["vertical_slice_passed"],
@@ -1336,6 +2377,20 @@ def run_smoke_test(args: argparse.Namespace) -> Dict[str, Any]:
                 "d_repeat_mean": round(sum_canon["eval"]["d_repeat_mean"], 5),
                 "vertical_slice_passed": sum_canon["eval"]["vertical_slice_passed"],
             },
+            "phase2_enrollment_human_joint": {
+                "steps": sum_joint["steps_completed"],
+                "final_loss": round(sum_joint["final_train_loss"], 4),
+                "val_loss": round(sum_joint["eval"]["val_loss"], 4),
+                "val_l_style": round(sum_joint["eval"]["val_l_style"], 4),
+                "val_l_casualness": round(sum_joint["eval"]["val_l_casualness"], 4),
+                "val_p_human": round(sum_joint["eval"]["val_p_human"], 4),
+                "val_height_cv": round(sum_joint["eval"]["val_height_cv"], 4),
+                "val_spacing_cv": round(sum_joint["eval"]["val_spacing_cv"], 4),
+                "val_d_repeat": round(sum_joint["eval"]["val_d_repeat"], 5),
+                "enrollment_updated_after_unfreeze": enr_updated,
+                "vertical_slice_passed": sum_joint["eval"]["vertical_slice_passed"],
+                "full_report_passed": sum_joint["eval"]["full_report_passed"],
+            },
         }
         print("SMOKE TEST PASS:", json.dumps(result, ensure_ascii=False))
         return result
@@ -1348,9 +2403,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--preset", choices=["tiny", "medium", "full"], default="full")
     p.add_argument("--data-root", type=str, default="/content/openwriting/raw")
     p.add_argument("--manifest-dir", type=str, default="/content/openwriting/processed/manifests")
-    p.add_argument("--enrollment-ckpt", type=str, default=None, help="Optional trained EnrollmentPipeline checkpoint")
+    p.add_argument("--enrollment-ckpt", type=str, default=None, help="Optional trained EnrollmentPipeline checkpoint for joint training")
+    p.add_argument("--enrollment-preset", choices=["auto", "tiny", "small", "full"], default="auto")
+    p.add_argument("--use-enrollment-pipeline", action="store_true", help="Instantiate fresh EnrollmentPipeline if --enrollment-ckpt omitted")
+    p.add_argument("--freeze-enrollment-steps", type=int, default=300, help="Steps to keep EnrollmentPipeline frozen before joint unfreezing")
+    p.add_argument("--unfreeze-enrollment-lr-scale", type=float, default=0.1, help="Differential LR multiplier for unfrozen EnrollmentPipeline")
+    p.add_argument("--enrollment-kl-weight", type=float, default=1e-3, help="Prior KL weight on unfrozen EnrollmentPipeline")
+    p.add_argument("--ref-render-mode", choices=["r0", "r1", "fast_r0_r1"], default="r0", help="Tile renderer for reference lines -> ReferenceBatch")
+    p.add_argument("--max-ref-patches", type=int, default=16, help="Max 96x96 character patches per writer ReferenceBatch")
+    p.add_argument("--style-loss-weight", type=float, default=0.20, help="Weight of biometric style consistency loss")
+    p.add_argument("--casualness-loss-weight", type=float, default=0.35, help="Weight of anti-repetition D_repeat & line rhythm casualness loss")
+    p.add_argument("--human-critic-ckpt", type=str, default=None, help="Optional frozen HumanVsAICritic checkpoint for differentiable authenticity guidance")
+    p.add_argument("--human-loss-weight", type=float, default=0.80, help="Amplified Human-vs-AI critic authenticity loss weight")
+    p.add_argument("--human-critic-warmup-steps", type=int, default=200, help="Linear warmup steps ramping human critic weight 0 -> human_loss_weight")
+    p.add_argument("--init-from", type=str, default=None, help="Optional Phase-1 MotorField checkpoint for strict=False warm-start")
     p.add_argument("--output-dir", type=str, default="/content/openwriting/runs/motorfield")
-    p.add_argument("--stroke-bank-cache", type=str, default=None)
+    p.add_argument("--stroke-bank-cache", "--stroke-bank", dest="stroke_bank_cache", type=str, default=None)
+    p.add_argument("--corpus-cache", type=str, default=None, help="Optional .pkl path caching fitted real TrainingRecords")
+    p.add_argument("--num-workers", type=int, default=1, help="Parallel CPU workers for real Bezier corpus loading")
     p.add_argument("--rebuild-bank-cache", action="store_true")
     p.add_argument("--num-variants", type=int, default=4)
     p.add_argument("--max-casia-lines", type=int, default=8000)
@@ -1359,7 +2429,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-bank-casia-samples", type=int, default=60000)
     p.add_argument("--max-bank-mw-samples", type=int, default=20000)
     p.add_argument("--val-fraction", type=float, default=0.15)
-    p.add_argument("--max-steps", type=int, default=10000)
+    p.add_argument("--max-steps", "--total-steps", dest="max_steps", type=int, default=10000)
     p.add_argument("--warmup-steps", type=int, default=400)
     p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--lr", type=float, default=3e-4)

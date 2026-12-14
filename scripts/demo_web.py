@@ -32,8 +32,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=7860, help="Web server port.")
     parser.add_argument("--backend", choices=("auto", "stdlib", "gradio"), default="auto", help="Web UI backend.")
     parser.add_argument("--share", action="store_true", help="Enable Gradio share link when using Gradio.")
-    parser.add_argument("--checkpoint-dir", type=str, default=None, help="Directory holding trained .pt checkpoints (enrollment, motorfield, motorflow, motorcode, verifier).")
+    parser.add_argument("--checkpoint-dir", type=str, default=None, help="Directory holding trained .pt checkpoints (enrollment, motorfield, motorhybrid, motorflow, motorcode, verifier).")
     parser.add_argument("--stroke-bank", type=str, default=None, help="Optional explicit path to stroke_bank_real.npz (auto-discovered from --checkpoint-dir if omitted).")
+    parser.add_argument("--hybrid-ckpt", type=str, default=None, help="Optional explicit path to MotorHybrid checkpoint (hybrid_best.pt).")
     parser.add_argument("--preset", choices=("tiny", "full"), default="tiny", help="Fallback model preset when checkpoints absent.")
     parser.add_argument("--device", default="cpu", help="Torch execution device (cpu / cuda).")
 
@@ -45,14 +46,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--formula", type=str, default=None, help="Optional display LaTeX formula override.")
     parser.add_argument("--table-csv", type=str, default=None, help="Optional path to CSV file or inline CSV string.")
     parser.add_argument("--plot-points", type=str, default=None, help="Optional path to plot points file or inline 'x,y[,err]' text.")
-    parser.add_argument("--route", choices=VALID_ROUTES, default="motorfield", help="Generative model route.")
+    parser.add_argument("--route", choices=VALID_ROUTES, default="motorfield", help="Generative model route (motorfield, motorhybrid, motorflow, motorcode).")
+    parser.add_argument("--ode-steps", type=int, default=4, help="Rectified-flow ODE steps for motorhybrid/motorflow.")
+    parser.add_argument("--residual-scale", type=float, default=1.0, help="Bounded residual flow scale for motorhybrid.")
+    parser.add_argument("--cfg-scale", type=float, default=1.5, help="Classifier-free guidance scale for motorhybrid.")
     parser.add_argument("--pen", choices=VALID_PENS, default="gel", help="Physical pen type.")
     parser.add_argument("--ink-color", default="#141928", help="Hex ('#141928') or 'r,g,b' or named ink color.")
     parser.add_argument("--baseline-wobble", type=float, default=0.25, help="Baseline wobble imperfection strength [0..1].")
     parser.add_argument("--cell-squeeze", type=float, default=0.20, help="Table cell squeeze strength [0..1].")
     parser.add_argument("--cross-out-prob", type=float, default=0.0, help="Explicit cross-out correction probability [0..1].")
+    parser.add_argument("--casualness", type=float, default=1.0, help="Human casualness dial [0.0..1.8] for motorfield/motorhybrid.")
     parser.add_argument("--adapt", action="store_true", help="Enable constrained latent test-time adaptation.")
     parser.add_argument("--adapt-budget", type=float, default=15.0, help="Latent adaptation time budget in seconds.")
+    parser.add_argument("--adapt-seconds", type=float, default=None, help="Alias for --adapt --adapt-budget <seconds>.")
     parser.add_argument("--mode", choices=VALID_MODES, default="print", help="Output rendering mode.")
     parser.add_argument("--dpi", type=int, default=150, help="Output DPI (72..600).")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic random seed.")
@@ -73,10 +79,13 @@ def run_cli(args: argparse.Namespace) -> dict[str, object]:
     service = OpenWritingService(
         checkpoint_dir=args.checkpoint_dir,
         stroke_bank_path=args.stroke_bank,
+        hybrid_ckpt_path=args.hybrid_ckpt,
         preset=args.preset,
         device=args.device,
     )
     template_kind = args.template
+    if template_kind == "full_physics":
+        template_kind = "full_lab_report"
     template_bytes: bytes | None = None
     template_filename: str | None = None
     if template_kind not in VALID_TEMPLATES:
@@ -110,8 +119,12 @@ def run_cli(args: argparse.Namespace) -> dict[str, object]:
         baseline_wobble=args.baseline_wobble,
         cell_squeeze=args.cell_squeeze,
         cross_out_prob=args.cross_out_prob,
-        enable_adapt=args.adapt,
-        adapt_budget_seconds=args.adapt_budget,
+        casualness=float(args.casualness),
+        enable_adapt=bool(args.adapt or (args.adapt_seconds is not None and args.adapt_seconds > 0)),
+        adapt_budget_seconds=float(args.adapt_seconds if args.adapt_seconds is not None else args.adapt_budget),
+        ode_steps=int(args.ode_steps),
+        residual_scale=float(args.residual_scale),
+        cfg_scale=float(args.cfg_scale),
         output_mode=args.mode,
         dpi=args.dpi,
         seed=args.seed,
@@ -164,6 +177,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     service = OpenWritingService(
         checkpoint_dir=args.checkpoint_dir,
         stroke_bank_path=args.stroke_bank,
+        hybrid_ckpt_path=args.hybrid_ckpt,
         preset=args.preset,
         device=args.device,
     )

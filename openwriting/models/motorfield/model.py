@@ -111,6 +111,37 @@ class MotorFieldConfig:
         )
 
 
+def _extract_explicit_biometrics(writer: Any) -> Optional[Dict[str, float]]:
+    """Extract optional measured biometric descriptors from WriterPosterior.metadata without importing enrollment."""
+    meta = writer.get("metadata") if isinstance(writer, dict) else getattr(writer, "metadata", None)
+    if not isinstance(meta, dict) or not meta:
+        return None
+    for container_key in ("biometrics", "measured_biometrics", "biometric_style", "style_descriptors"):
+        sub = meta.get(container_key)
+        if isinstance(sub, dict) and sub:
+            return sub
+    bio_keys = (
+        "slant_rad",
+        "slant_deg",
+        "slant_angle_deg",
+        "aspect_ratio",
+        "height_width_ratio",
+        "width_height_ratio",
+        "spacing_ratio",
+        "inter_char_spacing_ratio",
+        "spacing_shift",
+        "baseline_slope",
+        "baseline_slope_deg",
+        "line_baseline_slope",
+        "neatness",
+        "regularity",
+        "neatness_index",
+        "evidence_gate",
+    )
+    direct = {k: meta[k] for k in bio_keys if k in meta}
+    return direct or None
+
+
 def _make_seeded_generator(seed: int, device: torch.device) -> torch.Generator:
     """Create a deterministic torch.Generator on `device` (CPU fallback if needed)."""
     if device.type == "cuda":
@@ -400,6 +431,7 @@ class MotorFieldModel(nn.Module):
         *,
         seed: int = 42,
         imperfections: Optional[Dict[str, Any]] = None,
+        casualness: float = 1.0,
         include_air_moves: bool = True,
         project_constraints: bool = True,
     ) -> Dict[str, Any]:
@@ -408,8 +440,18 @@ class MotorFieldModel(nn.Module):
         device = param.device
         dtype = param.dtype
         imp = dict(imperfections or {})
+        eff_casual = max(
+            0.0,
+            min(
+                2.0,
+                float(imp["casualness"])
+                if (casualness == 1.0 and "casualness" in imp)
+                else float(casualness),
+            ),
+        )
         force_canonical = bool(imp.get("force_canonical", False))
-        temperature = float(imp.get("variant_temperature", 0.75))
+        base_temp = float(imp.get("variant_temperature", 0.75))
+        temperature = base_temp if "variant_temperature" in imp else base_temp * (0.65 + 0.35 * min(eff_casual, 1.5))
         cross_out_style = str(imp.get("cross_out_style", "double_strike"))
 
         gen = _make_seeded_generator(seed, device)
@@ -454,6 +496,12 @@ class MotorFieldModel(nn.Module):
         w_node_emb = graph_enc.node_embeddings[:, w_idx_t, :]
         w_state_emb = ws_out.state_seq[:, w_idx_t, :]
 
+        explicit_bio = _extract_explicit_biometrics(writer)
+        bio_preview = self.deformation_field.biometric_bridge(
+            writer_cond, explicit_biometrics=explicit_bio
+        )
+        bio_neatness = float(bio_preview["neatness"].detach().item())
+
         selected_k, variant_logits = self.variant_selector.select(
             w_node_emb,
             w_state_emb,
@@ -462,6 +510,7 @@ class MotorFieldModel(nn.Module):
             generator=gen,
             temperature=temperature,
             force_canonical=force_canonical,
+            neatness=bio_neatness,
         )
         chosen_protos = [candidates[i][k] for i, k in enumerate(selected_k)]
 
@@ -498,6 +547,7 @@ class MotorFieldModel(nn.Module):
             gesture_family=packed["gesture_family"],
             seg_node_idx=packed["seg_node_idx"],
             is_mm_space=packed["is_mm_space"],
+            stroke_id=packed["stroke_id"],
             node_emb=graph_enc.node_embeddings,
             state_seq=ws_out.state_seq,
             policy=ws_out.policy,
@@ -508,6 +558,9 @@ class MotorFieldModel(nn.Module):
             graph=graph,
             pinned_anchors=pinned_anchors,
             project_constraints=project_constraints,
+            biometric_priors=explicit_bio,
+            casualness=eff_casual,
+            generator=gen,
         )
 
         seg_node_idx = packed["seg_node_idx"]
@@ -515,6 +568,19 @@ class MotorFieldModel(nn.Module):
         speed_seg = ws_out.policy.speed_scale[0, seg_node_idx]
 
         # 4b. U2 BoundInk-inspired Inter-Character Boundary & Ligature Module (prose lines only!)
+        # Default to conservative low ligature strength so ligatures never tangle complex Hanzi,
+        # while honoring explicit caller overrides (e.g. ligature_strength=0.0 or 1.2).
+        lig_imp = dict(imp)
+        caller_set_lig = "ligature_strength" in imp
+        if not caller_set_lig:
+            # Neater writers keep cleaner separation; casual/faster writers emit slightly more *牵丝*
+            lig_imp["ligature_strength"] = round(
+                0.35 * (1.40 - 0.80 * bio_neatness) * (0.50 + 0.50 * min(eff_casual, 1.5)),
+                4,
+            )
+        if "ligature_threshold" not in lig_imp:
+            lig_imp["ligature_threshold"] = 0.68
+
         boundary_pairs = find_eligible_prose_boundaries(
             graph,
             seg_node_idx.detach().cpu().numpy(),
@@ -528,7 +594,7 @@ class MotorFieldModel(nn.Module):
             policy=ws_out.policy,
             writer_cond=writer_cond,
             node_boxes_mm=graph_enc.node_boxes_mm,
-            imperfections=imp,
+            imperfections=lig_imp,
         )
         bezier_with_bounds, ligature_bridges = self.boundary_ligature.apply_boundaries(
             pred=b_pred,
@@ -536,8 +602,32 @@ class MotorFieldModel(nn.Module):
             seg_node_idx=seg_node_idx,
             graph=graph,
             generator=gen,
-            imperfections=imp,
+            imperfections=lig_imp,
         )
+
+        # Conservative geometric filter on default-strength ligatures so long/backward bridges
+        # never slash across dense multi-stroke Hanzi
+        if ligature_bridges and float(lig_imp["ligature_strength"]) <= 0.8:
+            sid_np = packed["stroke_id"].detach().cpu().numpy()
+            nid_np = seg_node_idx.detach().cpu().numpy()
+            strokes_per_node: Dict[int, set[int]] = {}
+            for s_i in range(len(nid_np)):
+                strokes_per_node.setdefault(int(nid_np[s_i]), set()).add(int(sid_np[s_i]))
+            filtered_bridges: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
+            for (su, sv), (b_bez, b_press) in ligature_bridges.items():
+                nu, nv = int(nid_np[su]), int(nid_np[sv])
+                # Skip ligatures bridging dense complex Hanzi (>= 9 strokes)
+                if len(strokes_per_node.get(nu, ())) >= 9 or len(strokes_per_node.get(nv, ())) >= 9:
+                    continue
+                p_exit = b_bez[0]
+                p_entry = b_bez[3]
+                bu = graph.box_xyxy_mm[nu]
+                h_ref = max(float(bu[3] - bu[1]), 2.0)
+                dist = float(torch.norm(p_entry - p_exit).item())
+                # Only permit short, natural forward-flowing *牵丝* bridges
+                if dist <= 0.55 * h_ref and float((p_entry[0] - p_exit[0]).item()) >= -0.25:
+                    filtered_bridges[(su, sv)] = (b_bez, b_press)
+            ligature_bridges = filtered_bridges
 
         # 5. Insert natural AIR_MOVE / light *牵丝* ligature transitions & predict kinematic dynamics
         if include_air_moves:
@@ -578,7 +668,7 @@ class MotorFieldModel(nn.Module):
         if seq["ligature_overrides"]:
             pressure_out = pressure_out.clone()
             for seg_i, lig_p in seq["ligature_overrides"].items():
-                pressure_out[seg_i] = lig_p.to(device=pressure_out.device, dtype=pressure_out.dtype).clamp(0.05, 0.35)
+                pressure_out[seg_i] = lig_p.to(device=pressure_out.device, dtype=pressure_out.dtype).clamp(0.05, 0.22)
 
         return {
             "empty": False,
@@ -601,6 +691,11 @@ class MotorFieldModel(nn.Module):
                 "visible_ligatures": len(seq["ligature_overrides"]),
                 "mean_join_prob": float(b_pred.join_prob.mean().item()) if len(boundary_pairs) > 0 else 0.0,
             },
+            "biometric_priors": (
+                {k: float(v.detach().item()) for k, v in deform_out.biometric_priors.items()}
+                if deform_out.biometric_priors is not None
+                else {}
+            ),
         }
 
     def compute_loss(
@@ -691,6 +786,7 @@ class MotorFieldModel(nn.Module):
         comp_t = (tgt["stroke_id"].long() % 4).clamp(0, 15)
         is_mm_t = torch.zeros((n_seg,), dtype=torch.bool, device=device)
 
+        explicit_bio = _extract_explicit_biometrics(writer)
         deform_out = self.deformation_field(
             canon_bezier=canon_bez,
             operation=op_t,
@@ -698,6 +794,7 @@ class MotorFieldModel(nn.Module):
             gesture_family=gf_t,
             seg_node_idx=seg_node_idx,
             is_mm_space=is_mm_t,
+            stroke_id=tgt["stroke_id"].long(),
             node_emb=graph_enc.node_embeddings,
             state_seq=ws_out.state_seq,
             policy=ws_out.policy,
@@ -706,6 +803,8 @@ class MotorFieldModel(nn.Module):
             node_types=graph_enc.node_types,
             graph=graph,
             project_constraints=False,  # Keep raw gradients clean during training
+            biometric_priors=explicit_bio,
+            generator=gen,
         )
         dyn = self.dynamics_head(
             bezier_mm=deform_out.bezier_mm,
@@ -790,6 +889,54 @@ class MotorFieldModel(nn.Module):
         dist = torch.sqrt((diff * diff).sum(dim=-1) + 1e-6)
         return 0.5 * (dist.min(dim=1).values.mean() + dist.min(dim=0).values.mean())
 
+    @staticmethod
+    def _glyph_style_consistency_loss(
+        pred_bez: torch.Tensor,
+        tgt_bez: torch.Tensor,
+        box_xyxy: np.ndarray,
+        num_samples: int = 7,
+    ) -> torch.Tensor:
+        """Differentiable biometric style consistency matching scale, aspect, slant, and baseline centroid."""
+        p_pts = bezier_sample_points(pred_bez, num_samples=num_samples).reshape(-1, 2)
+        t_pts = bezier_sample_points(tgt_bez, num_samples=num_samples).reshape(-1, 2)
+        if p_pts.shape[0] < 2 or t_pts.shape[0] < 2:
+            return pred_bez.new_zeros(())
+
+        bw = max(float(box_xyxy[2] - box_xyxy[0]), 1.0)
+        bh = max(float(box_xyxy[3] - box_xyxy[1]), 1.0)
+        norm_scale = max(bw, bh, 2.0)
+
+        p_mean = p_pts.mean(dim=0)
+        t_mean = t_pts.mean(dim=0)
+        p_c = p_pts - p_mean
+        t_c = t_pts - t_mean
+
+        p_vx = (p_c[:, 0] ** 2).mean() + 1e-4
+        p_vy = (p_c[:, 1] ** 2).mean() + 1e-4
+        t_vx = (t_c[:, 0] ** 2).mean() + 1e-4
+        t_vy = (t_c[:, 1] ** 2).mean() + 1e-4
+
+        p_sx = torch.sqrt(p_vx)
+        p_sy = torch.sqrt(p_vy)
+        t_sx = torch.sqrt(t_vx)
+        t_sy = torch.sqrt(t_vy)
+
+        # 1. Scale / extent match
+        l_extent = F.smooth_l1_loss(p_sx / norm_scale, t_sx / norm_scale) + F.smooth_l1_loss(
+            p_sy / norm_scale, t_sy / norm_scale
+        )
+        # 2. Width/height aspect ratio match
+        l_aspect = F.smooth_l1_loss(torch.log(p_sx / p_sy), torch.log(t_sx / t_sy))
+        # 3. Slant covariance proxy cov(x, y) / var(y) clamped to physiological range
+        p_slant = ((p_c[:, 0] * p_c[:, 1]).mean() / p_vy).clamp(-0.6, 0.6)
+        t_slant = ((t_c[:, 0] * t_c[:, 1]).mean() / t_vy).clamp(-0.6, 0.6)
+        l_slant = F.smooth_l1_loss(p_slant, t_slant)
+        # 4. Baseline & horizontal centroid alignment relative to glyph box
+        l_center = F.smooth_l1_loss((p_mean[1] - t_mean[1]) / bh, p_mean.new_zeros(())) + 0.5 * F.smooth_l1_loss(
+            (p_mean[0] - t_mean[0]) / bw, p_mean.new_zeros(())
+        )
+        return 0.35 * l_extent + 0.25 * l_aspect + 0.25 * l_slant + 0.15 * l_center
+
     def compute_variant_loss(
         self,
         graph: DocumentGraph,
@@ -800,14 +947,20 @@ class MotorFieldModel(nn.Module):
         ablation_canonical_only: bool = False,
         lambda_variant: float = 0.25,
         lambda_chamfer: float = 1.0,
-    ) -> Dict[str, torch.Tensor]:
-        """Full real-data MotorField loss with StrokeBank variant supervision & E04 ablation support.
+        lambda_style: float = 0.20,
+        lambda_casualness: float = 0.35,
+        casualness: float = 1.0,
+        return_pred_geometry: bool = False,
+    ) -> Dict[str, Any]:
+        """Full real-data MotorField loss with StrokeBank variant, style, casualness & E04 support.
 
         Trains:
         1. `VariantSelector` via cross-entropy against the closest structural variant k* in V_c
            (disabled when `ablation_canonical_only=True` for E04 ablation).
         2. `HierarchicalDeformationField` directly on selected StrokeBank prototypes via
-           strictly MEASURED-masked per-node symmetric curve-point Chamfer loss.
+           strictly MEASURED-masked per-node symmetric curve-point Chamfer loss,
+           biometric & stroke-complexity style consistency (`l_style`), and anti-repetition
+           stochastic `D_repeat` diversity floor (`l_casualness`).
         3. `KinematicDynamicsHead` + all shared modules via strictly `Observation == MEASURED`
            masked physical-channel supervision (`MaskedMotorLoss`).
         """
@@ -850,9 +1003,14 @@ class MotorFieldModel(nn.Module):
         writable_nodes = list(node_to_tgt_segs.keys())
         l_variant = param.new_zeros(())
         l_chamfer = param.new_zeros(())
+        l_style = param.new_zeros(())
+        l_casualness = param.new_zeros(())
+        d_repeat_val = param.new_zeros(())
         variant_acc = param.new_zeros(())
         variant_logits = None
         delta_local_proto = None
+        pred_geometry_bundle: Optional[Dict[str, torch.Tensor]] = None
+        explicit_bio = _extract_explicit_biometrics(writer)
 
         if writable_nodes:
             candidates = [self._build_node_candidates(graph, nid) for nid in writable_nodes]
@@ -912,7 +1070,7 @@ class MotorFieldModel(nn.Module):
                     l_variant = F.cross_entropy(sel_logits, target_k)
                     variant_acc = (sel_logits.argmax(dim=-1) == target_k).float().mean().detach()
 
-            # Deform chosen StrokeBank prototypes and measure normalized symmetric Chamfer distance
+            # Deform chosen StrokeBank prototypes and measure normalized symmetric Chamfer + style + casualness
             packed, _ = self._assemble_prototype_batch(
                 writable_nodes, chosen_protos, device=device, dtype=dtype
             )
@@ -923,6 +1081,7 @@ class MotorFieldModel(nn.Module):
                 gesture_family=packed["gesture_family"],
                 seg_node_idx=packed["seg_node_idx"],
                 is_mm_space=packed["is_mm_space"],
+                stroke_id=packed["stroke_id"],
                 node_emb=graph_enc.node_embeddings,
                 state_seq=ws_out.state_seq,
                 policy=ws_out.policy,
@@ -931,10 +1090,20 @@ class MotorFieldModel(nn.Module):
                 node_types=graph_enc.node_types,
                 graph=graph,
                 project_constraints=False,
+                biometric_priors=explicit_bio,
+                casualness=casualness,
+                generator=gen,
             )
             delta_local_proto = deform_proto.delta_local
 
             chamfer_terms: List[torch.Tensor] = []
+            style_terms: List[torch.Tensor] = []
+            pred_h_list: List[torch.Tensor] = []
+            tgt_h_list: List[torch.Tensor] = []
+            pred_cx_list: List[torch.Tensor] = []
+            tgt_cx_list: List[torch.Tensor] = []
+            by_char_norm_pts: Dict[str, List[torch.Tensor]] = {}
+
             for nid in writable_nodes:
                 p_mask = packed["seg_node_idx"] == nid
                 if not p_mask.any():
@@ -942,10 +1111,130 @@ class MotorFieldModel(nn.Module):
                 p_bez = deform_proto.bezier_mm[p_mask]
                 t_bez = tgt_bez[node_to_tgt_segs[nid]]
                 box = graph.box_xyxy_mm[nid]
-                norm_scale = max(float(box[3] - box[1]), float(box[2] - box[0]), 2.0)
+                bw = max(float(box[2] - box[0]), 1.0)
+                bh = max(float(box[3] - box[1]), 1.0)
+                norm_scale = max(bw, bh, 2.0)
                 chamfer_terms.append(self._symmetric_chamfer_curves(p_bez, t_bez, num_samples=7) / norm_scale)
+                style_terms.append(self._glyph_style_consistency_loss(p_bez, t_bez, box, num_samples=7))
+
+                # Collect line-level relative height & spacing stats (supervises stroke-count sizing & rhythm CV!)
+                p_pts_n = p_bez.reshape(-1, 2)
+                t_pts_n = t_bez.reshape(-1, 2)
+                p_sy_n = torch.sqrt(((p_pts_n[:, 1] - p_pts_n[:, 1].mean()) ** 2).mean() + 1e-4)
+                t_sy_n = torch.sqrt(((t_pts_n[:, 1] - t_pts_n[:, 1].mean()) ** 2).mean() + 1e-4)
+                pred_h_list.append(p_sy_n)
+                tgt_h_list.append(t_sy_n)
+                pred_cx_list.append(p_pts_n[:, 0].mean())
+                tgt_cx_list.append(t_pts_n[:, 0].mean())
+
+                if int(graph.node_type[nid]) == int(NodeType.GLYPH):
+                    ch = graph.content_of(nid)
+                    if ch:
+                        bx_o = p_bez.new_tensor([float(box[0]), float(box[1])])
+                        bx_s = p_bez.new_tensor([bw, bh])
+                        by_char_norm_pts.setdefault(ch, []).append((p_bez - bx_o) / bx_s)
+
             if chamfer_terms:
                 l_chamfer = torch.stack(chamfer_terms).mean()
+            if style_terms:
+                l_style = torch.stack(style_terms).mean()
+
+            # Line-level relative glyph height variance (stroke-count sizing) & spacing CV supervision
+            l_line_rhythm = param.new_zeros(())
+            if len(pred_h_list) >= 3:
+                ph_v = torch.stack(pred_h_list)
+                th_v = torch.stack(tgt_h_list)
+                ph_rel = ph_v / ph_v.mean().clamp_min(0.2)
+                th_rel = th_v / th_v.mean().clamp_min(0.2)
+                l_height_rel = F.smooth_l1_loss(ph_rel, th_rel)
+                # Direct height-CV match so MotorField preserves real human size spread
+                p_hcv = ph_v.std(unbiased=False) / ph_v.mean().clamp_min(0.2)
+                t_hcv = th_v.std(unbiased=False) / th_v.mean().clamp_min(0.2)
+                l_hcv = F.smooth_l1_loss(p_hcv, t_hcv)
+                # Inter-glyph horizontal pitch matching
+                pcx_v = torch.stack(pred_cx_list)
+                tcx_v = torch.stack(tgt_cx_list)
+                p_gaps = (pcx_v[1:] - pcx_v[:-1]).clamp_min(0.5)
+                t_gaps = (tcx_v[1:] - tcx_v[:-1]).clamp_min(0.5)
+                l_gap_rel = F.smooth_l1_loss(
+                    p_gaps / p_gaps.mean().clamp_min(0.5),
+                    t_gaps / t_gaps.mean().clamp_min(0.5),
+                )
+                l_line_rhythm = 0.50 * l_height_rel + 0.30 * l_hcv + 0.20 * l_gap_rel
+                l_style = l_style + 0.35 * l_line_rhythm
+
+            # Anti-Repetition (D_repeat) stochastic diversity floor (penalizes collapsed zero-variance AI neatness)
+            div_terms: List[torch.Tensor] = []
+            # (a) Same-character repeated glyph diversity inside this graph (e.g. 的/是/实/验)
+            same_char_diffs: List[torch.Tensor] = []
+            for occs in by_char_norm_pts.values():
+                if len(occs) >= 2:
+                    for oi in range(min(len(occs), 4)):
+                        for oj in range(oi + 1, min(len(occs), 4)):
+                            if occs[oi].shape == occs[oj].shape:
+                                d_occ = (occs[oi] - occs[oj]).abs().mean()
+                            else:
+                                d_occ = self._symmetric_chamfer_curves(occs[oi], occs[oj], num_samples=5)
+                            same_char_diffs.append(d_occ)
+            if same_char_diffs:
+                d_same = torch.stack(same_char_diffs).mean()
+                div_terms.append(F.relu(0.025 - d_same) + 0.35 * F.relu(d_same - 0.14))
+                d_repeat_val = d_same
+
+            # (b) Two-draw stochastic diversity floor (always active even when line has no repeated char!)
+            if float(casualness) > 0.05 and packed["canon_bezier"].shape[0] > 0:
+                gen_b = _make_seeded_generator(seed + 10007, device)
+                ws_out_b = self.writing_state(graph_enc, writer_cond, generator=gen_b)
+                deform_b = self.deformation_field(
+                    canon_bezier=packed["canon_bezier"],
+                    operation=packed["operation"],
+                    component_id=packed["component_id"],
+                    gesture_family=packed["gesture_family"],
+                    seg_node_idx=packed["seg_node_idx"],
+                    is_mm_space=packed["is_mm_space"],
+                    stroke_id=packed["stroke_id"],
+                    node_emb=graph_enc.node_embeddings,
+                    state_seq=ws_out_b.state_seq,
+                    policy=ws_out_b.policy,
+                    writer_cond=writer_cond,
+                    node_boxes_mm=graph_enc.node_boxes_mm,
+                    node_types=graph_enc.node_types,
+                    graph=graph,
+                    project_constraints=False,
+                    biometric_priors=explicit_bio,
+                    casualness=casualness,
+                    generator=gen_b,
+                )
+                seg_boxes = graph_enc.node_boxes_mm[0, packed["seg_node_idx"]]
+                seg_scale = torch.maximum(
+                    (seg_boxes[:, 2] - seg_boxes[:, 0]).clamp_min(1.0),
+                    (seg_boxes[:, 3] - seg_boxes[:, 1]).clamp_min(1.0),
+                ).view(-1, 1, 1)
+                d_stoch = ((deform_proto.bezier_mm - deform_b.bezier_mm).abs() / seg_scale).mean()
+                div_terms.append(F.relu(0.018 - d_stoch) + 0.35 * F.relu(d_stoch - 0.11))
+                if not same_char_diffs:
+                    d_repeat_val = d_stoch
+
+            if div_terms:
+                l_casualness = torch.stack(div_terms).mean() + 0.35 * l_line_rhythm
+
+            if return_pred_geometry and packed["canon_bezier"].shape[0] > 0:
+                seg_nid_p = packed["seg_node_idx"]
+                dyn_proto = self.dynamics_head(
+                    bezier_mm=deform_proto.bezier_mm,
+                    operation=packed["operation"],
+                    stroke_features=deform_proto.stroke_features,
+                    state_seg=ws_out.state_seq[0, seg_nid_p],
+                    speed_scale=ws_out.policy.speed_scale[0, seg_nid_p],
+                    writer_cond=writer_cond,
+                    mode="generate",
+                )
+                pred_geometry_bundle = {
+                    "bezier_mm": deform_proto.bezier_mm,
+                    "pressure": dyn_proto["pressure"],
+                    "operation": packed["operation"],
+                    "node_id": seg_nid_p,
+                }
 
         # Aligned physical-channel supervision (strictly Observation == MEASURED!)
         base_out = self.compute_loss(graph, writer, target_motor_ir, seed=seed)
@@ -953,15 +1242,22 @@ class MotorFieldModel(nn.Module):
             base_out["loss"]
             + float(lambda_chamfer) * l_chamfer
             + float(lambda_variant) * l_variant
+            + float(lambda_style) * l_style
+            + float(lambda_casualness) * l_casualness
         )
         if delta_local_proto is not None:
-            total = total + 0.005 * (delta_local_proto ** 2).mean()
+            total = total + 0.05 * (delta_local_proto ** 2).mean()
 
-        out = dict(base_out)
+        out: Dict[str, Any] = dict(base_out)
         out["loss"] = total
         out["l_chamfer"] = l_chamfer.detach()
         out["l_variant"] = l_variant.detach()
+        out["l_style"] = l_style.detach()
+        out["l_casualness"] = l_casualness.detach()
+        out["d_repeat"] = d_repeat_val.detach()
         out["variant_acc"] = variant_acc
+        if return_pred_geometry:
+            out["_pred_geometry"] = pred_geometry_bundle
         return out
 
     @torch.no_grad()
@@ -971,6 +1267,7 @@ class MotorFieldModel(nn.Module):
         writer: WriterPosterior,
         seed: int = 42,
         imperfections: Optional[Dict[str, Any]] = None,
+        casualness: float = 1.0,
     ) -> MotorIR:
         """Public Contract v1.0 API: synthesize a validated MotorIR from (DocumentGraph, WriterPosterior)."""
         was_training = self.training
@@ -981,6 +1278,7 @@ class MotorFieldModel(nn.Module):
                 writer,
                 seed=seed,
                 imperfections=imperfections,
+                casualness=casualness,
                 include_air_moves=True,
                 project_constraints=True,
             )
@@ -1012,9 +1310,11 @@ class MotorFieldModel(nn.Module):
                         "source_provenance": "motorfield_v1",
                         "device_calibration": {"generator": "RouteC_MotorField", "preset": self.config.preset},
                         "seed": int(seed),
+                        "casualness": float(casualness),
                         "imperfections": dict(imperfections or {}),
                         "selected_variants": [int(k) for k in out["selected_variants"]],
                         "boundary_ligature": dict(out.get("boundary_stats", {})),
+                        "biometric_priors": dict(out.get("biometric_priors", {})),
                     }
                 ),
             )

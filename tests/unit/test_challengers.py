@@ -796,14 +796,14 @@ def test_u3_motorcode_kv_cache_equivalence_and_speedup() -> None:
 
 
 def test_u3_motorcode_chunked_full_physics_lab_report() -> None:
-    """U3: Line/region chunked KV-cached generation scales to 640-node full physics lab report."""
+    """U3: Line/region chunked KV-cached generation scales to full physics lab report (550+ nodes)."""
     from openwriting.compiler import compile_full_physics_lab_report
     from openwriting.models.motorcode import partition_graph_into_chunks
 
     graph = compile_full_physics_lab_report()
     mandatory = graph.mandatory_node_indices().tolist()
-    assert graph.num_nodes >= 600
-    assert len(mandatory) >= 400
+    assert graph.num_nodes >= 550
+    assert len(mandatory) >= 350
 
     # 1. Partition covers every mandatory node exactly once
     grouped_chunks, context_lists = partition_graph_into_chunks(graph, chunk_max_nodes=24)

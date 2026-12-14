@@ -16,6 +16,7 @@ from PIL import Image
 from openwriting.app import (
     CheckpointRegistry,
     GenerationRequest,
+    OpenWritingEngine,
     OpenWritingService,
     build_sample_reference_photo,
     build_studio_html,
@@ -57,6 +58,7 @@ def test_checkpoint_registry_fallback_and_reload(tmp_path: Path) -> None:
 
     import torch
     from openwriting.enrollment import EnrollmentPipeline
+    from openwriting.models.hybrid import MotorHybridConfig, MotorHybridModel
     from openwriting.models.motorcode import MotorCodeConfig, MotorCodeModel
     from openwriting.models.motorfield import MotorFieldConfig, MotorFieldModel
     from openwriting.models.motorflow import MotorFlowConfig, MotorFlowModel
@@ -66,7 +68,7 @@ def test_checkpoint_registry_fallback_and_reload(tmp_path: Path) -> None:
     # Mirror exact Colab `/content/openwriting/runs` + `../processed/stroke_bank_real.npz` layout
     runs_dir = tmp_path / "runs"
     proc_dir = tmp_path / "processed"
-    for sub in ("enrollment", "motorfield", "motorflow", "motorcode", "verifier"):
+    for sub in ("enrollment", "motorfield", "hybrid", "motorflow", "motorcode", "verifier"):
         (runs_dir / sub).mkdir(parents=True)
     proc_dir.mkdir(parents=True)
 
@@ -76,6 +78,17 @@ def test_checkpoint_registry_fallback_and_reload(tmp_path: Path) -> None:
 
     mf = MotorFieldModel(MotorFieldConfig.from_preset("tiny"))
     torch.save({"preset": "tiny", "model_state_dict": mf.state_dict()}, runs_dir / "motorfield" / "best.pt")
+
+    mhyb = MotorHybridModel(MotorHybridConfig.from_preset("tiny"))
+    hybrid_best_path = runs_dir / "hybrid" / "hybrid_best.pt"
+    torch.save(
+        {
+            "preset": "tiny",
+            "model_state_dict": mhyb.state_dict(),
+            "residual_flow_state_dict": mhyb.residual_flow.state_dict(),
+        },
+        hybrid_best_path,
+    )
 
     mflow = MotorFlowModel(MotorFlowConfig.from_preset("tiny"))
     torch.save(
@@ -100,20 +113,40 @@ def test_checkpoint_registry_fallback_and_reload(tmp_path: Path) -> None:
     sb_path = proc_dir / "stroke_bank_real.npz"
     sb.save_cache(sb_path)
 
-    svc = OpenWritingService(checkpoint_dir=runs_dir, preset="tiny", device="cpu")
+    svc = OpenWritingEngine(checkpoint_dir=runs_dir, preset="tiny", device="cpu")
     assert svc.registry.find_stroke_bank() == sb_path
+    assert svc.registry.find_checkpoint("motorhybrid") == hybrid_best_path
     svc._get_enrollment()
     svc._get_generator("motorfield")
+    svc._get_generator("motorhybrid")
     svc._get_generator("motorflow")
     svc._get_generator("motorcode")
     svc.get_verifier()
 
     status = svc.checkpoint_status()
-    for comp in ("enrollment", "motorfield", "motorflow", "motorcode", "verifier", "stroke_bank"):
+    for comp in ("enrollment", "motorfield", "motorhybrid", "motorflow", "motorcode", "verifier", "stroke_bank"):
         assert status[comp]["loaded"] is True, f"Component {comp} failed to load: {status[comp]}"
         if comp != "stroke_bank":
             assert status[comp]["missing_keys"] == 0
             assert status[comp]["unexpected_keys"] == 0
+
+    # Also test explicit residual-only --hybrid-ckpt paired with motorfield/best.pt
+    res_only_path = tmp_path / "custom_residual_only.pt"
+    torch.save(
+        {"preset": "tiny", "residual_flow_state_dict": mhyb.residual_flow.state_dict()},
+        res_only_path,
+    )
+    svc2 = OpenWritingEngine(
+        checkpoint_dir=runs_dir,
+        hybrid_ckpt_path=res_only_path,
+        preset="tiny",
+        device="cpu",
+    )
+    svc2._get_generator("motorhybrid")
+    hyb_st2 = svc2.checkpoint_status()["motorhybrid"]
+    assert hyb_st2["loaded"] is True
+    assert hyb_st2["mode"] == "residual_plus_backbone"
+    assert hyb_st2["missing_keys"] == 0
 
 
 def test_service_full_lab_report_and_all_routes_and_imperfections() -> None:
@@ -300,3 +333,256 @@ def test_demo_web_cli_end_to_end(tmp_path: Path) -> None:
     assert (out_dir / "motorfield_fountain_print.pdf").is_file()
     report = json.loads((out_dir / "motorfield_fountain_print_validation.json").read_text(encoding="utf-8"))
     assert report["validation_passed"] is True
+
+
+def test_motorhybrid_end_to_end_web_ui_and_cli(tmp_path: Path) -> None:
+    html = build_studio_html()
+    assert 'value="motorhybrid"' in html
+
+    svc = OpenWritingEngine(preset="tiny", device="cpu")
+
+    # 1. End-to-end MotorHybrid on vertical_slice (photo) + full_lab_report (print)
+    res_vs = svc.generate(
+        GenerationRequest(
+            template_kind="vertical_slice",
+            route="motorhybrid",
+            pen_type="gel",
+            ink_color="#141928",
+            ode_steps=4,
+            residual_scale=1.0,
+            cfg_scale=1.5,
+            output_mode="photo",
+            dpi=72,
+            seed=42,
+        )
+    )
+    assert res_vs.validation["passed"] is True, res_vs.validation
+    assert res_vs.png_bytes.startswith(b"\x89PNG")
+    assert res_vs.pdf_bytes is None
+    if HAS_TORCH:
+        assert res_vs.motor_ir.metadata["route"] == "motorhybrid"
+        assert res_vs.motor_ir.metadata["residual_max_ratio"] <= 0.060 + 1e-6
+        assert res_vs.motor_ir.metadata["residual_max_c0_gap_mm"] <= 1e-5
+
+    res_full = svc.generate(
+        GenerationRequest(
+            template_kind="full_lab_report",
+            route="motorhybrid",
+            pen_type="gel",
+            ink_color="#141928",
+            ode_steps=4,
+            residual_scale=1.0,
+            cfg_scale=1.5,
+            output_mode="print",
+            dpi=72,
+            seed=42,
+        )
+    )
+    assert res_full.validation["passed"] is True, res_full.validation
+    assert res_full.png_bytes.startswith(b"\x89PNG")
+    assert res_full.pdf_bytes is not None and res_full.pdf_bytes.startswith(b"%PDF-")
+    assert res_full.metadata["num_nodes"] >= 500
+
+    # 2. Live HTTP POST /api/generate with route="motorhybrid" + presets check
+    server = create_http_server(svc, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base_url}/api/presets", timeout=5) as resp:
+            presets = json.loads(resp.read().decode("utf-8"))
+            assert "motorhybrid" in presets["routes"]
+
+        payload = json.dumps(
+            {
+                "template_kind": "vertical_slice",
+                "route": "motorhybrid",
+                "pen_type": "gel",
+                "ink_color": "#141928",
+                "ode_steps": 4,
+                "residual_scale": 1.0,
+                "cfg_scale": 1.5,
+                "output_mode": "print",
+                "dpi": 72,
+                "seed": 42,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url}/api/generate",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+            assert data["validation"]["passed"] is True
+            assert data["metadata"]["route"] == "motorhybrid"
+            assert base64.b64decode(data["png_base64"]).startswith(b"\x89PNG")
+            assert base64.b64decode(data["pdf_base64"]).startswith(b"%PDF-")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    # 3. CLI --route motorhybrid --hybrid-ckpt end-to-end
+    hybrid_ckpt_arg: list[str] = []
+    if HAS_TORCH:
+        import torch
+        from openwriting.models.hybrid import MotorHybridConfig, MotorHybridModel
+
+        ckpt_file = tmp_path / "hybrid_best.pt"
+        m = MotorHybridModel(MotorHybridConfig.from_preset("tiny"))
+        torch.save({"preset": "tiny", "model_state_dict": m.state_dict()}, ckpt_file)
+        hybrid_ckpt_arg = ["--hybrid-ckpt", str(ckpt_file)]
+
+    out_dir = tmp_path / "cli_hybrid"
+    rc = demo_web.main(
+        [
+            "--cli",
+            "--template",
+            "vertical_slice",
+            "--route",
+            "motorhybrid",
+            "--ode-steps",
+            "4",
+            "--residual-scale",
+            "1.0",
+            "--cfg-scale",
+            "1.5",
+            "--pen",
+            "gel",
+            "--ink-color",
+            "#141928",
+            "--mode",
+            "print",
+            "--dpi",
+            "72",
+            "--output-dir",
+            str(out_dir),
+            "--seed",
+            "42",
+            *hybrid_ckpt_arg,
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "motorhybrid_gel_print.png").is_file()
+    assert (out_dir / "motorhybrid_gel_print.pdf").is_file()
+    rep_cli = json.loads((out_dir / "motorhybrid_gel_print_validation.json").read_text(encoding="utf-8"))
+    assert rep_cli["validation_passed"] is True
+    if HAS_TORCH:
+        assert rep_cli["metadata"]["checkpoint_status"]["motorhybrid"]["loaded"] is True
+
+
+def test_casualness_dial_engine_ui_api_and_cli(tmp_path: Path) -> None:
+    html = build_studio_html()
+    assert 'id="casualness"' in html
+    assert 'type="range"' in html
+    assert 'min="0" max="1.8"' in html
+
+    with pytest.raises(ValueError, match="casualness"):
+        GenerationRequest(casualness=-0.2).validate_fields()
+    with pytest.raises(ValueError, match="casualness"):
+        GenerationRequest(casualness=2.5).validate_fields()
+
+    svc = OpenWritingEngine(preset="tiny", device="cpu")
+    for route in ("motorfield", "motorhybrid"):
+        res_neat = svc.generate(
+            GenerationRequest(
+                template_kind="vertical_slice",
+                route=route,
+                casualness=0.0,
+                output_mode="photo",
+                dpi=72,
+                seed=42,
+            )
+        )
+        res_cas = svc.generate(
+            GenerationRequest(
+                template_kind="vertical_slice",
+                route=route,
+                casualness=1.5,
+                output_mode="photo",
+                dpi=72,
+                seed=42,
+            )
+        )
+        assert res_neat.validation["passed"] is True, f"{route} casualness=0.0: {res_neat.validation}"
+        assert res_cas.validation["passed"] is True, f"{route} casualness=1.5: {res_cas.validation}"
+        assert res_neat.metadata["casualness"] == pytest.approx(0.0)
+        assert res_cas.metadata["casualness"] == pytest.approx(1.5)
+        if HAS_TORCH:
+            assert res_neat.motor_ir.metadata.get("casualness") == pytest.approx(0.0)
+            assert res_cas.motor_ir.metadata.get("casualness") == pytest.approx(1.5)
+            # Geometry must differ measurably between neat (0.0) and expressive (1.5)
+            min_s = min(res_neat.motor_ir.bezier_mm.shape[0], res_cas.motor_ir.bezier_mm.shape[0])
+            diff = float(
+                np.abs(res_neat.motor_ir.bezier_mm[:min_s] - res_cas.motor_ir.bezier_mm[:min_s]).max()
+            )
+            assert diff > 1e-3, f"{route} casualness=0.0 vs 1.5 had negligible geometry diff={diff}"
+
+    # Verify HTTP /api/presets default + POST /api/generate casualness forwarding
+    server = create_http_server(svc, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base_url}/api/presets", timeout=5) as resp:
+            presets = json.loads(resp.read().decode("utf-8"))
+            assert presets["defaults"]["casualness"] == pytest.approx(1.0)
+
+        for route, cas_val in (("motorfield", 1.35), ("motorhybrid", 1.45)):
+            payload = json.dumps(
+                {
+                    "template_kind": "vertical_slice",
+                    "route": route,
+                    "casualness": cas_val,
+                    "output_mode": "photo",
+                    "dpi": 72,
+                    "seed": 42,
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/api/generate",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                assert resp.status == 200
+                data = json.loads(resp.read().decode("utf-8"))
+                assert data["validation"]["passed"] is True
+                assert data["metadata"]["casualness"] == pytest.approx(cas_val)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    # Verify CLI --casualness flag on both motorfield and motorhybrid
+    for route, cas_str in (("motorfield", "0.8"), ("motorhybrid", "1.4")):
+        out_dir = tmp_path / f"cli_cas_{route}"
+        rc = demo_web.main(
+            [
+                "--cli",
+                "--template",
+                "vertical_slice",
+                "--route",
+                route,
+                "--casualness",
+                cas_str,
+                "--mode",
+                "photo",
+                "--dpi",
+                "72",
+                "--output-dir",
+                str(out_dir),
+                "--seed",
+                "42",
+            ]
+        )
+        assert rc == 0
+        rep = json.loads((out_dir / f"{route}_gel_photo_validation.json").read_text(encoding="utf-8"))
+        assert rep["validation_passed"] is True
+        assert rep["metadata"]["casualness"] == pytest.approx(float(cas_str))

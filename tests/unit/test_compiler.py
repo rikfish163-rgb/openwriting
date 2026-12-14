@@ -27,6 +27,8 @@ from openwriting.compiler import (
     compile_physics_lab_report,
     compile_plot,
     compile_table,
+    find_cjk_font_path,
+    load_cjk_font,
     normalize_illumination,
     parse_math_ast,
     parse_template,
@@ -609,3 +611,92 @@ def test_u6_native_pdf_vectors_and_pluggable_layout_backend(tmp_path: Path) -> N
         assert doc_classical.pages[0].metadata["neural_backend_used"] is None
     finally:
         unregister_layout_backend("doclayout")
+
+
+def test_cjk_font_discovery_student_sizing_margins_and_sqrt_overbar() -> None:
+    from PIL import ImageDraw
+
+    # 1. CJK font discovery resolves a real CJK font and renders distinct Chinese glyphs (no tofu boxes)
+    font_path = find_cjk_font_path()
+    assert font_path is not None and Path(font_path).is_file()
+    font = load_cjk_font(28)
+    glyph_arrays = []
+    for ch in ("实", "验", "测"):
+        canvas = Image.new("L", (40, 40), 255)
+        ImageDraw.Draw(canvas).text((4, 4), ch, fill=0, font=font)
+        arr = np.asarray(canvas)
+        assert (arr < 200).sum() > 20, f"CJK glyph {ch!r} rendered empty"
+        glyph_arrays.append(arr)
+    assert not np.array_equal(glyph_arrays[0], glyph_arrays[1])
+    assert not np.array_equal(glyph_arrays[1], glyph_arrays[2])
+
+    # 2. Everyday student Hanzi sizing (6.2–7.2 mm), compact punctuation, AND strict left/right page margins!
+    vspec = PhysicsLabReportSpec()
+    fspec = FullPhysicsLabReportSpec()
+    for name, graph, ml, mr in (
+        ("vertical_slice", compile_physics_lab_report(vspec), vspec.page_spec.margin_left_mm, vspec.page_spec.margin_right_mm),
+        ("full_lab", compile_full_physics_lab_report(fspec), fspec.page_spec.margin_left_mm, fspec.page_spec.margin_right_mm),
+    ):
+        page_w = float(graph.metadata["page_width_mm"])
+        right_lim = page_w - mr
+        assert float(graph.box_xyxy_mm[:, 3].max()) <= 297.0, f"{name} overflowed A4 height"
+
+        hanzi_heights: list[float] = []
+        punct_heights: list[float] = []
+        for nid in range(graph.num_nodes):
+            nt = int(graph.node_type[nid])
+            if nt == int(NodeType.PAGE):
+                continue
+            x0, y0, x1, y1 = [float(v) for v in graph.box_xyxy_mm[nid]]
+            # Strict horizontal margin enforcement (allows tiny 0.25mm table border stroke half-width)
+            assert x0 >= ml - 0.3, (
+                f"{name} node {nid} ({NodeType(nt).name} {graph.content_of(nid)!r}) left overflow: x0={x0:.2f} < {ml:.2f}"
+            )
+            assert x1 <= right_lim + 0.3, (
+                f"{name} node {nid} ({NodeType(nt).name} {graph.content_of(nid)!r}) right overflow: x1={x1:.2f} > {right_lim:.2f}"
+            )
+            if nt == int(NodeType.GLYPH) and not graph.has_flag(nid, ConstraintFlag.TEMPLATE_LOCKED):
+                ch = graph.content_of(nid)
+                h = y1 - y0
+                if len(ch) == 1 and 0x4E00 <= ord(ch) <= 0x9FFF:
+                    hanzi_heights.append(h)
+                elif ch in (".", "，", "。"):
+                    punct_heights.append(h)
+
+        med_h = float(np.median(hanzi_heights))
+        assert 6.2 <= med_h <= 7.2, f"{name} median Hanzi height={med_h:.2f} mm outside [6.2, 7.2]"
+        assert len(punct_heights) > 0
+        assert max(punct_heights) < 0.45 * med_h
+
+    # 3. Square root connected overbar spanning full radicand width
+    g_sqrt = compile_math_standalone(r"v_t = \sqrt{v_0^2 + 2a\Delta x}", display=True)
+    roots = g_sqrt.nodes_of_type(NodeType.ROOT).tolist()
+    assert len(roots) == 1
+    root_id = roots[0]
+    radicals = [c for c in g_sqrt.children_of(root_id) if int(g_sqrt.node_type[c]) == int(NodeType.RADICAL)]
+    overbars = [
+        c
+        for c in g_sqrt.children_of(root_id)
+        if int(g_sqrt.node_type[c]) == int(NodeType.RULE)
+        and g_sqrt.payload[c].get("role") == "radical_overbar"
+    ]
+    radicands = [
+        c
+        for c in g_sqrt.children_of(root_id)
+        if int(g_sqrt.node_type[c]) == int(NodeType.FORMULA)
+        and g_sqrt.payload[c].get("role") == "radicand"
+    ]
+    assert len(radicals) == 1 and len(overbars) == 1 and len(radicands) == 1
+    rad_box = g_sqrt.box_xyxy_mm[radicals[0]]
+    bar_box = g_sqrt.box_xyxy_mm[overbars[0]]
+    rc_box = g_sqrt.box_xyxy_mm[radicands[0]]
+    assert float(bar_box[0]) <= float(rad_box[2]) + 0.1
+    assert float(bar_box[2]) >= float(rc_box[2]) - 0.1
+    assert float(bar_box[3]) <= float(rc_box[1]) + 0.1
+    conn_edges = g_sqrt.edges_of_type(EdgeType.CONNECTED_TO)
+    assert any(
+        int(conn_edges[0, k]) == radicals[0] and int(conn_edges[1, k]) == overbars[0]
+        for k in range(conn_edges.shape[1])
+    )
+    rep_sqrt = validate(g_sqrt, make_sample_motor_ir(g_sqrt, seed=42))
+    assert rep_sqrt.passed, rep_sqrt.to_json()

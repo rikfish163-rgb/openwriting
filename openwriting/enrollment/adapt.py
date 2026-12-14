@@ -41,6 +41,7 @@ class AdaptationConfig:
     lora_max_steps: int = 12
     lora_max_modules: int = 8
     min_lora_improvement: float = 1e-4
+    verbose: bool = False
 
     def __post_init__(self) -> None:
         if self.budget_seconds < 0.0:
@@ -65,6 +66,9 @@ class AdaptationReport:
     lora_val_loss: Optional[float]
     elapsed_seconds: float
     skipped_reason: Optional[str] = None
+    initial_train_loss: Optional[float] = None
+    final_train_loss: Optional[float] = None
+    val_loss_delta: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -73,6 +77,9 @@ class AdaptationReport:
             "val_patches": self.val_patches,
             "initial_val_loss": self.initial_val_loss,
             "best_val_loss": self.best_val_loss,
+            "val_loss_delta": self.val_loss_delta,
+            "initial_train_loss": self.initial_train_loss,
+            "final_train_loss": self.final_train_loss,
             "final_kl": self.final_kl,
             "accepted": self.accepted,
             "lora_enabled": self.lora_enabled,
@@ -217,51 +224,50 @@ def _expected_evidence_nll(
     global_rel: Optional[torch.Tensor] = None,
     global_valid: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Differentiable expected negative log-likelihood of reference evidence under ``q_w``."""
+    """Differentiable expected negative log-likelihood of reference evidence under ``q_w`` (FP32)."""
     device = writer_q.gesture_mean.device
-    dtype = writer_q.gesture_mean.dtype
+    work_dtype = torch.float64 if writer_q.gesture_mean.dtype == torch.float64 else torch.float32
 
-    q_gmean = _as_tensor(writer_q.gesture_mean, device, dtype)  # [B, 96, 32]
-    q_gvar = torch.exp(_as_tensor(writer_q.gesture_logvar, device, dtype).clamp(-6.0, 6.0))
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        q_gmean = _as_tensor(writer_q.gesture_mean, device, work_dtype)  # [B, 96, 32]
+        q_gvar = torch.exp(_as_tensor(writer_q.gesture_logvar, device, work_dtype).clamp(-6.0, 6.0))
 
-    fam_prob = _as_tensor(evidence.family_prob, device, dtype).detach()  # [B, M, 96]
-    obs_mean = _as_tensor(evidence.mean, device, dtype).detach()  # [B, M, 32]
-    obs_lv = _as_tensor(evidence.logvar, device, dtype).detach().clamp(-6.0, 6.0)
-    obs_prec = torch.exp(-obs_lv)  # [B, M, 32]
-    rel = _as_tensor(evidence.reliability, device, dtype).detach()
-    valid = _as_tensor(evidence.valid, device, torch.bool).detach()
+        fam_prob = _as_tensor(evidence.family_prob, device, work_dtype).detach()  # [B, M, 96]
+        obs_mean = _as_tensor(evidence.mean, device, work_dtype).detach()  # [B, M, 32]
+        obs_lv = _as_tensor(evidence.logvar, device, work_dtype).detach().clamp(-6.0, 6.0)
+        obs_prec = torch.exp(-obs_lv)  # [B, M, 32]
+        rel = _as_tensor(evidence.reliability, device, work_dtype).detach()
+        valid = _as_tensor(evidence.valid, device, torch.bool).detach()
 
-    w = torch.where(valid, rel, torch.zeros_like(rel)).clamp(0.0, 1.0).unsqueeze(-1) * fam_prob  # [B, M, 96]
-    w_sum = w.sum().clamp(min=1e-6)
+        w = torch.where(valid, rel, torch.zeros_like(rel)).clamp(0.0, 1.0).unsqueeze(-1) * fam_prob  # [B, M, 96]
+        w_sum = w.sum().clamp(min=1e-6)
 
-    # Expected squared error E_{z~q}[(z_f - y_m)^2] = (mu_q[f] - y_m)^2 + var_q[f]
-    # Expand over [B, M, 96, 32] compactly via algebraic identity:
-    # sum_d prec_m * ((mu_f - y_m)^2 + var_f)
-    #   = sum_d prec_m * (mu_f^2 + var_f) - 2 * sum_d (prec_m * y_m) * mu_f + sum_d prec_m * y_m^2
-    q_second = q_gmean * q_gmean + q_gvar  # [B, 96, 32]
-    t1 = torch.einsum("bmf,bmd,bfd->bmf", w, obs_prec, q_second)
-    t2 = -2.0 * torch.einsum("bmf,bmd,bfd->bmf", w, obs_prec * obs_mean, q_gmean)
-    t3 = (w * (obs_prec * obs_mean * obs_mean).sum(dim=-1, keepdim=True))
-    gest_nll = 0.5 * (t1 + t2 + t3).sum() / (w_sum * float(q_gmean.shape[-1]))
+        # Direct non-negative expected squared error E_{z~q}[(z_f - y_m)^2] = (mu_q[f] - y_m)^2 + var_q[f]
+        # Computed directly in FP32 to guarantee zero BF16 catastrophic cancellation.
+        diff_sq = (q_gmean.unsqueeze(1) - obs_mean.unsqueeze(2)).pow(2) + q_gvar.unsqueeze(1)  # [B, M, 96, 32]
+        weighted_err = (diff_sq * obs_prec.unsqueeze(2)).mean(dim=-1)  # [B, M, 96]
+        gest_nll = 0.5 * (w * weighted_err).sum() / w_sum
 
-    if (
-        global_obs_mean is not None
-        and global_obs_logvar is not None
-        and global_rel is not None
-        and global_valid is not None
-    ):
-        q_glob_m = _as_tensor(writer_q.global_mean, device, dtype).unsqueeze(1)  # [B, 1, 256]
-        q_glob_v = torch.exp(
-            _as_tensor(writer_q.global_logvar, device, dtype).clamp(-6.0, 6.0)
-        ).unsqueeze(1)
-        g_m = global_obs_mean.detach()
-        g_prec = torch.exp(-global_obs_logvar.detach().clamp(-6.0, 6.0))
-        g_w = torch.where(global_valid.detach(), global_rel.detach(), torch.zeros_like(global_rel)).unsqueeze(-1)
-        g_denom = g_w.sum().clamp(min=1e-6) * float(q_glob_m.shape[-1])
-        glob_nll = 0.5 * (g_w * g_prec * ((q_glob_m - g_m) ** 2 + q_glob_v)).sum() / g_denom
-        return gest_nll + glob_nll
+        if (
+            global_obs_mean is not None
+            and global_obs_logvar is not None
+            and global_rel is not None
+            and global_valid is not None
+        ):
+            q_glob_m = _as_tensor(writer_q.global_mean, device, work_dtype).unsqueeze(1)  # [B, 1, 256]
+            q_glob_v = torch.exp(
+                _as_tensor(writer_q.global_logvar, device, work_dtype).clamp(-6.0, 6.0)
+            ).unsqueeze(1)
+            g_m = _as_tensor(global_obs_mean, device, work_dtype).detach()
+            g_prec = torch.exp(-_as_tensor(global_obs_logvar, device, work_dtype).detach().clamp(-6.0, 6.0))
+            g_rel_t = _as_tensor(global_rel, device, work_dtype).detach()
+            g_val_t = _as_tensor(global_valid, device, torch.bool).detach()
+            g_w = torch.where(g_val_t, g_rel_t, torch.zeros_like(g_rel_t)).unsqueeze(-1)
+            g_denom = g_w.sum().clamp(min=1e-6) * float(q_glob_m.shape[-1])
+            glob_nll = 0.5 * (g_w * g_prec * ((q_glob_m - g_m).pow(2) + q_glob_v)).sum() / g_denom
+            return gest_nll + glob_nll
 
-    return gest_nll
+        return gest_nll
 
 
 def _build_default_evidence_loss(
@@ -274,6 +280,14 @@ def _build_default_evidence_loss(
         train_ev, train_aux = reference_encoder.extract_evidence(train_ref)
         val_ev, val_aux = reference_encoder.extract_evidence(val_ref)
 
+    def _style_align(q: WriterPosterior, aux: Dict[str, Any]) -> torch.Tensor:
+        with torch.amp.autocast(device_type=q.rhythm.device.type, enabled=False):
+            qr = _as_tensor(q.rhythm, q.rhythm.device, torch.float32)
+            qc = _as_tensor(q.constraint_style, q.constraint_style.device, torch.float32)
+            tr = _as_tensor(aux["rhythm"], q.rhythm.device, torch.float32).detach()
+            tc = _as_tensor(aux["constraint_style"], q.constraint_style.device, torch.float32).detach()
+            return 0.15 * ((qr - tr).pow(2).mean() + (qc - tc).pow(2).mean())
+
     def train_loss_fn(q: WriterPosterior) -> torch.Tensor:
         return _expected_evidence_nll(
             q,
@@ -282,7 +296,7 @@ def _build_default_evidence_loss(
             train_aux["global_obs_logvar"],
             train_aux["global_reliability"],
             train_aux["global_valid"],
-        )
+        ) + _style_align(q, train_aux)
 
     def val_loss_fn(q: WriterPosterior) -> torch.Tensor:
         return _expected_evidence_nll(
@@ -292,7 +306,7 @@ def _build_default_evidence_loss(
             val_aux["global_obs_logvar"],
             val_aux["global_reliability"],
             val_aux["global_valid"],
-        )
+        ) + _style_align(q, val_aux)
 
     return train_loss_fn, val_loss_fn
 
@@ -402,6 +416,7 @@ def adapt_writer(
     seed: Optional[int] = None,
     enable_lora: Optional[bool] = None,
     lora_rank: Optional[int] = None,
+    verbose: Optional[bool] = None,
     return_details: bool = False,
 ) -> WriterPosterior | Tuple[WriterPosterior, AdaptationReport, Optional[LoRAAdapterGroup]]:
     """Constrained latent TTA refining ``WriterPosterior`` with 80/20 holdout & KL regularization.
@@ -429,6 +444,7 @@ def adapt_writer(
             lora_max_steps=cfg.lora_max_steps,
             lora_max_modules=cfg.lora_max_modules,
             min_lora_improvement=cfg.min_lora_improvement,
+            verbose=cfg.verbose,
         )
     if seed is not None:
         cfg.seed = int(seed)
@@ -438,6 +454,8 @@ def adapt_writer(
         cfg.lora_rank = int(lora_rank)
         if cfg.enable_lora and cfg.lora_rank not in (2, 4):
             raise ValueError(f"lora_rank must be 2 or 4 when enable_lora=True, got {cfg.lora_rank}")
+    if verbose is not None:
+        cfg.verbose = bool(verbose)
 
     base_writer = (writer.to_torch() if not writer.is_torch else writer).detach().clone()
     device = base_writer.global_mean.device  # type: ignore[union-attr]
@@ -524,14 +542,20 @@ def adapt_writer(
             )
 
         with torch.no_grad():
-            initial_val = float(val_obj(_make_q()).detach().item())
+            q0 = _make_q()
+            initial_train = float(train_obj(q0).detach().item())
+            initial_val = float(val_obj(q0).detach().item())
 
         best_val = initial_val
+        final_train = initial_train
         best_writer = base_writer.clone()
         best_kl = 0.0
         accepted = False
 
         optimizer = torch.optim.Adam(latents, lr=cfg.lr)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, cfg.max_steps), eta_min=cfg.lr * 0.15
+        )
         # Reserve up to 25% of budget for optional LoRA gating if enabled.
         latent_budget = cfg.budget_seconds * (0.75 if cfg.enable_lora else 1.0)
         steps_run = 0
@@ -549,6 +573,8 @@ def adapt_writer(
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(latents, max_norm=2.0)
             optimizer.step()
+            scheduler.step()
+            final_train = float(data_loss.detach().item())
             steps_run = step
 
             if step % max(1, cfg.eval_every) == 0 or step == cfg.max_steps:
@@ -641,7 +667,18 @@ def adapt_writer(
             lora_accepted=lora_accepted,
             lora_val_loss=lora_val_loss,
             elapsed_seconds=time.monotonic() - t0,
+            initial_train_loss=initial_train,
+            final_train_loss=final_train,
+            val_loss_delta=(initial_val - best_val),
         )
+        if cfg.verbose:
+            print(
+                f"[enrollment.adapt] patches={n_train}/{n_val} steps={steps_run} "
+                f"train={initial_train:.4f}->{final_train:.4f} "
+                f"val={initial_val:.4f}->{best_val:.4f} (Δ={initial_val - best_val:+.4f}, "
+                f"KL={best_kl:.4f}, accepted={accepted}, dt={report.elapsed_seconds:.2f}s)",
+                flush=True,
+            )
         best_writer.metadata["adaptation"] = report.to_dict()
         return (best_writer, report, lora_group) if return_details else best_writer
     finally:

@@ -105,8 +105,15 @@ def _emit_inline_prose_and_math(
     x0_mm: float,
     y0_mm: float,
     spec: PageSpec,
+    *,
+    max_x1_mm: float | None = None,
 ) -> tuple[float, list[int]]:
-    """Lay out a single line combining Chinese prose prefix + inline math formula."""
+    """Lay out a single line combining Chinese prose prefix + inline math formula,
+    strictly respecting `max_x1_mm` right-margin bounds (scaling/wrapping cleanly if needed).
+    """
+    right_limit = max_x1_mm if max_x1_mm is not None else (spec.width_mm - spec.margin_right_mm)
+    avail_line_w = max(20.0, right_limit - x0_mm)
+
     if not prefix_text.strip():
         line_node = builder.add_node(
             NodeType.LINE,
@@ -124,6 +131,7 @@ def _emit_inline_prose_and_math(
             font_size_mm=spec.glyph_height_mm,
             display=False,
             handwritten=True,
+            max_width_mm=avail_line_w,
         )
         builder.set_box(line_node, list(math_res.box_xyxy_mm))
         return math_res.box_xyxy_mm[3] + 2.5, []
@@ -134,14 +142,15 @@ def _emit_inline_prose_and_math(
         prefix_text,
         x0_mm=x0_mm,
         y0_mm=y0_mm,
-        max_width_mm=spec.content_width_mm,
+        max_width_mm=avail_line_w,
         spec=spec,
         handwritten=True,
         template_locked=False,
         role="inline_measurement_prose",
     )
     last_line = lines[-1]
-    math_x0 = last_line.box_xyxy_mm[2] + 1.5
+    math_x0 = last_line.box_xyxy_mm[2] + 1.2
+    rem_w = max(16.0, right_limit - math_x0)
     math_res = compile_math(
         builder,
         last_line.line_node_id,
@@ -151,6 +160,7 @@ def _emit_inline_prose_and_math(
         font_size_mm=spec.glyph_height_mm,
         display=False,
         handwritten=True,
+        max_width_mm=rem_w,
     )
     if last_line.glyph_node_ids:
         builder.add_edge(last_line.glyph_node_ids[-1], math_res.formula_node_id, EdgeType.NEXT)
@@ -158,8 +168,8 @@ def _emit_inline_prose_and_math(
     # Expand LINE box to include the inline math formula cleanly
     lx0, ly0, _, ly1 = last_line.box_xyxy_mm
     _, my0, mx1, my1 = math_res.box_xyxy_mm
-    builder.set_box(last_line.line_node_id, [lx0, min(ly0, my0), mx1, max(ly1, my1)])
-    next_y = max(ly1, my1) + 2.5
+    builder.set_box(last_line.line_node_id, [lx0, min(ly0, my0), min(right_limit, mx1), max(ly1, my1)])
+    next_y = max(ly1, my1) + 2.2
     return next_y, last_line.glyph_node_ids
 
 
@@ -491,9 +501,9 @@ def default_full_lab_table() -> TableSpec:
             ["4", "0.80", "1.28", "3.20", "0.03"],
             ["5", "1.00", "2.00", "4.00", "0.03"],
         ],
-        col_widths_mm=[20.0, 36.0, 36.0, 44.0, 36.0],
-        header_height_mm=7.5,
-        row_height_mm=7.4,
+        col_widths_mm=[20.0, 38.0, 38.0, 44.0, 36.0],
+        header_height_mm=7.2,
+        row_height_mm=7.6,
         header_template_locked=True,
         handwritten_rows=True,
         grid_template_locked=True,
@@ -520,8 +530,8 @@ def default_full_lab_plot(seed: int = 42) -> PlotSpec:
         y_ticks=[0.0, 0.5, 1.0, 1.5, 2.0],
         x_label="t (s)",
         y_label="x (m)",
-        width_mm=138.0,
-        height_mm=60.0,
+        width_mm=140.0,
+        height_mm=56.0,
         axes_template_locked=True,
         handwritten_markers=True,
         handwritten_curve=True,
@@ -535,24 +545,26 @@ def default_full_lab_plot(seed: int = 42) -> PlotSpec:
 
 @dataclass
 class FullPhysicsLabReportSpec:
-    """Full-page Chinese university physics lab report specification (200+ Chinese chars)."""
+    """Full-page Chinese university physics lab report specification (200+ Chinese chars
+    at legible 6.2–7.2 mm everyday student handwriting height on A4 lined paper).
+    """
 
     title: str = "大学物理实验报告：匀加速直线运动测量"
     title_template_locked: bool = True
     purpose_text: str = (
-        "掌握气垫导轨与光电门测量物体运动规律的实验方法，验证了匀加速直线运动的速度与位移关系，学习实验数据的处理与误差分析方法。"
+        "掌握气垫导轨与光电门测量物体运动规律的实验方法，验证了匀加速直线运动的速度与位移关系，学习实验数据的误差分析。"
     )
     principle_text: str = (
-        "当滑块在倾斜气垫导轨上由静止释放时，空气膜明显减小了滑块与导轨间的摩擦阻力，实验测得的加速度近似保持恒定，满足如下运动学规律："
+        "当滑块在倾斜气垫导轨上由静止释放时，空气膜减小了滑块与导轨间的摩擦阻力，实验测得的加速度恒定，满足如下公式："
     )
     principle_params_prefix: str = "实测环境参数："
     principle_params_math: str = r"\mu = 0.002,\; R = 10.0\,\Omega,\; \pi \approx 3.1416,\; \Delta t = 0.20\text{ s}"
     display_formula: str = r"a = \frac{2\Delta x}{\Delta t^2},\quad v_t = \sqrt{v_0^2 + 2a\Delta x}"
     procedure_text: str = (
-        "首先调节气垫导轨至水平状态，再垫高一端形成稳定倾角；随后开启气源并多次释放滑块，依次记录了五个位置的光电门遮光时间与位移测量值，重复测量取平均值以减小随机误差。"
+        "调节气垫导轨水平后垫高一端形成倾角，开启气源多次释放滑块，记录了五个位置的遮光时间与位移测量值，重复测量取平均。"
     )
     analysis_text: str = (
-        "实验测得的位移与时间平方呈现良好的线性关系，计算得到了加速度均值并与理论值吻合。误差主要来源于光电门触发延迟、气垫导轨微小倾角变化以及读数估读偏差。"
+        "实验测得的位移与时间平方呈良好线性关系，计算得到了加速度均值与理论值吻合。误差主要源于光电门延迟与导轨倾角偏差。"
     )
     table: TableSpec = field(default_factory=default_full_lab_table)
     plot: PlotSpec = field(default_factory=default_full_lab_plot)
@@ -560,16 +572,16 @@ class FullPhysicsLabReportSpec:
         default_factory=lambda: PageSpec(
             width_mm=210.0,
             height_mm=297.0,
-            margin_left_mm=16.0,
-            margin_right_mm=16.0,
-            margin_top_mm=12.0,
-            margin_bottom_mm=11.0,
-            line_height_mm=6.2,
+            margin_left_mm=14.0,
+            margin_right_mm=14.0,
+            margin_top_mm=11.0,
+            margin_bottom_mm=10.0,
+            line_height_mm=8.4,
             paragraph_gap_mm=2.0,
-            cjk_advance_mm=4.2,
-            ascii_advance_mm=2.45,
-            space_advance_mm=1.6,
-            glyph_height_mm=4.2,
+            cjk_advance_mm=6.2,
+            ascii_advance_mm=3.4,
+            space_advance_mm=2.0,
+            glyph_height_mm=6.5,
         )
     )
     draw_underlines: bool = True
@@ -610,13 +622,13 @@ def _emit_ruled_section(
         y0_mm=y0,
         max_width_mm=content_w,
         spec=page_spec,
-        font_scale=0.92,
+        font_scale=0.64,
         handwritten=False,
         template_locked=True,
         preserve_numeric=False,
         role="section_heading",
     )
-    body_y0 = h_lines[-1].box_xyxy_mm[3] + 0.8
+    body_y0 = h_lines[-1].box_xyxy_mm[3] + 0.6
     builder.set_box(h_region, [x0, y0, x0 + content_w, h_lines[-1].box_xyxy_mm[3]])
 
     b_region = builder.add_node(
@@ -748,7 +760,7 @@ def compile_full_physics_lab_report(
         y0_mm=cursor_y,
         max_width_mm=content_w,
         spec=page_spec,
-        font_scale=1.25,
+        font_scale=0.88,
         handwritten=not spec.title_template_locked,
         template_locked=spec.title_template_locked,
         preserve_numeric=False,
@@ -756,7 +768,7 @@ def compile_full_physics_lab_report(
     )
     title_end = title_lines[-1].box_xyxy_mm[3]
     builder.set_box(title_region, [x0, cursor_y, x0 + content_w, title_end])
-    cursor_y = title_end + 2.5
+    cursor_y = title_end + 1.8
 
     all_prose_glyphs: list[int] = []
 
@@ -790,7 +802,7 @@ def compile_full_physics_lab_report(
     )
     all_prose_glyphs.extend(g2)
 
-    # Inline math with Greek letters Δ, π, μ, Ω
+    # Inline math with Greek letters Δ, π, μ, Ω (strictly clamped within [x0, x0 + content_w])
     params_region = builder.add_node(
         NodeType.REGION,
         [x0, cursor_y, x0 + content_w, cursor_y + 8.0],
@@ -806,6 +818,7 @@ def compile_full_physics_lab_report(
         x0 + 1.5,
         cursor_y,
         page_spec,
+        max_x1_mm=x0 + content_w - 1.5,
     )
     all_prose_glyphs.extend(g_params)
     builder.set_box(params_region, [x0, cursor_y, x0 + content_w, next_y])
@@ -825,10 +838,11 @@ def compile_full_physics_lab_report(
         spec.display_formula,
         x0_mm=x0,
         y0_mm=cursor_y,
-        font_size_mm=5.4,
+        font_size_mm=6.2,
         display=True,
         handwritten=True,
         center_width_mm=content_w,
+        max_width_mm=content_w - 2.0,
     )
     builder.set_box(formula_region, [x0, cursor_y, x0 + content_w, f_res.box_xyxy_mm[3]])
     cursor_y = f_res.box_xyxy_mm[3] + page_spec.paragraph_gap_mm
@@ -865,13 +879,13 @@ def compile_full_physics_lab_report(
         y0_mm=cursor_y,
         max_width_mm=content_w,
         spec=page_spec,
-        font_scale=0.92,
+        font_scale=0.64,
         handwritten=False,
         template_locked=True,
         preserve_numeric=False,
         role="section_heading",
     )
-    cursor_y = th_lines[-1].box_xyxy_mm[3] + 1.2
+    cursor_y = th_lines[-1].box_xyxy_mm[3] + 0.8
     builder.set_box(t_heading, [x0, th_lines[0].box_xyxy_mm[1], x0 + content_w, th_lines[-1].box_xyxy_mm[3]])
 
     t_res = compile_table(

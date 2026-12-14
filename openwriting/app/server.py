@@ -56,6 +56,7 @@ def _default_ui_payload() -> dict[str, Any]:
             "baseline_wobble": 0.25,
             "cell_squeeze": 0.20,
             "cross_out_prob": 0.0,
+            "casualness": 1.0,
             "enable_adapt": False,
             "adapt_budget_seconds": 15.0,
             "output_mode": "print",
@@ -159,7 +160,7 @@ def build_studio_html() -> str:
 <body>
 <header>
   <h1>OpenWriting Studio</h1>
-  <span class="tag">Frozen Contract v1.0 · MotorField / MotorFlow / MotorCode · R1/R2 Physics</span>
+  <span class="tag">Frozen Contract v1.0 · MotorField / MotorHybrid / MotorFlow / MotorCode · R1/R2 Physics</span>
 </header>
 <div class="layout">
   <div class="card">
@@ -207,9 +208,10 @@ def build_studio_html() -> str:
       <div>
         <label>Route</label>
         <select id="route">
-          <option value="motorfield">MotorField (C)</option>
-          <option value="motorflow">MotorFlow (A)</option>
-          <option value="motorcode">MotorCode (B)</option>
+          <option value="motorfield">MotorField (Route C)</option>
+          <option value="motorhybrid">MotorHybrid (Route C+A)</option>
+          <option value="motorflow">MotorFlow (Route A)</option>
+          <option value="motorcode">MotorCode (Route B)</option>
         </select>
       </div>
       <div>
@@ -239,6 +241,13 @@ def build_studio_html() -> str:
         <label>Cross-out Prob</label>
         <input id="crossOut" type="number" min="0" max="0.5" step="0.05" value="0.0" />
       </div>
+    </div>
+    <div>
+      <label style="display:flex; justify-content:space-between; align-items:center;">
+        <span>Human Casualness (MotorField / MotorHybrid)</span>
+        <span id="casualnessVal" style="font-variant-numeric:tabular-nums; color:var(--accent);">1.00</span>
+      </label>
+      <input id="casualness" type="range" min="0" max="1.8" step="0.05" value="1.0" style="width:100%;" oninput="document.getElementById('casualnessVal').textContent = parseFloat(this.value).toFixed(2)" />
     </div>
     <div class="row3">
       <div>
@@ -287,6 +296,8 @@ const BOOTSTRAP = {presets_json};
   document.getElementById('route').value = d.route;
   document.getElementById('penType').value = d.pen_type;
   document.getElementById('inkColor').value = d.ink_color;
+  document.getElementById('casualness').value = d.casualness;
+  document.getElementById('casualnessVal').textContent = Number(d.casualness).toFixed(2);
 }})();
 
 function fileToBase64(file) {{
@@ -327,6 +338,7 @@ async function runGenerate() {{
       baseline_wobble: parseFloat(document.getElementById('wobble').value),
       cell_squeeze: parseFloat(document.getElementById('squeeze').value),
       cross_out_prob: parseFloat(document.getElementById('crossOut').value),
+      casualness: parseFloat(document.getElementById('casualness').value),
       enable_adapt: document.getElementById('enableAdapt').checked,
       adapt_budget_seconds: parseFloat(document.getElementById('adaptBudget').value),
       output_mode: document.getElementById('outputMode').value,
@@ -397,8 +409,12 @@ def _parse_json_request(body: dict[str, Any]) -> GenerationRequest:
         baseline_wobble=float(body.get("baseline_wobble", 0.25)),
         cell_squeeze=float(body.get("cell_squeeze", 0.20)),
         cross_out_prob=float(body.get("cross_out_prob", 0.0)),
+        casualness=float(body.get("casualness", 1.0)),
         enable_adapt=bool(body.get("enable_adapt", False)),
         adapt_budget_seconds=float(body.get("adapt_budget_seconds", 15.0)),
+        ode_steps=int(body.get("ode_steps", 4)),
+        residual_scale=float(body.get("residual_scale", 1.0)),
+        cfg_scale=float(body.get("cfg_scale", 1.5)),
         output_mode=str(body.get("output_mode", "print")),
         dpi=int(body.get("dpi", 150)),
         seed=int(body.get("seed", 42)),
@@ -530,6 +546,7 @@ def launch_gradio_if_available(
         baseline_wobble: float,
         cell_squeeze: float,
         cross_out_prob: float,
+        casualness: float,
         enable_adapt: bool,
         adapt_budget: float,
         output_mode: str,
@@ -552,6 +569,7 @@ def launch_gradio_if_available(
             baseline_wobble=float(baseline_wobble),
             cell_squeeze=float(cell_squeeze),
             cross_out_prob=float(cross_out_prob),
+            casualness=float(casualness),
             enable_adapt=bool(enable_adapt),
             adapt_budget_seconds=float(adapt_budget),
             output_mode=output_mode,
@@ -584,6 +602,7 @@ def launch_gradio_if_available(
             gr.Slider(0.0, 1.0, value=0.25, label="Baseline Wobble"),
             gr.Slider(0.0, 1.0, value=0.20, label="Cell Squeeze"),
             gr.Slider(0.0, 0.5, value=0.0, label="Cross-out Probability"),
+            gr.Slider(0.0, 1.8, value=1.0, step=0.05, label="Human Casualness"),
             gr.Checkbox(value=False, label="Enable 15s Latent TTA"),
             gr.Number(value=15.0, label="Adaptation Budget (s)"),
             gr.Dropdown(list(VALID_MODES), value="print", label="Output Mode"),

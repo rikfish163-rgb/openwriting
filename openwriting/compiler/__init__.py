@@ -6,9 +6,12 @@ from openwriting.compiler.layout import (
     LineLayoutResult,
     PageSpec,
     add_correction_annotation,
+    compute_glyph_box_mm,
     estimate_char_advance_mm,
+    find_cjk_font_path,
     is_cjk_char,
     layout_text_line,
+    load_cjk_font,
 )
 from openwriting.compiler.math_compiler import (
     MathBox,
@@ -64,11 +67,14 @@ from openwriting.compiler.table_compiler import (
 )
 
 __all__ = [
-    # Layout
+    # Layout & fonts
     "PageSpec",
     "LineLayoutResult",
+    "find_cjk_font_path",
+    "load_cjk_font",
     "is_cjk_char",
     "estimate_char_advance_mm",
+    "compute_glyph_box_mm",
     "layout_text_line",
     "add_correction_annotation",
     # Math

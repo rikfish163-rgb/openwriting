@@ -1106,3 +1106,243 @@ def test_u4_drop_segment_training_only_and_clutter_counterfactuals() -> None:
     assert torch.isfinite(ref_gpu.rgb).all() and torch.isfinite(ref_gpu.handwriting).all()
 
 
+def test_bf16_nll_kl_and_motor_dictionary_no_catastrophic_cancellation() -> None:
+    """Regression test for BF16 catastrophic cancellation in predictive NLL, TTA NLL, and KL."""
+    import importlib.util
+    import math
+    import sys
+
+    from openwriting.enrollment.adapt import _expected_evidence_nll
+    from openwriting.enrollment.motor_dictionary import gaussian_kl_divergence
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "train_enrollment_colab.py"
+    spec = importlib.util.spec_from_file_location("train_enrollment_colab_bf16", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["train_enrollment_colab_bf16"] = mod
+    spec.loader.exec_module(mod)
+
+    device = torch.device("cuda" if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else "cpu")
+    b, m = 4, 32
+
+    # Stress-test large identical mean magnitudes (|mu| = |y| = 50.0) & sharp logvar (-6.0)
+    # under BF16 autocast: algebraic t1 + t2 + t3 would suffer massive negative cancellation!
+    mu = torch.full((b, 96, 32), 50.0, device=device, dtype=torch.float32, requires_grad=True)
+    lv = torch.full((b, 96, 32), -6.0, device=device, dtype=torch.float32, requires_grad=True)
+    y = torch.full((b, m, 32), 50.0, device=device, dtype=torch.float32, requires_grad=True)
+    obs_lv = torch.full((b, m, 32), -6.0, device=device, dtype=torch.float32, requires_grad=True)
+    fam_p = torch.full((b, m, 96), 1.0 / 96.0, device=device, dtype=torch.float32)
+    rel = torch.ones((b, m), device=device, dtype=torch.float32)
+    val = torch.ones((b, m), device=device, dtype=torch.bool)
+    pid = torch.arange(m, device=device, dtype=torch.int32).unsqueeze(0).expand(b, -1)
+
+    w_post = WriterPosterior(
+        global_mean=torch.zeros(b, 256, device=device),
+        global_logvar=torch.zeros(b, 256, device=device),
+        gesture_mean=mu,
+        gesture_logvar=lv,
+        gesture_evidence=torch.ones(b, 96, device=device),
+        rhythm=torch.zeros(b, 32, device=device),
+        constraint_style=torch.zeros(b, 32, device=device),
+        quality=torch.ones(b, 1, device=device),
+    )
+    ev = GestureEvidence(
+        family_prob=fam_p,
+        mean=y,
+        logvar=obs_lv,
+        reliability=rel,
+        patch_id=pid,
+        valid=val,
+    )
+
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
+        nll = mod.compute_gesture_predictive_nll(w_post, ev)
+        tta_nll = _expected_evidence_nll(w_post, ev)
+        kl = gaussian_kl_divergence(mu, lv, mu.detach(), lv.detach(), reduce_dims=(-2, -1))
+        dict_mod = MotorDictionary().to(device)
+        post_md = dict_mod(ev)
+        gid = mod.compute_gesture_dictionary_contrastive_loss(w_post, w_post)
+
+    # Exact mathematical lower bound for post_lv=-4, obs_lv=-3 (diff_sq == 0 here!).
+    expected_lower = 0.5 * math.log(max(0.05, math.exp(-4.0) + math.exp(-3.0)))
+    assert nll.dtype == torch.float32
+    assert torch.isfinite(nll)
+    assert abs(float(nll.item()) - expected_lower) < 1e-4, f"Expected {expected_lower}, got {nll.item()}"
+    assert tta_nll.dtype == torch.float32 and float(tta_nll.item()) >= 0.0
+    assert kl.dtype == torch.float32 and float(kl.min().item()) >= 0.0 and float(kl.max().item()) < 1e-4
+    assert post_md.gesture_mean.dtype == torch.float32
+    assert torch.isfinite(post_md.gesture_mean).all() and torch.isfinite(post_md.gesture_logvar).all()
+    assert torch.isfinite(gid) and float(gid.item()) >= 0.0
+
+    # Gradients must be finite and non-exploding.
+    (nll + tta_nll + gid).backward()
+    assert mu.grad is not None and torch.isfinite(mu.grad).all()
+    assert lv.grad is not None and torch.isfinite(lv.grad).all()
+    assert y.grad is not None and torch.isfinite(y.grad).all()
+
+
+# ---------------------------------------------------------------------------
+# 9. Phase 2: Real-Photo Radical Merging, Border Rejection & Biometric Fusion
+# ---------------------------------------------------------------------------
+
+
+def test_phase2_chinese_radical_merging_and_border_shadow_rejection() -> None:
+    """Verify border desk shadows don't hijack deskew and split Chinese radicals merge whole."""
+    w, h = 760, 420
+    # Softly shaded white A4 paper with dark desk strips on top & left frame edges.
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    paper = 0.86 - 0.14 * np.exp(-(((xx / w - 0.65) ** 2 + (yy / h - 0.78) ** 2) / 0.18))
+    img = np.stack([paper, paper * 0.99, paper * 0.97], axis=-1)
+    img[:10, :, :] = 0.32  # dark desk edge along top
+    img[:, :14, :] = 0.36  # dark desk edge along left
+
+    pil = Image.fromarray((np.clip(img, 0.0, 1.0) * 255).astype(np.uint8), mode="RGB")
+    draw = ImageDraw.Draw(pil)
+    ink = (30, 32, 36)
+
+    # Draw 2 lines of 8 multi-radical Chinese-like glyphs (left-right + 3-vertical 川 + top-bottom)
+    # plus 2 punctuation marks = 18 total symbols.
+    for row in range(2):
+        y0 = 130 + row * 68
+        for col in range(8):
+            x0 = 150 + col * 56
+            if col % 3 == 0:
+                # Left-right split radical (like 炉 / 烟 / 瀑 / 河): narrow left + right half
+                draw.line([(x0 + 3, y0 + 2), (x0 + 5, y0 + 24)], fill=ink, width=2)
+                draw.line([(x0 + 1, y0 + 10), (x0 + 8, y0 + 10)], fill=ink, width=2)
+                draw.rectangle([x0 + 12, y0 + 3, x0 + 25, y0 + 24], outline=ink, width=2)
+            elif col % 3 == 1:
+                # 3 separate vertical strokes (like 川)
+                draw.line([(x0 + 3, y0 + 3), (x0 + 2, y0 + 24)], fill=ink, width=2)
+                draw.line([(x0 + 10, y0 + 4), (x0 + 10, y0 + 22)], fill=ink, width=2)
+                draw.line([(x0 + 18, y0 + 2), (x0 + 18, y0 + 25)], fill=ink, width=2)
+            else:
+                # Top-bottom stacked components (like 香 / 紫 / 三 / 落)
+                draw.line([(x0 + 2, y0 + 4), (x0 + 24, y0 + 4)], fill=ink, width=2)
+                draw.line([(x0 + 4, y0 + 13), (x0 + 22, y0 + 13)], fill=ink, width=2)
+                draw.line([(x0 + 1, y0 + 23), (x0 + 25, y0 + 23)], fill=ink, width=2)
+        # Standalone small period at end of line
+        draw.ellipse([150 + 8 * 56 + 4, y0 + 19, 150 + 8 * 56 + 11, y0 + 26], outline=ink, width=2)
+
+    pil = pil.rotate(2.0, resample=Image.BILINEAR, fillcolor=(180, 180, 178))
+    arr = np.asarray(pil, dtype=np.uint8)
+
+    rgb = load_image_tensor(arr)
+    _, skew_est = rectify_document(rgb, max_skew_deg=12.0)
+    # Deskew must track the ~2 deg text line tilt, NOT jump to +/-12 deg from the dark border!
+    assert abs(float(skew_est.item())) < 5.0, f"Border hijacked skew estimate: {skew_est.item()}"
+
+    prep = ReferencePreprocessor(segmentation_mode="hybrid")
+    prep.eval()
+    ref = prep(arr)
+    n_valid = int(ref.valid.sum().item())
+    n_lines = int(ref.line_valid.sum().item())
+    assert n_lines == 2, f"Expected exactly 2 lines (zero phantom border lines), got {n_lines}"
+    # 16 multi-radical chars + 2 punctuation = 18 (allow 16..19; splitting radicals would give 30+!)
+    assert 16 <= n_valid <= 19, f"Radicals were split or border leaked: got n_valid={n_valid}"
+    valid_boxes = ref.box_xyxy[0, ref.valid[0]]
+    assert float(valid_boxes[:, 1].min().item()) > 40.0, "Top dark border leaked into extracted boxes!"
+
+
+def test_phase2_biometric_fusion_invariants_and_tta() -> None:
+    """Verify calibrated geometric biometric measurement, material invariance, and TTA report."""
+    from openwriting.enrollment import (
+        BIOMETRIC_SLOT_OFFSET,
+        extract_writer_biometrics,
+    )
+
+    def _make_slanted_batch(slant_deg: float, aspect: float = 1.0, spacing: float = 0.35) -> ReferenceBatch:
+        b, n = 1, 10
+        hw = np.zeros((b, n, 1, PATCH_SIZE, PATCH_SIZE), dtype=np.float32)
+        rgb = np.ones((b, n, 3, PATCH_SIZE, PATCH_SIZE), dtype=np.float32) * 0.94
+        occ = np.zeros((b, n, 1, PATCH_SIZE, PATCH_SIZE), dtype=np.float32)
+        boxes = np.zeros((b, n, 4), dtype=np.float32)
+        lids = np.zeros((b, n), dtype=np.int32)
+        yy, xx = np.mgrid[0:PATCH_SIZE, 0:PATCH_SIZE].astype(np.float32)
+        slope = np.tan(np.deg2rad(slant_deg))
+        for pi in range(n):
+            # Vertical stroke leaning right (+slant_deg) or left (-slant_deg)
+            dist = np.abs((xx - 48.0) + slope * (yy - 48.0))
+            mask = np.exp(-0.5 * (dist / 2.6) ** 2) * ((yy >= 16) & (yy <= 80))
+            hw[0, pi, 0] = mask
+            rgb[0, pi] = 0.94 * (1.0 - mask[None]) + 0.08 * mask[None]
+            bh = 36.0
+            bw = bh * aspect
+            x0 = 40.0 + pi * bw * (1.0 + spacing)
+            y0 = 80.0
+            boxes[0, pi] = [x0, y0, x0 + bw, y0 + bh]
+            lids[0, pi] = 0
+        return ReferenceBatch(
+            rgb=torch.from_numpy(rgb),
+            handwriting=torch.from_numpy(hw),
+            occlusion=torch.from_numpy(occ),
+            valid=torch.ones(b, n, dtype=torch.bool),
+            box_xyxy=torch.from_numpy(boxes),
+            line_id=torch.from_numpy(lids),
+            content_id=torch.full((b, n), -1, dtype=torch.int32),
+            content_conf=torch.zeros(b, n, dtype=torch.float32),
+            skeleton=None,
+            line_features=torch.zeros(b, 1, LINE_FEATURE_DIM, dtype=torch.float32),
+            line_valid=torch.ones(b, 1, dtype=torch.bool),
+        )
+
+    ref_right = _make_slanted_batch(+12.0, aspect=0.80, spacing=0.20)
+    ref_left = _make_slanted_batch(-12.0, aspect=1.25, spacing=0.65)
+    bio_r = extract_writer_biometrics(ref_right)
+    bio_l = extract_writer_biometrics(ref_left)
+
+    assert float(bio_r.slant_deg.item()) > 8.0, f"Expected positive right slant, got {bio_r.slant_deg.item()}"
+    assert float(bio_l.slant_deg.item()) < -8.0, f"Expected negative left slant, got {bio_l.slant_deg.item()}"
+    assert abs(float(bio_r.aspect_ratio.item()) - 0.80) < 0.05
+    assert abs(float(bio_l.aspect_ratio.item()) - 1.25) < 0.05
+    assert abs(float(bio_r.spacing_ratio.item()) - 0.20) < 0.05
+    assert abs(float(bio_l.spacing_ratio.item()) - 0.65) < 0.05
+    assert 0.015 <= float(bio_r.stroke_width_ratio.item()) <= 0.25
+    assert float(bio_r.neatness_index.item()) > 0.7
+
+    # Material invariance: drastically altering RGB MUST NOT touch WriterPosterior or biometrics!
+    ref_recolored = ReferenceBatch(
+        rgb=(1.0 - ref_right.rgb).clamp(0.0, 1.0),
+        handwriting=ref_right.handwriting,
+        occlusion=ref_right.occlusion,
+        valid=ref_right.valid,
+        box_xyxy=ref_right.box_xyxy,
+        line_id=ref_right.line_id,
+        content_id=ref_right.content_id,
+        content_conf=ref_right.content_conf,
+        skeleton=ref_right.skeleton,
+        line_features=ref_right.line_features,
+        line_valid=ref_right.line_valid,
+    )
+    pipe = EnrollmentPipeline(preset="tiny")
+    pipe.eval()
+    with torch.no_grad():
+        w1, m1 = pipe.encode(ref_right, seed=42)
+        w2, m2 = pipe.encode(ref_recolored, seed=42)
+    assert w1.equals(w2, atol=0.0)
+    assert "biometrics" in w1.metadata and w1.metadata["biometrics"] == w2.metadata["biometrics"]
+    assert "biometrics" in m1.metadata and "ink_chromaticity" in m1.metadata["biometrics"]
+    assert not torch.allclose(m1.ink_rgb_linear, m2.ink_rgb_linear, atol=1e-2)
+    # Biometric tail slots [:, 24:32] differ cleanly between right-slanted narrow vs left-slanted wide!
+    with torch.no_grad():
+        w_left, _ = pipe.encode(ref_left, seed=42)
+    assert float(w1.rhythm[0, BIOMETRIC_SLOT_OFFSET].item()) > 0.4
+    assert float(w_left.rhythm[0, BIOMETRIC_SLOT_OFFSET].item()) < -0.4
+
+    # Real-photo TTA upgrade preserves biometrics and populates before/after loss diagnostics.
+    w_ad, rep, _ = pipe.adapt(
+        ref_right,
+        w1,
+        budget_seconds=3.0,
+        config=AdaptationConfig(budget_seconds=3.0, max_steps=16, eval_every=4, verbose=False),
+        return_details=True,
+    )
+    assert isinstance(w_ad, WriterPosterior)
+    assert "biometrics" in w_ad.metadata
+    assert rep.initial_train_loss is not None and rep.final_train_loss is not None
+    assert rep.val_loss_delta is not None
+    assert validate_writer_posterior(w_ad).passed
+
+
+
+

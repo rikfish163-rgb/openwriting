@@ -429,13 +429,14 @@ def test_wave3_u5_margin_warmup_supcon_gpu_aug_and_delta_car(tmp_path: Path) -> 
     dc_none = eval_mod.compute_delta_car(route_cer=None, human_cer=0.08)
     assert dc_none["route_car"] is None and dc_none["delta_car"] is None
 
-    # FakeOCR test for evaluate_real_human_ocr_ceiling on paired png+txt directory
+    # FakeOCR test for evaluate_real_human_ocr_ceiling on NESTED subdirectory (matches data/*.parquet layout!)
     from PIL import Image
 
     ref_dir = tmp_path / "real_lines"
-    ref_dir.mkdir()
-    Image.new("RGB", (64, 24), (245, 245, 245)).save(ref_dir / "line_01.png")
-    (ref_dir / "line_01.txt").write_text("物理实验报告", encoding="utf-8")
+    nested_dir = ref_dir / "data"
+    nested_dir.mkdir(parents=True)
+    Image.new("RGB", (64, 24), (245, 245, 245)).save(nested_dir / "line_01.png")
+    (nested_dir / "line_01.txt").write_text("物理实验报告", encoding="utf-8")
 
     class _MockOCR:
         available = True
@@ -449,3 +450,49 @@ def test_wave3_u5_margin_warmup_supcon_gpu_aug_and_delta_car(tmp_path: Path) -> 
     assert ceil_res["num_lines"] == 1
     assert abs(ceil_res["real_human_cer"] - (1.0 / 6.0)) < 1e-5
     assert abs(ceil_res["real_human_car"] - (5.0 / 6.0)) < 1e-5
+
+    # Also test recursive Parquet discovery under data/test-00000.parquet if pyarrow is installed
+    try:
+        import io as _io
+        import pyarrow as pa  # type: ignore
+        import pyarrow.parquet as pq  # type: ignore
+
+        pq_dir = tmp_path / "hwdb2_pq"
+        (pq_dir / "data").mkdir(parents=True)
+        buf = _io.BytesIO()
+        Image.new("RGB", (96, 28), (250, 250, 250)).save(buf, format="PNG")
+        tbl = pa.table({"image": [{"bytes": buf.getvalue()}], "text": ["物理实验报告"]})
+        pq.write_table(tbl, pq_dir / "data" / "test-00000-of-00001.parquet")
+        pq_res = eval_mod.evaluate_real_human_ocr_ceiling(_MockOCR(), pq_dir, max_lines=8)
+        assert pq_res["status"] == "ok"
+        assert pq_res["provenance"] == "real_casia_hwdb2_parquet"
+        assert pq_res["num_lines"] == 1
+        assert abs(pq_res["real_human_car"] - (5.0 / 6.0)) < 1e-5
+    except ImportError:
+        pass
+
+    # 5. Per-line 300 DPI tight-crop OCR evaluator on DocumentGraph + MotorIR + CJK font discovery
+    from openwriting.compiler import compile_physics_lab_report
+
+    g_line = compile_physics_lab_report()
+    ir_line = make_sample_motor_ir(g_line, seed=42)
+    mat_line = make_sample_material_posterior(batch_size=1, as_torch=True, seed=42)
+
+    class _EchoLineOCR:
+        available = True
+        backend_name = "mock_echo"
+        seen_shapes: list[tuple[int, ...]] = []
+
+        def recognize_text(self, image_uint8: np.ndarray) -> str:
+            self.seen_shapes.append(tuple(image_uint8.shape))
+            return "测量距离"
+
+    echo = _EchoLineOCR()
+    crop_res = eval_mod.evaluate_cropped_line_ocr(
+        echo, g_line, ir_line, mat_line, line_dpi=150, seed=42, device="cpu", max_lines=4
+    )
+    assert crop_res["status"] == "ok" and crop_res["num_lines"] >= 1
+    assert crop_res["cer"] is not None and crop_res["car"] is not None
+    assert len(echo.seen_shapes) == crop_res["num_lines"]
+    # Verify CJK font discovery returns a valid font (no crash, real font file on Linux)
+    assert eval_mod._load_font(16) is not None

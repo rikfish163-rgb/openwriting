@@ -828,3 +828,73 @@ def test_cli_scripts_smoke() -> None:
     )
     vs_data = json.loads(p_vs.stdout)
     assert vs_data["passed"] is True
+
+
+def test_human_vs_ai_data_builder_and_leakage_guard(tmp_path: Path) -> None:
+    """Verify font tofu check, blank/lined/grid AI page -> (96, 512) slicing, and zero-overlap manifest."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "build_human_vs_ai_data",
+        REPO_ROOT / "scripts/datasets/build_human_vs_ai_data.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. Invalid font rejected cleanly
+    bad_font = tmp_path / "fake.ttf"
+    bad_font.write_bytes(b"not a real ttf font")
+    assert mod.verify_cjk_font(bad_font) is False
+
+    # 2. Blank, lined, and grid pages slice into clean (96, 512) [0, 1] strips
+    for style, seed in (("blank", 11), ("lined", 12), ("grid", 13)):
+        page = tmp_path / f"page_{style}.png"
+        mod._make_synthetic_ai_page(page, paper_style=style, seed=seed)
+        from PIL import Image
+
+        with Image.open(page) as im:
+            strips = mod.slice_page_to_line_strips(im, max_windows_per_line=4)
+        assert len(strips) >= 6, f"Expected >=6 strips on {style} page, got {len(strips)}"
+        for st in strips:
+            assert st.shape == (96, 512)
+            assert st.dtype == np.float32
+            assert float(st.min()) >= 0.0 and float(st.max()) <= 1.0
+            assert float(st.mean()) > 0.008
+
+    # 3. Leakage guard catches model or page overlap between train_ai and eval_ai
+    tr_rec = [{"page_sha256": "aaa", "source_model": "nano2"}]
+    ev_rec_ok = [{"page_sha256": "bbb", "source_model": "nano3"}]
+    audit = mod.audit_ai_split_disjointness(tr_rec, ev_rec_ok)
+    assert audit["passed"] is True
+
+    with pytest.raises(ValueError, match="Leakage detected"):
+        mod.audit_ai_split_disjointness(tr_rec, [{"page_sha256": "aaa", "source_model": "nano3"}])
+    with pytest.raises(ValueError, match="Leakage detected"):
+        mod.audit_ai_split_disjointness(tr_rec, [{"page_sha256": "ccc", "source_model": "nano2"}])
+
+    # 4. CLI --smoke end-to-end check
+    raw_dir = tmp_path / "smoke_raw"
+    out_dir = tmp_path / "smoke_out"
+    p_smoke = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/datasets/build_human_vs_ai_data.py"),
+            "--smoke",
+            "--raw-dir",
+            str(raw_dir),
+            "--output-dir",
+            str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    smoke_summary = json.loads(p_smoke.stdout)
+    assert smoke_summary["smoke"] is True
+    assert smoke_summary["disjoint_passed"] is True
+    assert smoke_summary["train_ai_strips"] >= 12
+    assert smoke_summary["eval_ai_strips"] >= 6
+    assert (out_dir / "train_ai_strips.npz").exists()
+    assert (out_dir / "eval_ai_strips.npz").exists()
+    assert (out_dir / "human_vs_ai_manifest.json").exists()

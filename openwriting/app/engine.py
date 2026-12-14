@@ -35,6 +35,7 @@ from openwriting.compiler import (
     compile_physics_lab_report,
     default_full_lab_plot,
     default_full_lab_table,
+    load_cjk_font,
 )
 from openwriting.contracts import (
     HAS_TORCH,
@@ -51,7 +52,7 @@ from openwriting.contracts import (
     validate,
 )
 
-VALID_ROUTES: tuple[str, ...] = ("motorfield", "motorflow", "motorcode")
+VALID_ROUTES: tuple[str, ...] = ("motorfield", "motorhybrid", "motorflow", "motorcode")
 VALID_PENS: tuple[str, ...] = ("gel", "ballpoint", "fountain", "pencil")
 VALID_MODES: tuple[str, ...] = ("print", "photo")
 VALID_TEMPLATES: tuple[str, ...] = ("full_lab_report", "vertical_slice", "custom")
@@ -236,20 +237,7 @@ def build_sample_reference_photo(seed: int = 42, num_chars: int = 24) -> np.ndar
 
 
 def _load_cjk_or_default_font(size_px: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
-    candidates = [
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ]
-    for path in candidates:
-        if Path(path).exists():
-            try:
-                return ImageFont.truetype(path, size=size_px)
-            except Exception:
-                continue
-    return ImageFont.load_default()
+    return load_cjk_font(size_px)
 
 
 def render_template_background(graph: DocumentGraph, dpi: int = 150) -> Image.Image:
@@ -355,8 +343,12 @@ class GenerationRequest:
     baseline_wobble: float = 0.25
     cell_squeeze: float = 0.20
     cross_out_prob: float = 0.0
+    casualness: float = 1.0
     enable_adapt: bool = False
     adapt_budget_seconds: float = 15.0
+    ode_steps: int = 4
+    residual_scale: float = 1.0
+    cfg_scale: float = 1.5
     output_mode: str = "print"
     dpi: int = 150
     seed: int = 42
@@ -374,6 +366,8 @@ class GenerationRequest:
             raise ValueError(f"dpi must be in [50, 600], got {self.dpi}")
         if not (0.0 <= float(self.cross_out_prob) <= 1.0):
             raise ValueError(f"cross_out_prob must be in [0, 1], got {self.cross_out_prob}")
+        if not (0.0 <= float(self.casualness) <= 2.0):
+            raise ValueError(f"casualness must be in [0.0, 2.0], got {self.casualness}")
 
 
 @dataclass
@@ -394,6 +388,7 @@ class CheckpointRegistry:
     COMPONENTS: tuple[str, ...] = (
         "enrollment",
         "motorfield",
+        "motorhybrid",
         "motorflow",
         "motorcode",
         "verifier",
@@ -403,22 +398,44 @@ class CheckpointRegistry:
         self,
         checkpoint_dir: str | Path | None = None,
         stroke_bank_path: str | Path | None = None,
+        hybrid_ckpt_path: str | Path | None = None,
     ) -> None:
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
         self.explicit_stroke_bank_path = Path(stroke_bank_path) if stroke_bank_path else None
+        self.explicit_hybrid_ckpt_path = Path(hybrid_ckpt_path) if hybrid_ckpt_path else None
 
     def find_checkpoint(self, component: str) -> Path | None:
+        if component == "motorhybrid" and self.explicit_hybrid_ckpt_path is not None:
+            if self.explicit_hybrid_ckpt_path.is_file():
+                return self.explicit_hybrid_ckpt_path
         if self.checkpoint_dir is None or not self.checkpoint_dir.exists():
             return None
-        candidates = [
-            self.checkpoint_dir / component / f"{component}_best.pt",
-            self.checkpoint_dir / component / "best.pt",
-            self.checkpoint_dir / component / f"{component}_latest.pt",
-            self.checkpoint_dir / component / "latest.pt",
-            self.checkpoint_dir / f"{component}_best.pt",
-            self.checkpoint_dir / f"{component}_latest.pt",
-            self.checkpoint_dir / f"{component}.pt",
-        ]
+        if component == "motorhybrid":
+            candidates = [
+                self.checkpoint_dir / "hybrid" / "hybrid_best.pt",
+                self.checkpoint_dir / "motorhybrid" / "hybrid_best.pt",
+                self.checkpoint_dir / "motorhybrid" / "motorhybrid_best.pt",
+                self.checkpoint_dir / "motorhybrid" / "best.pt",
+                self.checkpoint_dir / "hybrid" / "best.pt",
+                self.checkpoint_dir / "hybrid" / "hybrid_latest.pt",
+                self.checkpoint_dir / "motorhybrid" / "hybrid_latest.pt",
+                self.checkpoint_dir / "motorhybrid" / "latest.pt",
+                self.checkpoint_dir / "hybrid" / "latest.pt",
+                self.checkpoint_dir / "hybrid_best.pt",
+                self.checkpoint_dir / "motorhybrid_best.pt",
+                self.checkpoint_dir / "hybrid_latest.pt",
+                self.checkpoint_dir / "motorhybrid.pt",
+            ]
+        else:
+            candidates = [
+                self.checkpoint_dir / component / f"{component}_best.pt",
+                self.checkpoint_dir / component / "best.pt",
+                self.checkpoint_dir / component / f"{component}_latest.pt",
+                self.checkpoint_dir / component / "latest.pt",
+                self.checkpoint_dir / f"{component}_best.pt",
+                self.checkpoint_dir / f"{component}_latest.pt",
+                self.checkpoint_dir / f"{component}.pt",
+            ]
         for path in candidates:
             if path.is_file():
                 return path
@@ -510,6 +527,92 @@ class CheckpointRegistry:
                 "reason": f"load_error:{type(exc).__name__}:{exc}",
             }
 
+    def load_motorhybrid(self, model: Any) -> dict[str, Any]:
+        """Load Route C+A MotorHybrid weights (full hybrid_best.pt, residual-only + motorfield,
+        or motorfield backbone warm-start fallback).
+        """
+        hybrid_path = self.find_checkpoint("motorhybrid")
+        mf_path = self.find_checkpoint("motorfield")
+
+        if hybrid_path is None and mf_path is None:
+            return {
+                "component": "motorhybrid",
+                "loaded": False,
+                "path": None,
+                "backbone_path": None,
+                "reason": "baseline_fallback",
+            }
+        if not HAS_TORCH:
+            return {
+                "component": "motorhybrid",
+                "loaded": False,
+                "path": str(hybrid_path) if hybrid_path else None,
+                "backbone_path": str(mf_path) if mf_path else None,
+                "reason": "torch_unavailable",
+            }
+        import torch
+
+        try:
+            backbone_loaded_from: str | None = None
+            if mf_path is not None:
+                model.load_motorfield_checkpoint(mf_path, map_location="cpu", strict=False)
+                backbone_loaded_from = str(mf_path)
+
+            if hybrid_path is None:
+                return {
+                    "component": "motorhybrid",
+                    "loaded": True,
+                    "path": None,
+                    "backbone_path": backbone_loaded_from,
+                    "missing_keys": 0,
+                    "unexpected_keys": 0,
+                    "mode": "motorfield_backbone_only",
+                }
+
+            payload = torch.load(hybrid_path, map_location="cpu", weights_only=False)
+            if isinstance(payload, Mapping) and isinstance(payload.get("model_state_dict"), Mapping):
+                incompatible = model.load_state_dict(payload["model_state_dict"], strict=False)
+                return {
+                    "component": "motorhybrid",
+                    "loaded": True,
+                    "path": str(hybrid_path),
+                    "backbone_path": backbone_loaded_from or str(hybrid_path),
+                    "missing_keys": len(incompatible.missing_keys),
+                    "unexpected_keys": len(incompatible.unexpected_keys),
+                    "mode": "full_hybrid",
+                }
+            if isinstance(payload, Mapping) and isinstance(payload.get("residual_flow_state_dict"), Mapping):
+                incompatible = model.residual_flow.load_state_dict(
+                    payload["residual_flow_state_dict"], strict=False
+                )
+                return {
+                    "component": "motorhybrid",
+                    "loaded": True,
+                    "path": str(hybrid_path),
+                    "backbone_path": backbone_loaded_from,
+                    "missing_keys": len(incompatible.missing_keys),
+                    "unexpected_keys": len(incompatible.unexpected_keys),
+                    "mode": "residual_plus_backbone",
+                }
+            incompatible = model.load_state_dict(payload, strict=False)
+            return {
+                "component": "motorhybrid",
+                "loaded": True,
+                "path": str(hybrid_path),
+                "backbone_path": backbone_loaded_from or str(hybrid_path),
+                "missing_keys": len(incompatible.missing_keys),
+                "unexpected_keys": len(incompatible.unexpected_keys),
+                "mode": "raw_state_dict",
+            }
+        except Exception as exc:
+            return {
+                "component": "motorhybrid",
+                "loaded": False,
+                "path": str(hybrid_path) if hybrid_path else None,
+                "backbone_path": str(mf_path) if mf_path else None,
+                "reason": f"load_error:{type(exc).__name__}:{exc}",
+            }
+
 
 class OpenWritingService:
     """Stateful studio service coordinating enrollment, compilation, generation, and rendering."""
@@ -519,12 +622,14 @@ class OpenWritingService:
         *,
         checkpoint_dir: str | Path | None = None,
         stroke_bank_path: str | Path | None = None,
+        hybrid_ckpt_path: str | Path | None = None,
         preset: str = "tiny",
         device: str = "cpu",
     ) -> None:
         self.registry = CheckpointRegistry(
             checkpoint_dir=checkpoint_dir,
             stroke_bank_path=stroke_bank_path,
+            hybrid_ckpt_path=hybrid_ckpt_path,
         )
         self.default_preset = preset
         self.device = device
@@ -635,21 +740,36 @@ class OpenWritingService:
                     MotorFieldConfig.from_preset(preset),
                     stroke_bank=stroke_bank,
                 )
+                self._checkpoint_status[route] = self.registry.load_into(route, model)
+            elif route == "motorhybrid":
+                from openwriting.models.hybrid import MotorHybridConfig, MotorHybridModel
+
+                mf_preset = self.registry.peek_preset("motorfield", preset)
+                hyb_preset = self.registry.peek_preset("motorhybrid", mf_preset)
+                model = MotorHybridModel(
+                    MotorHybridConfig.from_preset(hyb_preset),
+                    stroke_bank=stroke_bank,
+                )
+                sb_path = self.registry.find_stroke_bank()
+                if stroke_bank is None and sb_path is not None:
+                    model.load_stroke_bank(sb_path)
+                self._checkpoint_status[route] = self.registry.load_motorhybrid(model)
             elif route == "motorflow":
                 from openwriting.models.motorflow import MotorFlowConfig, MotorFlowModel
 
                 model = MotorFlowModel(MotorFlowConfig.from_preset(preset))
                 if stroke_bank is not None and hasattr(model, "stroke_bank"):
                     model.stroke_bank = stroke_bank
+                self._checkpoint_status[route] = self.registry.load_into(route, model)
             elif route == "motorcode":
                 from openwriting.models.motorcode import MotorCodeConfig, MotorCodeModel
 
                 model = MotorCodeModel(MotorCodeConfig.from_preset(preset))
                 if stroke_bank is not None and hasattr(model, "executor") and hasattr(model.executor, "stroke_bank"):
                     model.executor.stroke_bank = stroke_bank
+                self._checkpoint_status[route] = self.registry.load_into(route, model)
             else:
                 raise ValueError(f"Unsupported route: {route!r}")
-            self._checkpoint_status[route] = self.registry.load_into(route, model)
             model.to(self.device)
             model.eval()
             self._generators[route] = model
@@ -791,6 +911,15 @@ class OpenWritingService:
         kwargs: dict[str, Any] = {"seed": int(req.seed)}
         if "imperfections" in sig.parameters:
             kwargs["imperfections"] = imperfections
+        if route in ("motorfield", "motorhybrid") and "casualness" in sig.parameters:
+            kwargs["casualness"] = float(req.casualness)
+        if route == "motorhybrid":
+            if "ode_steps" in sig.parameters:
+                kwargs["ode_steps"] = int(req.ode_steps)
+            if "residual_scale" in sig.parameters:
+                kwargs["residual_scale"] = float(req.residual_scale)
+            if "cfg_scale" in sig.parameters:
+                kwargs["cfg_scale"] = float(req.cfg_scale)
         return model.generate(graph, writer, **kwargs)
 
     def generate(self, req: GenerationRequest) -> GenerationResponse:
@@ -893,6 +1022,7 @@ class OpenWritingService:
             "output_mode": req.output_mode,
             "dpi": int(req.dpi),
             "seed": int(req.seed),
+            "casualness": float(req.casualness),
             "adapted": adapted,
             "num_nodes": graph.num_nodes,
             "num_edges": graph.num_edges,
@@ -957,3 +1087,7 @@ def _fallback_cpu_render(
         img.save(pdf_buf, format="PDF", resolution=float(req.dpi))
         pdf_bytes = pdf_buf.getvalue()
     return png_buf.getvalue(), pdf_bytes
+
+
+# Public alias matching architecture naming
+OpenWritingEngine = OpenWritingService

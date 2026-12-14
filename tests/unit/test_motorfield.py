@@ -6,6 +6,7 @@ import ast
 import copy
 import inspect
 import json
+import math
 from pathlib import Path
 import time
 
@@ -712,5 +713,570 @@ def test_u2_boundary_ligature_module_and_full_physics_report() -> None:
         imperfections={"force_canonical": True},
     )
     assert validate(full_graph, ir_e04).passed
+
+
+def test_stroke_bank_punctuation_aspect_and_real_data_sanitization(tmp_path: Path) -> None:
+    """Verify `.` never stretches into `/`, narrow chars preserve aspect, and noisy CASIA/DiffInk/MW are filtered."""
+    from openwriting.data import PotSample, write_pot_file
+    from openwriting.models.shared.stroke_bank import (
+        _extract_diffink_char_strokes,
+        _normalize_raw_strokes_to_prototype,
+    )
+
+    # 1. Direct normalization of a tiny 2x3 diagonal pen tap for `.` must stay tiny near (0.48, 0.86)
+    tiny_dot = [np.array([[100.0, 203.0], [102.0, 200.0]], dtype=np.float32)]
+    dot_proto = _normalize_raw_strokes_to_prototype(tiny_dot, char=".")
+    assert dot_proto is not None
+    dot_pts = dot_proto.bezier.reshape(-1, 2)
+    dot_span = dot_pts.max(axis=0) - dot_pts.min(axis=0)
+    dot_center = dot_pts.mean(axis=0)
+    assert float(dot_span.max()) <= 0.12, f"Decimal point stretched too large: span={dot_span}"
+    assert 0.40 <= float(dot_center[0]) <= 0.56
+    assert 0.78 <= float(dot_center[1]) <= 0.92
+
+    # 2. Narrow char `1` must preserve narrow aspect ratio (never stretched horizontally to fill [0, 1])
+    narrow_one = [np.array([[50.0, 10.0], [52.0, 90.0]], dtype=np.float32)]
+    one_proto = _normalize_raw_strokes_to_prototype(narrow_one, char="1")
+    assert one_proto is not None
+    one_pts = one_proto.bezier.reshape(-1, 2)
+    one_span = one_pts.max(axis=0) - one_pts.min(axis=0)
+    assert float(one_span[0]) < 0.15 and float(one_span[1]) > 0.70
+
+    # 3. DiffInk 5D pen-state & teleport-jump audit must split pen-up jumps & flip +Y up -> +Y down
+    diffink_seq = np.array(
+        [
+            [0.0, 100.0, 1.0, 0.0, 0.0],
+            [10.0, 100.0, 1.0, 0.0, 0.0],
+            [20.0, 100.0, 1.0, 0.0, 0.0],
+            [30.0, 100.0, 1.0, 0.0, 0.0],
+            # Simulated missed pen-up teleport jump from (30, 100) to (10, 10)
+            [10.0, 10.0, 1.0, 0.0, 0.0],
+            [20.0, 10.0, 1.0, 0.0, 0.0],
+            [30.0, 10.0, 1.0, 0.0, 0.0],
+            [40.0, 10.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    extracted = _extract_diffink_char_strokes(diffink_seq)
+    assert len(extracted) == 2, f"Expected teleport jump split into 2 strokes, got {len(extracted)}"
+    # Top y=100 (+Y up) becomes smaller y (-100) than bottom y=10 (-10) in +Y down
+    assert float(extracted[0][:, 1].mean()) < float(extracted[1][:, 1].mean())
+
+    # 4. Poisoned MathWriting punctuation + degenerate 1-stroke CASIA blob for `测` must NEVER corrupt get_variants()
+    mw_dir = tmp_path / "mw_poison"
+    mw_dir.mkdir()
+    (mw_dir / "dot_slash.inkml").write_text(
+        '<ink xmlns="http://www.w3.org/2003/InkML"><annotation type="normalizedLabel">.</annotation>'
+        '<trace id="0">10 90 0.0, 90 10 0.05</trace></ink>',
+        encoding="utf-8",
+    )
+    (mw_dir / "bad_pi.inkml").write_text(
+        '<ink xmlns="http://www.w3.org/2003/InkML"><annotation type="normalizedLabel">\\pi</annotation>'
+        '<trace id="0">10 50 0.0, 90 50 0.05</trace></ink>',
+        encoding="utf-8",
+    )
+    casia_dir = tmp_path / "casia_poison"
+    casia_dir.mkdir()
+    write_pot_file(
+        casia_dir / "w001.pot",
+        [
+            PotSample(tag="测", strokes=[np.array([[10, 10], [90, 90]], dtype=np.float64)], writer_id="casia:w001"),
+            PotSample(tag="。", strokes=[np.array([[10, 10], [10, 90], [90, 90]], dtype=np.float64)], writer_id="casia:w001"),
+        ],
+    )
+    bank = StrokeBank.from_real_datasets(num_variants=4, casia_path=casia_dir, mathwriting_path=mw_dir)
+
+    # All 4 variants of `.` must remain crisp tiny dots near (0.48, 0.86), NEVER `/`
+    for v in bank.get_variants("."):
+        pts = v.bezier.reshape(-1, 2)
+        span = pts.max(axis=0) - pts.min(axis=0)
+        assert float(span.max()) <= 0.14, f"Corrupted `.` variant detected: span={span}"
+        assert float(pts[:, 1].mean()) >= 0.78
+
+    # All 4 variants of `。` must remain small bottom-left circles, NEVER full-box `J`
+    for v in bank.get_variants("。"):
+        pts = v.bezier.reshape(-1, 2)
+        span = pts.max(axis=0) - pts.min(axis=0)
+        assert float(span.max()) <= 0.36, f"Corrupted `。` variant detected: span={span}"
+        assert float(pts[:, 1].mean()) >= 0.68
+
+    # Degenerate 1-stroke `测` must be rejected (canonical `测` has 9 strokes)
+    assert not bank.has_real_variants("测")
+    for v in bank.get_variants("测"):
+        assert int(v.stroke_id.max()) + 1 >= 6
+
+    # Curated `π` variant 0 must have 3 clean strokes (not 1-bar MathWriting stub)
+    assert int(bank.get_variants("π")[0].stroke_id.max()) + 1 == 3
+
+
+def test_topology_preserving_deformation_bounds_continuity_and_ckpt_compat() -> None:
+    """Verify stroke C0 continuity, strict delta_local <= 0.04*glyph_size under saturation, & strict ckpt compat."""
+    model = MotorFieldModel(MotorFieldConfig.from_preset("tiny")).eval()
+    # Saturate deformation heads 50x to stress-test worst-case trained weights
+    state = copy.deepcopy(model.state_dict())
+    reloaded = MotorFieldModel(MotorFieldConfig.from_preset("tiny")).eval()
+    reloaded.load_state_dict(state, strict=True)  # Exact strict checkpoint compatibility!
+
+    with torch.no_grad():
+        for head in (
+            reloaded.deformation_field.t_stroke_head[-1],
+            reloaded.deformation_field.t_comp_head[-1],
+            reloaded.deformation_field.t_glyph_head[-1],
+            reloaded.deformation_field.delta_local_head[-1],
+        ):
+            head.weight.mul_(50.0)
+
+    graph = compile_physics_lab_report()
+    writer = make_sample_writer_posterior(batch_size=1, seed=42)
+
+    with torch.no_grad():
+        out = reloaded.forward_graph(graph, writer, seed=42, include_air_moves=False, project_constraints=True)
+        delta_local = out["delta_local"]  # [S, 4, 2]
+        nid = out["node_id"]
+        sid = out["stroke_id"]
+        bez = out["bezier_mm"]
+
+        # 1. Every glyph segment's per-control-point local displacement must stay strictly <= 0.04 * glyph_size
+        boxes = torch.from_numpy(graph.box_xyxy_mm).to(device=bez.device, dtype=bez.dtype)
+        for s_i in range(bez.shape[0]):
+            node_idx = int(nid[s_i].item())
+            if int(graph.node_type[node_idx]) == int(NodeType.GLYPH):
+                bx = boxes[node_idx]
+                glyph_size = float(min(bx[2] - bx[0], bx[3] - bx[1]).clamp_min(0.6).item())
+                max_disp = float(delta_local[s_i].abs().max().item())
+                assert max_disp <= 0.04 * glyph_size + 1e-5, (
+                    f"Segment {s_i} exceeded 0.04*glyph_size local bound: {max_disp:.4f} > {0.04 * glyph_size:.4f}"
+                )
+
+        # 2. Verify C0 continuity across consecutive segments sharing the same glyph stroke_id
+        checked_joins = 0
+        for s_i in range(bez.shape[0] - 1):
+            if int(sid[s_i].item()) == int(sid[s_i + 1].item()) and int(nid[s_i].item()) == int(nid[s_i + 1].item()):
+                if int(graph.node_type[int(nid[s_i].item())]) == int(NodeType.GLYPH):
+                    gap = float(torch.norm(bez[s_i, 3] - bez[s_i + 1, 0]).item())
+                    assert gap < 0.02, f"Torn stroke detected between segments {s_i} and {s_i + 1}: gap={gap:.4f}mm"
+                    checked_joins += 1
+        assert checked_joins > 10, "Expected multi-segment glyph strokes to verify C0 continuity"
+
+    # 3. Saturated model still passes all 9 Contract v1.0 invariants cleanly
+    ir_sat = reloaded.generate(graph, writer, seed=42)
+    rep_sat = validate(graph, ir_sat)
+    assert rep_sat.passed, f"Saturated MotorField failed invariants: {rep_sat.summary()} {rep_sat.failed_invariants()}"
+
+
+def test_biometric_style_bridge_decoding_and_warmstart_compat() -> None:
+    """Phase 2: Verify BiometricStyleBridge guides slant/aspect/baseline/neatness, preserves bounds, & strict=False warm-start."""
+    import openwriting.models.motorfield.deformation_field as df_mod
+    import openwriting.models.motorfield.model as mf_mod
+
+    # 1. Strict isolation: motorfield modules must NEVER import openwriting.enrollment
+    for mod in (df_mod, mf_mod):
+        tree = ast.parse(inspect.getsource(mod))
+        imported = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.extend(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.append(node.module)
+        assert not any("enrollment" in name for name in imported), (
+            f"{mod.__name__} must never import enrollment internals, found {imported}"
+        )
+
+    model = MotorFieldModel(MotorFieldConfig.from_preset("tiny")).eval()
+    graph = _make_repeated_char_graph("测", count=6)
+    glyph_ids = graph.nodes_of_type(NodeType.GLYPH).tolist()
+
+    base_wp = make_sample_writer_posterior(batch_size=1, seed=42)
+
+    def _with_bio(bio: dict) -> WriterPosterior:
+        return WriterPosterior(
+            global_mean=base_wp.global_mean,
+            global_logvar=base_wp.global_logvar,
+            gesture_mean=base_wp.gesture_mean,
+            gesture_logvar=base_wp.gesture_logvar,
+            gesture_evidence=base_wp.gesture_evidence,
+            rhythm=base_wp.rhythm,
+            constraint_style=base_wp.constraint_style,
+            quality=base_wp.quality,
+            metadata={"biometrics": bio},
+        )
+
+    wp_left_narrow = _with_bio(
+        {
+            "slant_deg": -10.0,
+            "aspect_ratio": 0.80,
+            "spacing_ratio": 0.15,
+            "baseline_slope_deg": -2.5,
+            "neatness_index": 0.95,
+            "evidence_gate": 1.0,
+        }
+    )
+    wp_right_wide = _with_bio(
+        {
+            "slant_deg": 10.0,
+            "aspect_ratio": 1.25,
+            "spacing_ratio": 0.55,
+            "baseline_slope_deg": 2.5,
+            "neatness_index": 0.05,
+            "evidence_gate": 1.0,
+        }
+    )
+
+    ir_a = model.generate(graph, wp_left_narrow, seed=42, imperfections={"force_canonical": True})
+    ir_b = model.generate(graph, wp_right_wide, seed=42, imperfections={"force_canonical": True})
+    assert validate(graph, ir_a).passed
+    assert validate(graph, ir_b).passed
+
+    def _measure_line_stats(ir: MotorIR) -> tuple[float, float, float]:
+        # Measure signed right-leaning slant (-cov(x, y) / var(y) in +Y-down coordinates),
+        # width/height aspect ratio, and downward-right baseline slope (dy/dx).
+        slants, aspects, cy_vals, cx_vals = [], [], [], []
+        for nid in glyph_ids:
+            segs = np.flatnonzero((ir.node_id == nid) & ir.is_contact_mask())
+            pts = ir.bezier_mm[segs].reshape(-1, 2)
+            c = pts - pts.mean(axis=0, keepdims=True)
+            vx = float(np.mean(c[:, 0] ** 2)) + 1e-6
+            vy = float(np.mean(c[:, 1] ** 2)) + 1e-6
+            cov_xy = float(np.mean(c[:, 0] * c[:, 1]))
+            slants.append(-cov_xy / vy)  # + = right-leaning '/' (top shifted +x, bottom shifted -x)
+            aspects.append(math.sqrt(vx / vy))
+            cx_vals.append(float(pts[:, 0].mean()))
+            cy_vals.append(float(pts[:, 1].mean()))
+        slope = float(np.polyfit(cx_vals, cy_vals, 1)[0])
+        return float(np.mean(slants)), float(np.mean(aspects)), slope
+
+    slant_a, ar_a, slope_a = _measure_line_stats(ir_a)
+    slant_b, ar_b, slope_b = _measure_line_stats(ir_b)
+    assert slant_b > slant_a + 0.05, f"Expected right-leaning slant > left-leaning: {slant_a:.4f} vs {slant_b:.4f}"
+    assert ar_b > ar_a + 0.05, f"Expected wide aspect > narrow aspect: {ar_a:.4f} vs {ar_b:.4f}"
+    assert slope_b > slope_a + 0.005, f"Expected downward-right baseline slope > upward: {slope_a:.5f} vs {slope_b:.5f}"
+
+    # 2. Verify stripped-metadata calibrated tensor slots rhythm[:, 24:32] + constraint_style[:, 24:32]
+    # decode identically to metadata biometrics AND neatness steers variant canonical preference!
+    def _with_tensor_slots(
+        slant_deg: float, aspect_ratio: float, spacing_ratio: float, slope_deg: float, neatness: float
+    ) -> WriterPosterior:
+        bio_vec = np.array(
+            [
+                slant_deg / 15.0,
+                math.log(aspect_ratio),
+                (spacing_ratio - 0.30) / 0.30,
+                slope_deg / 10.0,
+                0.05 / 0.15,
+                0.0,
+                2.0 * neatness - 1.0,
+                0.10 / 0.25,
+            ],
+            dtype=np.float32,
+        )
+        r = np.zeros_like(base_wp.to_numpy().rhythm)
+        c = np.zeros_like(base_wp.to_numpy().constraint_style)
+        r[:, 24:32] = bio_vec[None, :]
+        c[:, 24:32] = bio_vec[[2, 1, 6, 3, 4, 7, 0, 5]][None, :]
+        return WriterPosterior(
+            global_mean=base_wp.global_mean,
+            global_logvar=base_wp.global_logvar,
+            gesture_mean=base_wp.gesture_mean,
+            gesture_logvar=base_wp.gesture_logvar,
+            gesture_evidence=base_wp.gesture_evidence,
+            rhythm=torch.from_numpy(r),
+            constraint_style=torch.from_numpy(c),
+            quality=base_wp.quality,
+            metadata={},  # Strictly stripped metadata!
+        )
+
+    wp_slot_left_neat = _with_tensor_slots(-10.0, 0.80, 0.15, -2.5, 0.95)
+    wp_slot_right_loose = _with_tensor_slots(10.0, 1.25, 0.55, 2.5, 0.05)
+    ir_sa = model.generate(graph, wp_slot_left_neat, seed=42, imperfections={"force_canonical": True})
+    ir_sb = model.generate(graph, wp_slot_right_loose, seed=42, imperfections={"force_canonical": True})
+    s_sa, ar_sa, sl_sa = _measure_line_stats(ir_sa)
+    s_sb, ar_sb, sl_sb = _measure_line_stats(ir_sb)
+    assert s_sb > s_sa + 0.05, f"Tensor-slot slant decode failed: {s_sa:.4f} vs {s_sb:.4f}"
+    assert ar_sb > ar_sa + 0.05, f"Tensor-slot aspect decode failed: {ar_sa:.4f} vs {ar_sb:.4f}"
+    assert sl_sb > sl_sa + 0.005, f"Tensor-slot baseline slope decode failed: {sl_sa:.5f} vs {sl_sb:.5f}"
+
+    # Verify neatness biases variant selection toward canonical k=0 across multi-glyph line
+    long_graph = _make_repeated_char_graph("测", count=24)
+    ir_var_neat = model.generate(long_graph, wp_slot_left_neat, seed=123)
+    ir_var_loose = model.generate(long_graph, wp_slot_right_loose, seed=123)
+    canon_neat = sum(1 for k in ir_var_neat.metadata["selected_variants"] if k == 0)
+    canon_loose = sum(1 for k in ir_var_loose.metadata["selected_variants"] if k == 0)
+    assert canon_neat > canon_loose, f"Expected higher canonical count for neat writer: {canon_neat} vs {canon_loose}"
+
+    # 3. Verify neatness reduces local jitter while delta_local stays strictly <= 0.04*glyph_size
+    with torch.no_grad():
+        out_neat = model.forward_graph(graph, wp_left_narrow, seed=42, include_air_moves=False)
+        out_messy = model.forward_graph(graph, wp_right_wide, seed=42, include_air_moves=False)
+    assert float(out_neat["delta_local"].abs().mean()) < float(out_messy["delta_local"].abs().mean())
+
+    # 3. Verify Phase-1 warm-start (strict=False without biometric_bridge / complexity_scale_head keys) works cleanly
+    phase1_state = {
+        k: v
+        for k, v in model.state_dict().items()
+        if "biometric_bridge" not in k and "complexity_scale_head" not in k
+    }
+    warm_model = MotorFieldModel(MotorFieldConfig.from_preset("tiny")).eval()
+    incompat = warm_model.load_state_dict(phase1_state, strict=False)
+    assert len(incompat.unexpected_keys) == 0
+    assert all(("biometric_bridge" in k or "complexity_scale_head" in k) for k in incompat.missing_keys)
+    ir_warm = warm_model.generate(graph, base_wp, seed=42)
+    assert validate(graph, ir_warm).passed
+
+    # 4. Verify BOTH layers of BiometricStyleBridge receive gradients in 1 backward pass
+    model.train()
+    model.zero_grad(set_to_none=True)
+    data = make_synthetic_training_batch(num_samples=1, seed=42)
+    g_tr, w_tr, ir_tr = data[0]
+    loss_dict = model.compute_variant_loss(g_tr, w_tr, ir_tr, seed=42)
+    assert torch.isfinite(loss_dict["l_style"]) and float(loss_dict["l_style"]) >= 0.0
+    loss_dict["loss"].backward()
+    for name, p in model.deformation_field.biometric_bridge.named_parameters():
+        assert p.grad is not None and float(p.grad.abs().sum().item()) > 0.0, (
+            f"BiometricStyleBridge parameter {name} received zero gradient!"
+        )
+
+
+def test_phase2_enrollment_conditioned_joint_forward_and_backward() -> None:
+    """Phase 2: Verify R0/R1 ReferenceBatch -> EnrollmentPipeline.encode() -> MotorField joint grad flow."""
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from openwriting.enrollment.pipeline import EnrollmentPipeline
+    from train_motorfield_colab import ReferenceTileCache, build_reference_batch_from_motor_irs
+
+    model = MotorFieldModel(MotorFieldConfig.from_preset("tiny")).train()
+    pipe = EnrollmentPipeline(preset="tiny", device="cpu")
+    for p in pipe.preprocessor.parameters():
+        p.requires_grad = False
+    for p in pipe.material_estimator.parameters():
+        p.requires_grad = False
+    pipe.reference_encoder.train()
+
+    data = make_synthetic_training_batch(num_samples=2, seed=42)
+    _, _, ref_ir = data[0]
+    target_graph, _, target_ir = data[1]
+
+    cache = ReferenceTileCache(max_entries=32)
+    rb_r0 = build_reference_batch_from_motor_irs([ref_ir], cache=cache, mode="r0", max_patches=8)
+    rb_r1 = build_reference_batch_from_motor_irs([ref_ir], cache=cache, mode="r1", max_patches=4)
+    assert rb_r0 is not None and rb_r1 is not None
+    assert rb_r0.handwriting.shape[-2:] == (96, 96)
+    assert rb_r1.handwriting.shape[-2:] == (96, 96)
+    assert bool(rb_r0.valid.any().item()) and bool(rb_r0.line_valid.any().item())
+
+    # Joint differentiable forward + backward through EnrollmentPipeline.encode() -> MotorField
+    model.zero_grad(set_to_none=True)
+    pipe.zero_grad(set_to_none=True)
+    wp, _ = pipe.encode(rb_r0, seed=None)
+    loss_dict = model.compute_variant_loss(target_graph, wp, target_ir, seed=42)
+    kl = pipe.motor_dictionary.kl_to_prior(wp).mean()
+    total = loss_dict["loss"] + 1e-3 * kl
+    assert torch.isfinite(total)
+    total.backward()
+
+    mf_has_grad = any(
+        p.grad is not None and float(p.grad.abs().sum().item()) > 0.0
+        for p in model.deformation_field.biometric_bridge.parameters()
+    )
+    enr_rhythm_grad = any(
+        p.grad is not None and float(p.grad.abs().sum().item()) > 0.0
+        for p in pipe.reference_encoder.rhythm_head.parameters()
+    )
+    enr_backbone_grad = any(
+        p.grad is not None and float(p.grad.abs().sum().item()) > 0.0
+        for p in pipe.reference_encoder.backbone.parameters()
+    )
+    assert mf_has_grad, "MotorField BiometricStyleBridge must receive gradients in joint training"
+    assert enr_rhythm_grad, "Unfrozen EnrollmentPipeline.reference_encoder.rhythm_head must receive gradients"
+    assert enr_backbone_grad, "Unfrozen EnrollmentPipeline.reference_encoder.backbone must receive gradients"
+
+
+def test_human_casualness_sizing_ar1_wander_dial_and_d_repeat_loss() -> None:
+    """Phase 2 casualness: stroke-count sizing, AR(1) wander, kangjian tilt, casualness dial, & D_repeat loss."""
+    model = MotorFieldModel(MotorFieldConfig.from_preset("tiny")).eval()
+    writer = make_sample_writer_posterior(batch_size=1, seed=42)
+
+    # 1. Stroke-count-aware natural sizing: low-stroke chars (一/二/人/十) vs dense Hanzi (测/量/验/实)
+    b = DocumentGraphBuilder(metadata={"title": "complexity_sizing_test"})
+    page = b.add_node(NodeType.PAGE, [0.0, 0.0, 210.0, 297.0], parent_id=-1)
+    line = b.add_node(NodeType.LINE, [16.0, 30.0, 190.0, 42.0], parent_id=page)
+    seq_chars = ["一", "测", "二", "量", "人", "验", "十", "实", "一", "测", "二", "量"]
+    glyph_ids = []
+    prev = None
+    for i, ch in enumerate(seq_chars):
+        x0 = 18.0 + i * 11.0
+        nid = b.add_node(
+            NodeType.GLYPH,
+            [x0, 31.0, x0 + 8.0, 40.0],
+            parent_id=line,
+            content=ch,
+            constraints=ConstraintFlag.MANDATORY | ConstraintFlag.HANDWRITTEN,
+        )
+        if prev is not None:
+            b.add_edge(prev, nid, EdgeType.NEXT)
+        prev = nid
+        glyph_ids.append(nid)
+    graph = b.build()
+
+    ir_tidy = model.generate(graph, writer, seed=42, casualness=0.0, imperfections={"force_canonical": True})
+    ir_nat = model.generate(graph, writer, seed=42, casualness=1.0, imperfections={"force_canonical": True})
+    ir_loose = model.generate(graph, writer, seed=42, casualness=1.5, imperfections={"force_canonical": True})
+    assert validate(graph, ir_tidy).passed
+    assert validate(graph, ir_nat).passed
+    assert validate(graph, ir_loose).passed
+
+    # Fixed-seed bitwise determinism with casualness dial
+    ir_nat_b = model.generate(graph, writer, seed=42, casualness=1.0, imperfections={"force_canonical": True})
+    assert ir_nat.equals(ir_nat_b)
+
+    def _span_and_base(ir: MotorIR) -> tuple[list[float], list[float], list[float]]:
+        hs, ws, cys = [], [], []
+        for nid in glyph_ids:
+            segs = np.flatnonzero((ir.node_id == nid) & ir.is_contact_mask())
+            pts = ir.bezier_mm[segs].reshape(-1, 2)
+            ws.append(float(pts[:, 0].max() - pts[:, 0].min()))
+            hs.append(float(pts[:, 1].max() - pts[:, 1].min()))
+            cys.append(float(pts[:, 1].mean()))
+        return hs, ws, cys
+
+    hs_tidy, ws_tidy, cy_tidy = _span_and_base(ir_tidy)
+    hs_nat, ws_nat, cy_nat = _span_and_base(ir_nat)
+    hs_loose, ws_loose, cy_loose = _span_and_base(ir_loose)
+
+    # Low-stroke chars (even indices: 一/二/人/十) shrink relative to dense chars (odd indices: 测/量/验/实)
+    # when casualness=1.0 vs tidy casualness=0.0!
+    ratio_tidy = float(np.mean([ws_tidy[i] for i in range(0, 12, 2)])) / float(
+        np.mean([ws_tidy[i] for i in range(1, 12, 2)])
+    )
+    ratio_nat = float(np.mean([ws_nat[i] for i in range(0, 12, 2)])) / float(
+        np.mean([ws_nat[i] for i in range(1, 12, 2)])
+    )
+    assert ratio_nat < ratio_tidy - 0.04, (
+        f"Expected stroke-count sizing to shrink simple vs dense chars: tidy={ratio_tidy:.4f}, nat={ratio_nat:.4f}"
+    )
+
+    # Natural Chinese `扛肩` tilt on horizontal `一` (nid=glyph_ids[0]): right endpoint higher than left (p3_y < p0_y)
+    yi_segs_nat = np.flatnonzero((ir_nat.node_id == glyph_ids[0]) & ir_nat.is_contact_mask())
+    yi_bez_nat = ir_nat.bezier_mm[yi_segs_nat[0]]
+    assert float(yi_bez_nat[3, 1] - yi_bez_nat[0, 1]) < -0.05, (
+        f"Expected upward-right kangjian tilt on '一', got dy={float(yi_bez_nat[3, 1] - yi_bez_nat[0, 1]):.4f}"
+    )
+
+    # AR(1) correlated baseline wander on a uniform 12-char line (no per-char canonical centroid confound)
+    uni_graph = _make_repeated_char_graph("测", count=12)
+    uni_ids = uni_graph.nodes_of_type(NodeType.GLYPH).tolist()
+
+    def _uni_base_y(c_val: float) -> np.ndarray:
+        ir_u = model.generate(uni_graph, writer, seed=42, casualness=c_val, imperfections={"force_canonical": True})
+        assert validate(uni_graph, ir_u).passed
+        return np.array(
+            [
+                float(ir_u.bezier_mm[np.flatnonzero((ir_u.node_id == nid) & ir_u.is_contact_mask())][..., 1].mean())
+                for nid in uni_ids
+            ],
+            dtype=np.float32,
+        )
+
+    u_tidy = _uni_base_y(0.0)
+    u_nat = _uni_base_y(1.0)
+    u_loose = _uni_base_y(1.5)
+    std_tidy = float(np.std(u_tidy))
+    std_nat = float(np.std(u_nat))
+    std_loose = float(np.std(u_loose))
+    assert std_loose > std_nat > std_tidy, (
+        f"Expected monotonic AR(1) baseline wander vs casualness: {std_tidy:.4f} < {std_nat:.4f} < {std_loose:.4f}"
+    )
+
+    # 2. Full 586-node physics lab report at high casualness=1.5 still passes 9/9 invariants & C0/delta_local bounds
+    full_graph = compile_full_physics_lab_report()
+    ir_full = model.generate(full_graph, writer, seed=42, casualness=1.5)
+    rep_full = validate(full_graph, ir_full)
+    assert rep_full.passed, f"Full report at casualness=1.5 failed: {rep_full.summary()} {rep_full.failed_invariants()}"
+    with torch.no_grad():
+        out_hi = model.forward_graph(graph, writer, seed=42, casualness=1.8, include_air_moves=False)
+        for s_i in range(out_hi["bezier_mm"].shape[0]):
+            nid = int(out_hi["node_id"][s_i].item())
+            bx = graph.box_xyxy_mm[nid]
+            gsize = max(min(float(bx[2] - bx[0]), float(bx[3] - bx[1])), 0.6)
+            assert float(out_hi["delta_local"][s_i].abs().max().item()) <= 0.04 * gsize + 1e-5
+
+    # 3. Anti-repetition D_repeat diversity loss (`l_casualness`) + complexity_scale_head gradient check
+    model.train()
+    model.zero_grad(set_to_none=True)
+    data = make_synthetic_training_batch(num_samples=1, seed=42)
+    g_tr, w_tr, ir_tr = data[0]
+    loss_dict = model.compute_variant_loss(g_tr, w_tr, ir_tr, seed=42, lambda_casualness=0.35)
+    assert torch.isfinite(loss_dict["l_casualness"]) and float(loss_dict["l_casualness"]) >= 0.0
+    assert torch.isfinite(loss_dict["d_repeat"]) and float(loss_dict["d_repeat"]) > 0.0
+    loss_dict["loss"].backward()
+    has_comp_grad = any(
+        p.grad is not None and float(p.grad.abs().sum().item()) > 0.0
+        for p in model.deformation_field.complexity_scale_head.parameters()
+    )
+    assert has_comp_grad, "complexity_scale_head must receive non-zero gradients during training"
+
+
+def test_human_critic_r0_strip_differentiable_backward(tmp_path: Path) -> None:
+    """Phase 2: Verify zero verification imports in motorfield + differentiable R0 strip -> HumanVsAICritic backward."""
+    import sys
+    import openwriting.models.motorfield.deformation_field as df_mod
+    import openwriting.models.motorfield.model as mf_mod
+
+    # 1. Strict isolation: openwriting/models/motorfield/ must NEVER import openwriting.verification
+    for mod in (df_mod, mf_mod):
+        tree = ast.parse(inspect.getsource(mod))
+        imported = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.extend(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.append(node.module)
+        assert not any("verification" in name for name in imported), (
+            f"{mod.__name__} must never import verification internals, found {imported}"
+        )
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from openwriting.verification.human_critic import HumanVsAICritic, LINE_STRIP_H, LINE_STRIP_W
+    from train_motorfield_colab import _load_optional_human_critic, render_pred_line_strip_r0
+
+    ckpt_path = tmp_path / "human_critic_smoke.pt"
+    HumanVsAICritic(preset="smoke").save_checkpoint(ckpt_path)
+    critic = _load_optional_human_critic(str(ckpt_path), device=torch.device("cpu"))
+    assert critic is not None
+
+    model = MotorFieldModel(MotorFieldConfig.from_preset("tiny")).train()
+    data = make_synthetic_training_batch(num_samples=1, seed=42)
+    g_tr, w_tr, ir_tr = data[0]
+
+    model.zero_grad(set_to_none=True)
+    loss_dict = model.compute_variant_loss(
+        g_tr, w_tr, ir_tr, seed=42, lambda_casualness=0.35, return_pred_geometry=True
+    )
+    pg = loss_dict["_pred_geometry"]
+    assert pg is not None
+    strip = render_pred_line_strip_r0(pg["bezier_mm"], pg["pressure"], pg["operation"])
+    assert strip is not None and tuple(strip.shape) == (1, 1, LINE_STRIP_H, LINE_STRIP_W)
+    assert strip.requires_grad
+
+    l_human, h_metrics = critic.authenticity_loss(strip)
+    p_hum = float(h_metrics.get("p_human", h_metrics.get("prob_human", -1.0)))
+    assert torch.isfinite(l_human) and 0.0 <= p_hum <= 1.0
+    (0.80 * l_human).backward()
+
+    # Gradients must flow from HumanVsAICritic through Tier-R0 into MotorField, while critic stays frozen!
+    mf_grad = sum(
+        float(p.grad.abs().sum().item())
+        for p in model.deformation_field.parameters()
+        if p.grad is not None
+    )
+    assert mf_grad > 0.0, "HumanVsAICritic -> Tier-R0 must deliver non-zero gradients into MotorField!"
+    assert all(p.grad is None for p in critic.parameters()), "HumanVsAICritic must remain frozen during generator step"
+
+
+
 
 

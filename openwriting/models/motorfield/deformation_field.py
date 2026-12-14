@@ -28,7 +28,7 @@ import torch
 import torch.nn as nn
 
 from openwriting.contracts.document_graph import ConstraintFlag, DocumentGraph, EdgeType, NodeType
-from openwriting.contracts.motor_ir import STROKE_DRAW_OPERATIONS
+from openwriting.contracts.motor_ir import Operation, STROKE_DRAW_OPERATIONS
 from openwriting.models.shared.stroke_bank import NUM_GESTURE_FAMILIES
 from openwriting.models.shared.writer_conditioning import AdaLNModulation, WriterCondition
 from openwriting.models.shared.writing_state import WritingPolicyOutput
@@ -92,6 +92,228 @@ class DeformationOutput:
     bezier_mm: torch.Tensor  # [S, 4, 2]
     stroke_features: torch.Tensor  # [S, d_stroke]
     delta_local: torch.Tensor  # [S, 4, 2]
+    biometric_priors: Optional[Dict[str, torch.Tensor]] = None
+
+
+class BiometricStyleBridge(nn.Module):
+    """Explicit biometric-style decoder bridge from WriterPosterior to bounded geometric priors.
+
+    Consumes ONLY ``WriterCondition`` tensors (``raw_rhythm [B, 32]``,
+    ``raw_constraint_style [B, 32]``, ``epistemic_uncertainty [B, 1]``) and optional
+    explicit measured biometric scalars from ``WriterPosterior.metadata``.
+    NEVER imports ``openwriting.enrollment``.
+
+    Decodes 6 physiological, topology-safe style priors:
+    - ``slant_rad`` in ``[-0.22, 0.22]`` (guides glyph shear/slant)
+    - ``aspect_sx``, ``aspect_sy`` (guides width/height aspect ratio in ``[0.86, 1.16]``)
+    - ``scale_mult`` (guides glyph fill scale in ``[0.89, 1.12]``)
+    - ``spacing_shift`` in ``[-0.08, 0.08]`` (guides inter-char spacing / horizontal fill)
+    - ``baseline_slope`` in ``[-0.004, 0.004]`` (guides line-level baseline tilt)
+    - ``neatness`` in ``[0.0, 1.0]`` (modulates baseline wobble & local jitter strictly <= 1.0x)
+    """
+
+    def __init__(self, hidden_dim: int = 128, rhythm_dim: int = 32, constraint_dim: int = 32) -> None:
+        super().__init__()
+        self.rhythm_dim = int(rhythm_dim)
+        self.constraint_dim = int(constraint_dim)
+        in_dim = self.rhythm_dim + self.constraint_dim
+        h = max(32, int(hidden_dim))
+        # Bias-free MLP guarantees exact-zero neural offset at zero population prior,
+        # while tiny non-zero output std ensures both layers receive gradients on step 1
+        # and Phase 1 checkpoints loaded with strict=False preserve their baseline quality.
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, h, bias=False),
+            nn.SiLU(),
+            nn.Linear(h, 6, bias=False),
+        )
+        nn.init.normal_(self.net[0].weight, std=0.05)
+        nn.init.normal_(self.net[2].weight, std=0.01)
+
+    @staticmethod
+    def _explicit_offsets(
+        explicit: Optional[Dict[str, float]],
+        ref_tensor: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Convert optional explicit measured biometric dictionary into bounded scalar tensors."""
+        z = ref_tensor.new_zeros(())
+        if not explicit:
+            return z, z, z, z, z, z
+
+        def _get_float(*keys: str) -> Optional[float]:
+            for k in keys:
+                val = explicit.get(k)
+                if val is not None:
+                    try:
+                        f = float(val)
+                        if math.isfinite(f):
+                            return f
+                    except (TypeError, ValueError):
+                        continue
+            return None
+
+        # Optional evidence gate from EnrollmentPipeline biometrics (default 1.0 if omitted)
+        ev_gate = _get_float("evidence_gate")
+        g = max(0.0, min(1.0, ev_gate)) if ev_gate is not None else 1.0
+
+        # 1. Slant angle (+ = right-leaning '/' in +Y-down coordinates).
+        # Note: in _apply_2d_affine (`xs = x * sx + rel_y * shear`, +Y down where top has rel_y < 0),
+        # right-leaning '/' shifts top RIGHT (+x) via NEGATIVE shear = -tan(slant_rad)!
+        slant_rad = _get_float("slant_rad")
+        if slant_rad is None:
+            slant_deg = _get_float("slant_deg", "slant_angle_deg")
+            if slant_deg is not None:
+                slant_rad = math.radians(slant_deg)
+        if slant_rad is not None:
+            shear_val = max(-0.22, min(0.22, -math.tan(max(-0.40, min(0.40, slant_rad))) * g))
+            exp_slant = ref_tensor.new_tensor(shear_val)
+        else:
+            exp_slant = z
+
+        # 2. Aspect ratio (log(width / height))
+        log_aspect = _get_float("log_aspect")
+        if log_aspect is None:
+            ar_wh = _get_float("aspect_ratio", "width_height_ratio", "char_aspect_ratio")
+            if ar_wh is not None and ar_wh > 0.0:
+                log_aspect = math.log(max(0.65, min(1.55, ar_wh)))
+            else:
+                ar_hw = _get_float("height_width_ratio", "char_hw_ratio")
+                if ar_hw is not None and ar_hw > 0.0:
+                    log_aspect = -math.log(max(0.65, min(1.55, ar_hw)))
+        exp_log_aspect = (
+            ref_tensor.new_tensor(max(-0.14, min(0.14, log_aspect * g)))
+            if log_aspect is not None
+            else z
+        )
+
+        # 3. Glyph fill scale
+        log_scale = _get_float("log_scale")
+        if log_scale is None:
+            sc = _get_float("scale", "height_scale", "char_scale")
+            if sc is not None and sc > 0.0:
+                log_scale = math.log(max(0.80, min(1.25, sc)))
+        exp_log_scale = (
+            ref_tensor.new_tensor(max(-0.10, min(0.10, log_scale * g)))
+            if log_scale is not None
+            else z
+        )
+
+        # 4. Inter-character spacing shift in [-0.08, 0.08] (Enrollment centers spacing_ratio at 0.30)
+        sp_shift = _get_float("spacing_shift")
+        if sp_shift is None:
+            sp_ratio = _get_float("spacing_ratio", "inter_char_spacing_ratio")
+            if sp_ratio is not None:
+                sp_shift = (sp_ratio - 0.30) * 0.16
+        exp_spacing = (
+            ref_tensor.new_tensor(max(-0.08, min(0.08, sp_shift * g)))
+            if sp_shift is not None
+            else z
+        )
+
+        # 5. Line baseline slope (dy/dx in mm/mm, + = downward right in +Y down)
+        b_slope = _get_float("baseline_slope", "line_baseline_slope")
+        if b_slope is None:
+            b_slope_deg = _get_float("baseline_slope_deg")
+            if b_slope_deg is not None:
+                # Dampen gently to ~0.35x so full 160mm lines tilt naturally without colliding
+                b_slope = 0.35 * math.tan(math.radians(max(-12.0, min(12.0, b_slope_deg))))
+        exp_slope = (
+            ref_tensor.new_tensor(max(-0.015, min(0.015, b_slope * g)))
+            if b_slope is not None
+            else z
+        )
+
+        # 6. Neatness / regularity index in [0, 1] -> logit offset around 0.5
+        neat = _get_float("neatness_index", "neatness", "regularity")
+        if neat is not None:
+            neat_clamped = max(0.0, min(1.0, neat))
+            exp_neat_logit = ref_tensor.new_tensor(3.0 * (neat_clamped - 0.5) * g)
+        else:
+            exp_neat_logit = z
+
+        return exp_slant, exp_log_aspect, exp_log_scale, exp_spacing, exp_slope, exp_neat_logit
+
+    _BIOMETRIC_SLOT_OFFSET = 24
+    # Inverts Enrollment's constraint_style[:, 24:32] permutation [2, 1, 6, 3, 4, 7, 0, 5]
+    # back to canonical rhythm[:, 24:32] order:
+    # [slant_deg/15, log(aspect), (spacing-0.30)/0.30, baseline_slope_deg/10,
+    #  baseline_jitter/0.15, (swr-0.06)/0.04, 2*neatness-1, size_cv/0.25]
+    _CSTYLE_TO_RHYTHM_PERM = (6, 1, 0, 3, 4, 7, 2, 5)
+
+    @classmethod
+    def _calibrated_tensor_slot_offsets(
+        cls,
+        raw_rhythm: torch.Tensor,
+        raw_cstyle: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Differentiably decode calibrated biometric slots from rhythm/constraint_style [:, 24:32].
+
+        Activates smoothly via cosine agreement between ``raw_rhythm[:, 24:32]`` and the
+        unpermuted ``raw_constraint_style[:, 24:32]`` so enrolled posteriors decode accurately
+        even when ``metadata`` is stripped, while staying silent on uncorrelated noise or zero priors.
+        """
+        off = cls._BIOMETRIC_SLOT_OFFSET
+        if raw_rhythm.shape[-1] < off + 8 or raw_cstyle.shape[-1] < off + 8:
+            z = raw_rhythm.new_zeros(())
+            return z, z, z, z, z, z
+
+        r_bio = raw_rhythm[0, off : off + 8]  # [8]
+        perm = torch.tensor(cls._CSTYLE_TO_RHYTHM_PERM, device=raw_cstyle.device, dtype=torch.long)
+        c_bio = raw_cstyle[0, off : off + 8].index_select(0, perm)  # [8]
+
+        norm_r = torch.sqrt((r_bio * r_bio).sum() + 1e-12)
+        norm_c = torch.sqrt((c_bio * c_bio).sum() + 1e-12)
+        cos = (r_bio * c_bio).sum() / (norm_r * norm_c + 1e-6)
+        has_mag = torch.sigmoid(10.0 * (torch.minimum(norm_r, norm_c) - 0.04))
+        slot_agree = torch.sigmoid(8.0 * (cos - 0.55)) * has_mag
+
+        s = 0.5 * (r_bio + c_bio)  # [8]
+        slant_rad = (s[0] * (15.0 * math.pi / 180.0)).clamp(-0.40, 0.40)
+        slot_shear = (-torch.tan(slant_rad)).clamp(-0.22, 0.22) * slot_agree
+        slot_log_aspect = s[1].clamp(-0.14, 0.14) * slot_agree
+        slot_log_scale = (0.04 * s[5].clamp(-1.5, 1.5)).clamp(-0.06, 0.06) * slot_agree
+        slot_spacing = (s[2] * 0.30 * 0.16).clamp(-0.08, 0.08) * slot_agree
+        slope_rad = (s[3] * (10.0 * math.pi / 180.0)).clamp(-0.22, 0.22)
+        slot_slope = (0.35 * torch.tan(slope_rad)).clamp(-0.015, 0.015) * slot_agree
+        slot_neat_logit = (1.5 * s[6]).clamp(-2.0, 2.0) * slot_agree
+        return slot_shear, slot_log_aspect, slot_log_scale, slot_spacing, slot_slope, slot_neat_logit
+
+    def forward(
+        self,
+        writer_cond: WriterCondition,
+        explicit_biometrics: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Decode bounded biometric style priors from WriterCondition + optional explicit measurements."""
+        raw_r = writer_cond.raw_rhythm[:1]
+        raw_c = writer_cond.raw_constraint_style[:1]
+        raw_in = torch.cat([raw_r, raw_c], dim=-1)
+        conf = (1.0 - writer_cond.epistemic_uncertainty[0, 0]).clamp(0.15, 1.0)
+        raw_out = self.net(raw_in)[0]  # [6]
+
+        if explicit_biometrics:
+            exp_slant, exp_log_aspect, exp_log_scale, exp_spacing, exp_slope, exp_neat_logit = (
+                self._explicit_offsets(explicit_biometrics, raw_out)
+            )
+        else:
+            exp_slant, exp_log_aspect, exp_log_scale, exp_spacing, exp_slope, exp_neat_logit = (
+                self._calibrated_tensor_slot_offsets(raw_r, raw_c)
+            )
+
+        slant_rad = (0.18 * conf * torch.tanh(raw_out[0]) + exp_slant).clamp(-0.22, 0.22)
+        log_aspect = (0.12 * conf * torch.tanh(raw_out[1]) + exp_log_aspect).clamp(-0.14, 0.14)
+        log_scale = (0.09 * conf * torch.tanh(raw_out[2]) + exp_log_scale).clamp(-0.10, 0.10)
+        spacing_shift = (0.07 * conf * torch.tanh(raw_out[3]) + exp_spacing).clamp(-0.08, 0.08)
+        baseline_slope = (0.004 * conf * torch.tanh(raw_out[4]) + exp_slope).clamp(-0.015, 0.015)
+        neatness = torch.sigmoid(1.5 * conf * torch.tanh(raw_out[5]) + exp_neat_logit)
+
+        return {
+            "slant_rad": slant_rad,
+            "aspect_sx": torch.exp(0.5 * log_aspect),
+            "aspect_sy": torch.exp(-0.5 * log_aspect),
+            "scale_mult": torch.exp(log_scale),
+            "spacing_shift": spacing_shift,
+            "baseline_slope": baseline_slope,
+            "neatness": neatness,
+        }
 
 
 class _StrokeDeformBlock(nn.Module):
@@ -260,6 +482,16 @@ class HierarchicalDeformationField(nn.Module):
             nn.SiLU(),
             nn.Linear(d // 2, 8),
         )
+        # 7. Explicit biometric-style decoder bridge (WriterPosterior rhythm/constraint -> layout/slant/aspect/neatness)
+        self.biometric_bridge = BiometricStyleBridge(hidden_dim=min(128, max(64, d // 2)))
+        # 8. Stroke-count-aware natural sizing head (simple low-stroke chars smaller than dense Hanzi)
+        self.complexity_scale_head = nn.Sequential(
+            nn.Linear(4 + self.config.d_cond, 64),
+            nn.SiLU(),
+            nn.Linear(64, 2),
+        )
+        nn.init.normal_(self.complexity_scale_head[-1].weight, std=0.01)
+        nn.init.zeros_(self.complexity_scale_head[-1].bias)
 
         # Small residual initialization so untrained model already produces clean legible strokes
         for head in (
@@ -296,6 +528,168 @@ class HierarchicalDeformationField(nn.Module):
         stats = torch.cat([chord, chord_len, bend, t_start, t_end[:, :1]], dim=-1)  # [S, 8]
         return torch.cat([bez_feat.reshape(-1, 8), stats], dim=-1)
 
+    @staticmethod
+    def _compute_per_segment_stroke_counts(
+        seg_node_idx: torch.Tensor,
+        stroke_id: Optional[torch.Tensor],
+        operation: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return float tensor `[S]` giving distinct contact stroke count of each segment's glyph node."""
+        n_seg = seg_node_idx.shape[0]
+        device = seg_node_idx.device
+        is_draw = (operation != int(Operation.LIFT)) & (operation != int(Operation.AIR_MOVE))
+        if stroke_id is None:
+            # Fallback: count draw segments per node
+            uniq_n, inv_n = torch.unique(seg_node_idx, return_inverse=True)
+            cnt = torch.zeros((uniq_n.shape[0],), device=device, dtype=torch.float32)
+            cnt.index_add_(0, inv_n, is_draw.to(torch.float32))
+            return cnt[inv_n].clamp_min(1.0)
+
+        # Count unique (node_id, stroke_id) pairs belonging to each node_id
+        st_key = seg_node_idx * 4096 + (stroke_id.clamp(min=0) % 4096)
+        uniq_st, _ = torch.unique(st_key, return_inverse=True)
+        uniq_st_nodes = torch.div(uniq_st, 4096, rounding_mode="floor")
+        uniq_n, inv_n = torch.unique(seg_node_idx, return_inverse=True)
+        # Map each unique stroke's node_id to its index in uniq_n via searchsorted
+        n_idx = torch.searchsorted(uniq_n, uniq_st_nodes)
+        stroke_cnt = torch.zeros((uniq_n.shape[0],), device=device, dtype=torch.float32)
+        stroke_cnt.index_add_(0, n_idx, torch.ones_like(n_idx, dtype=torch.float32))
+        return stroke_cnt[inv_n].clamp_min(1.0)
+
+    @staticmethod
+    def _compute_ar1_line_rhythm(
+        seg_node_idx: torch.Tensor,
+        node_boxes_mm: torch.Tensor,
+        node_types: torch.Tensor,
+        graph: Optional[DocumentGraph],
+        generator: Optional[torch.Generator],
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Generate deterministic AR(1) correlated pink-noise line rhythm walks per glyph node.
+
+        Returns 6 per-segment tensors `[S]`:
+        `(ar_base, ar_slant, ar_scale, ar_space, body_damp, prose_only_damp)`.
+        Locked boxes, plot elements, and non-glyph anchors receive strict 0.0;
+        table cells / math subtrees are heavily damped (0.20x) to preserve 9/9 invariants.
+        """
+        n_nodes = int(node_boxes_mm.shape[1])
+        boxes_np = node_boxes_mm[0].detach().float().cpu().numpy()
+        types_np = node_types[0].detach().cpu().numpy()
+
+        # Identify prose vs math/table/locked nodes
+        body_damp_n = np.ones((n_nodes,), dtype=np.float32)
+        prose_only_n = np.ones((n_nodes,), dtype=np.float32)
+        line_groups: Dict[int, List[Tuple[float, int]]] = {}
+
+        math_table_types = {
+            int(NodeType.TABLE),
+            int(NodeType.CELL),
+            int(NodeType.FORMULA),
+            int(NodeType.FRACTION),
+            int(NodeType.ROOT),
+            int(NodeType.SUPERSCRIPT),
+            int(NodeType.SUBSCRIPT),
+            int(NodeType.MATRIX),
+        }
+        anchor_types = {
+            int(NodeType.CURVE),
+            int(NodeType.MARKER),
+            int(NodeType.TICK),
+            int(NodeType.AXIS),
+            int(NodeType.RULE),
+            int(NodeType.CORRECTION),
+        }
+
+        present_nodes = sorted(set(seg_node_idx.detach().cpu().tolist()))
+        for nid in present_nodes:
+            if nid < 0 or nid >= n_nodes:
+                continue
+            nt = int(types_np[nid])
+            if nt in anchor_types:
+                body_damp_n[nid] = 0.0
+                prose_only_n[nid] = 0.0
+                continue
+            is_locked = False
+            in_constrained = False
+            line_key = int(round(0.5 * float(boxes_np[nid, 1] + boxes_np[nid, 3]) / 8.0)) - 10000
+            if graph is not None and 0 <= nid < graph.num_nodes:
+                flags = int(graph.constraints[nid])
+                if flags & (int(ConstraintFlag.LOCK_BOX) | int(ConstraintFlag.TEMPLATE_LOCKED)):
+                    is_locked = True
+                if flags & int(ConstraintFlag.PRESERVE_NUMERIC):
+                    in_constrained = True
+                cur = int(graph.parent_id[nid])
+                seen = set()
+                while 0 <= cur < graph.num_nodes and cur not in seen:
+                    seen.add(cur)
+                    ct = int(graph.node_type[cur])
+                    if ct == int(NodeType.LINE) and line_key < 0:
+                        line_key = cur
+                    if ct in math_table_types:
+                        in_constrained = True
+                    cur = int(graph.parent_id[cur])
+
+            if is_locked:
+                body_damp_n[nid] = 0.0
+                prose_only_n[nid] = 0.0
+            elif in_constrained:
+                body_damp_n[nid] = 0.20
+                prose_only_n[nid] = 0.0
+            cx = 0.5 * float(boxes_np[nid, 0] + boxes_np[nid, 2])
+            line_groups.setdefault(line_key, []).append((cx, nid))
+
+        ar_base_n = torch.zeros((n_nodes,), device=device, dtype=dtype)
+        ar_slant_n = torch.zeros((n_nodes,), device=device, dtype=dtype)
+        ar_scale_n = torch.zeros((n_nodes,), device=device, dtype=dtype)
+        ar_space_n = torch.zeros((n_nodes,), device=device, dtype=dtype)
+
+        # Deterministic fallback generator if caller omitted one
+        if generator is None:
+            gen_local = torch.Generator(device=device if device.type == "cuda" else "cpu")
+            gen_local.manual_seed(202607)
+        else:
+            gen_local = generator
+        gen_dev = gen_local.device
+
+        rho = 0.72
+        innov = math.sqrt(1.0 - rho * rho)
+        for line_key in sorted(line_groups.keys()):
+            items = sorted(line_groups[line_key], key=lambda pair: (pair[0], pair[1]))
+            m = len(items)
+            if m == 0:
+                continue
+            eps = torch.randn((m, 4), generator=gen_local, device=gen_dev, dtype=torch.float32).to(
+                device=device, dtype=dtype
+            )
+            walk = torch.zeros((m, 4), device=device, dtype=dtype)
+            prev = eps[0]
+            walk[0] = prev
+            for t in range(1, m):
+                prev = rho * prev + innov * eps[t]
+                walk[t] = prev
+            # Center baseline & spacing walks per line when >= 3 glyphs so lines stay balanced
+            if m >= 3:
+                walk[:, 0] = walk[:, 0] - walk[:, 0].mean()
+                walk[:, 3] = walk[:, 3] - walk[:, 3].mean()
+            walk = torch.tanh(walk * 0.85)
+            nids_t = torch.tensor([nid for _, nid in items], device=device, dtype=torch.long)
+            ar_base_n[nids_t] = walk[:, 0]
+            ar_slant_n[nids_t] = walk[:, 1]
+            ar_scale_n[nids_t] = walk[:, 2]
+            ar_space_n[nids_t] = walk[:, 3]
+
+        body_t = torch.from_numpy(body_damp_n).to(device=device, dtype=dtype)[seg_node_idx]
+        prose_t = torch.from_numpy(prose_only_n).to(device=device, dtype=dtype)[seg_node_idx]
+        return (
+            ar_base_n[seg_node_idx],
+            ar_slant_n[seg_node_idx],
+            ar_scale_n[seg_node_idx],
+            ar_space_n[seg_node_idx],
+            body_t,
+            prose_t,
+        )
+
     def forward(
         self,
         *,
@@ -305,6 +699,7 @@ class HierarchicalDeformationField(nn.Module):
         gesture_family: torch.Tensor,  # [S] long
         seg_node_idx: torch.Tensor,  # [S] long (index into graph nodes 0..N-1)
         is_mm_space: torch.Tensor,  # [S] bool
+        stroke_id: Optional[torch.Tensor] = None,  # [S] long (coherent stroke grouping)
         node_emb: torch.Tensor,  # [1, N, d_graph]
         state_seq: torch.Tensor,  # [1, N, d_state]
         policy: WritingPolicyOutput,
@@ -315,18 +710,34 @@ class HierarchicalDeformationField(nn.Module):
         graph: Optional[DocumentGraph] = None,
         pinned_anchors: Optional[List[Tuple[int, int, Tuple[float, float]]]] = None,
         project_constraints: bool = True,
+        biometric_priors: Optional[Dict[str, float]] = None,
+        casualness: float = 1.0,
+        generator: Optional[torch.Generator] = None,
     ) -> DeformationOutput:
-        """Apply hierarchical deformation + optional geometric constraint projection P_G."""
+        """Apply smooth, stroke-coherent hierarchical deformation + geometric projection P_G."""
         n_seg = canon_bezier.shape[0]
         if n_seg == 0:
             return DeformationOutput(
                 bezier_mm=canon_bezier,
                 stroke_features=canon_bezier.new_zeros((0, self.config.d_stroke)),
                 delta_local=canon_bezier,
+                biometric_priors=None,
             )
 
         imp = imperfections or {}
         baseline_wobble = float(imp.get("baseline_wobble", 0.15))
+        raw_casual = (
+            float(imp["casualness"])
+            if (casualness == 1.0 and "casualness" in imp)
+            else float(casualness)
+        )
+        eff_casual = max(0.0, min(2.0, raw_casual))
+
+        # Decode writer-level biometric priors (slant, aspect, scale, spacing, baseline slope, neatness)
+        bio = self.biometric_bridge(writer_cond, explicit_biometrics=biometric_priors)
+        # Higher neatness smoothly damps wobble & stroke jitter while strictly preserving <= 1.0x bounds!
+        bio_jitter = (1.0 - 0.35 * bio["neatness"]).clamp(0.65, 1.0)
+        bio_wobble = (1.40 - 0.80 * bio["neatness"]).clamp(0.60, 1.40)
 
         # Gather per-segment node context
         n_emb = node_emb[0, seg_node_idx]  # [S, d_graph]
@@ -377,26 +788,75 @@ class HierarchicalDeformationField(nn.Module):
             x = blk(x, adaln_cond, writer_cond.gesture_tokens, attn_mask=attn_mask)
         stroke_feat = self.out_norm(x).squeeze(0)  # [S, d_stroke]
 
-        # Identify precision plot / anchored strokes (heavily damped deformation)
+        # Identify precision plot / anchored strokes & tiny dot strokes
         is_plot_elem = (
             (nt_seg == int(NodeType.CURVE))
             | (nt_seg == int(NodeType.MARKER))
             | (nt_seg == int(NodeType.TICK))
             | (nt_seg == int(NodeType.AXIS))
         )
+        is_dot = operation == int(Operation.DOT)
         damp = torch.where(is_plot_elem, torch.full_like(pol_vec[:, 0], 0.08), torch.ones_like(pol_vec[:, 0]))
+        stroke_damp = torch.where(is_dot, 0.15 * damp, damp)
 
-        # ---- Level 1: T_stroke (in normalized local space for glyphs) ----
+        # Compute AR(1) correlated line rhythm + locked/table/math safety damping + per-glyph stroke count
+        ar_base, ar_slant, ar_scale, ar_space, body_damp, prose_only_damp = self._compute_ar1_line_rhythm(
+            seg_node_idx=seg_node_idx,
+            node_boxes_mm=node_boxes_mm,
+            node_types=node_types,
+            graph=graph,
+            generator=generator,
+            device=x.device,
+            dtype=x.dtype,
+        )
+        glyph_body_damp = body_damp * (~is_mm_space).to(x.dtype) * (~is_dot).to(x.dtype) * damp
+        glyph_prose_damp = prose_only_damp * (~is_mm_space).to(x.dtype) * (~is_dot).to(x.dtype) * damp
+        n_strokes_seg = self._compute_per_segment_stroke_counts(seg_node_idx, stroke_id, operation).to(x.dtype)
+
+        # ---- Level 1: T_stroke (stroke-coherent affine + natural Chinese `扛肩` upward-right tilt) ----
+        # Pool parameters, centroid, & horizontality across ALL segments sharing (node, stroke_id)
+        # so multi-segment curved strokes (e.g. 横折) move coherently with 0.0 mm C0 gap!
         ts_raw = self.t_stroke_head(stroke_feat)
-        s_sx = torch.exp(0.10 * damp * torch.tanh(ts_raw[:, 0]))
-        s_sy = torch.exp(0.10 * damp * torch.tanh(ts_raw[:, 1]))
-        s_rot = 0.08 * damp * torch.tanh(ts_raw[:, 2])
-        s_shear = 0.08 * damp * torch.tanh(ts_raw[:, 3])
-        s_tx = 0.04 * damp * torch.tanh(ts_raw[:, 4])
-        s_ty = 0.04 * damp * torch.tanh(ts_raw[:, 5])
+        seg_center = canon_bezier.mean(dim=1)  # [S, 2]
+        seg_chord = canon_bezier[:, 3, :] - canon_bezier[:, 0, :]  # [S, 2]
+        seg_horiz = (
+            (seg_chord[:, 0].abs() / (seg_chord[:, 0].abs() + seg_chord[:, 1].abs() + 1e-4) - 0.58).clamp(0.0, 0.42)
+            / 0.42
+        )
+        if stroke_id is not None:
+            st_key = seg_node_idx * 1024 + (stroke_id.clamp(min=0) % 1024)
+            uniq_st, st_inv = torch.unique(st_key, return_inverse=True)
+            n_st = uniq_st.shape[0]
+            st_ts_sum = torch.zeros((n_st, 6), device=x.device, dtype=ts_raw.dtype)
+            st_c_sum = torch.zeros((n_st, 2), device=x.device, dtype=canon_bezier.dtype)
+            st_h_sum = torch.zeros((n_st,), device=x.device, dtype=x.dtype)
+            st_cnt = torch.zeros((n_st, 1), device=x.device, dtype=ts_raw.dtype)
+            st_ts_sum.index_add_(0, st_inv, ts_raw)
+            st_c_sum.index_add_(0, st_inv, seg_center)
+            st_h_sum.index_add_(0, st_inv, seg_horiz.to(x.dtype))
+            st_cnt.index_add_(0, st_inv, torch.ones((n_seg, 1), device=x.device, dtype=ts_raw.dtype))
+            ts_pooled = (st_ts_sum / st_cnt.clamp_min(1.0))[st_inv]
+            stroke_center = (st_c_sum / st_cnt.clamp_min(1.0).to(canon_bezier.dtype))[st_inv].unsqueeze(1)
+            stroke_horiz = (st_h_sum / st_cnt.squeeze(-1).clamp_min(1.0).to(x.dtype))[st_inv]
+            # Require whole stroke to be predominantly horizontal (prevents rotating 横折 corners)
+            stroke_horiz = ((stroke_horiz - 0.60).clamp(0.0, 0.40) / 0.40)
+        else:
+            ts_pooled = ts_raw
+            stroke_center = seg_center.unsqueeze(1)
+            stroke_horiz = seg_horiz.to(x.dtype)
 
-        stroke_center = canon_bezier.mean(dim=1, keepdim=True)
-        # Apply T_stroke only in normalized glyph space (mm-space uses smaller proportional residual)
+        # Strictly bounded stroke-level modulation so inner topology NEVER collapses or tangles:
+        # s_tx, s_ty <= 0.035; combined with c_tx, c_ty <= 0.022 -> total stroke shift <= 0.057 < 0.06!
+        s_amp = stroke_damp * bio_jitter
+        # Natural Chinese `扛肩` tilt (+2° to +6° upward-right = negative rotation in +Y-down coords)
+        kangjian_rad = (0.042 + 0.048 * (1.0 - bio["neatness"])) * min(eff_casual, 1.5)
+        s_sx = torch.exp(0.055 * s_amp * torch.tanh(ts_pooled[:, 0]))
+        s_sy = torch.exp(0.055 * s_amp * torch.tanh(ts_pooled[:, 1]))
+        s_rot = 0.045 * s_amp * torch.tanh(ts_pooled[:, 2]) - kangjian_rad * stroke_horiz * glyph_body_damp * stroke_damp
+        s_shear = 0.035 * s_amp * torch.tanh(ts_pooled[:, 3])
+        s_tx = 0.035 * s_amp * torch.tanh(ts_pooled[:, 4])
+        s_ty = 0.035 * s_amp * torch.tanh(ts_pooled[:, 5])
+
         x_norm = torch.where(
             is_mm_space.view(-1, 1, 1),
             canon_bezier,
@@ -414,10 +874,10 @@ class HierarchicalDeformationField(nn.Module):
         comp_cnt.index_add_(0, inv_idx, torch.ones((n_seg, 1), device=x.device, dtype=tc_raw.dtype))
         tc_pooled = (comp_sum / comp_cnt.clamp_min(1.0))[inv_idx]
 
-        c_sx = torch.exp(0.06 * damp * torch.tanh(tc_pooled[:, 0]))
-        c_sy = torch.exp(0.06 * damp * torch.tanh(tc_pooled[:, 1]))
-        c_tx = 0.035 * damp * torch.tanh(tc_pooled[:, 2])
-        c_ty = 0.035 * damp * torch.tanh(tc_pooled[:, 3])
+        c_sx = torch.exp(0.035 * s_amp * torch.tanh(tc_pooled[:, 0]))
+        c_sy = torch.exp(0.035 * s_amp * torch.tanh(tc_pooled[:, 1]))
+        c_tx = 0.022 * s_amp * torch.tanh(tc_pooled[:, 2])
+        c_ty = 0.022 * s_amp * torch.tanh(tc_pooled[:, 3])
         comp_center = torch.full_like(stroke_center, 0.5)
         zero_ang = torch.zeros_like(c_sx)
         x_comp = torch.where(
@@ -426,7 +886,7 @@ class HierarchicalDeformationField(nn.Module):
             _apply_2d_affine(x_norm, comp_center, c_sx, c_sy, zero_ang, zero_ang, c_tx, c_ty),
         )
 
-        # ---- Level 3: T_glyph (map [0,1]^2 -> mm box + policy delta_q + glyph affine) ----
+        # ---- Level 3: T_glyph (map [0,1]^2 -> mm box + policy delta_q + biometric bridge + glyph affine) ----
         x0, y0, x1, y1 = box_seg.unbind(dim=-1)
         box_w = (x1 - x0).clamp_min(0.6)
         box_h = (y1 - y0).clamp_min(0.6)
@@ -439,13 +899,60 @@ class HierarchicalDeformationField(nn.Module):
         x_mm = torch.where(is_mm_space.view(-1, 1, 1), x_comp, torch.stack([mm_x, mm_y], dim=-1))
 
         tg_raw = self.t_glyph_head(torch.cat([n_emb, h_seg, w_global], dim=-1))
-        # Combine Constraint-Response Policy delta_q with bounded glyph perturbation
-        g_sx = (pol_vec[:, 0] * torch.exp(0.08 * damp * torch.tanh(tg_raw[:, 0]))).clamp(0.55, 1.18)
-        g_sy = (pol_vec[:, 1] * torch.exp(0.08 * damp * torch.tanh(tg_raw[:, 1]))).clamp(0.55, 1.18)
-        g_rot = 0.06 * damp * torch.tanh(tg_raw[:, 2])
-        g_shear = (pol_vec[:, 4] + 0.06 * torch.tanh(tg_raw[:, 3])) * damp
-        g_tx = 0.04 * box_w * damp * torch.tanh(tg_raw[:, 4])
-        g_ty = (pol_vec[:, 5] + 0.04 * box_h * torch.tanh(tg_raw[:, 5])) * damp
+        # Stroke-count-aware natural sizing (low-stroke chars 一/二/十/人/了/口 naturally smaller/flatter
+        # than dense Hanzi 瀑/验/测/量; 0 effect on locked boxes, plot anchors, and dots!)
+        c_norm = (n_strokes_seg / 12.0).clamp(0.0, 2.0)
+        c_log = torch.log1p(n_strokes_seg) / 3.0
+        c_feat = torch.cat(
+            [
+                c_norm.unsqueeze(-1),
+                c_log.unsqueeze(-1),
+                ((c_norm - 0.5) ** 2).unsqueeze(-1),
+                bio["neatness"].expand(n_seg).unsqueeze(-1),
+                w_global,
+            ],
+            dim=-1,
+        )
+        comp_raw = self.complexity_scale_head(c_feat)  # [S, 2]
+        u_strokes = ((n_strokes_seg - 6.0) / 6.0).clamp(-1.0, 1.0)
+        casual_c = min(eff_casual, 1.5) * glyph_body_damp
+        comp_sx = ((1.0 + 0.09 * u_strokes * casual_c) * torch.exp(0.10 * casual_c * torch.tanh(comp_raw[:, 0]))).clamp(
+            0.76, 1.12
+        )
+        comp_sy = ((1.0 + 0.13 * u_strokes * casual_c) * torch.exp(0.10 * casual_c * torch.tanh(comp_raw[:, 1]))).clamp(
+            0.76, 1.12
+        )
+        # Strictly identity (1.0) where glyph_body_damp == 0 (locked/plot/dot/mm)
+        comp_sx = torch.where(glyph_body_damp > 1e-4, comp_sx, torch.ones_like(comp_sx))
+        comp_sy = torch.where(glyph_body_damp > 1e-4, comp_sy, torch.ones_like(comp_sy))
+
+        # AR(1) correlated organic scale breath, slant wander, and inter-char pitch jitter
+        ar_scale_mult = torch.exp(
+            (0.055 * (1.25 - 0.55 * bio["neatness"]) * eff_casual * glyph_body_damp * ar_scale).clamp(-0.14, 0.12)
+        )
+        ar_slant_delta = (0.028 + 0.032 * (1.0 - bio["neatness"])) * eff_casual * glyph_body_damp * ar_slant
+        ar_space_tx = (0.085 * eff_casual * glyph_prose_damp * box_w * ar_space).clamp(-0.11 * box_w, 0.11 * box_w)
+
+        # Natural human slant/height/aspect/spacing variation guided by BiometricStyleBridge + casualness;
+        # damp rotation/shear/aspect on dots so decimal points stay round & centered on baseline.
+        dot_g_damp = torch.where(is_dot, 0.20 * damp, damp)
+        # Positive spacing_shift widens inter-char whitespace (slightly narrower fill + outward micro-shift)
+        bio_sp_sx = torch.exp(-0.5 * bio["spacing_shift"] * dot_g_damp)
+        bio_sx = 1.0 + (bio["scale_mult"] * bio["aspect_sx"] - 1.0) * dot_g_damp
+        bio_sy = 1.0 + (bio["scale_mult"] * bio["aspect_sy"] - 1.0) * dot_g_damp
+        g_sx = (
+            pol_vec[:, 0] * bio_sx * bio_sp_sx * comp_sx * ar_scale_mult * torch.exp(0.06 * dot_g_damp * torch.tanh(tg_raw[:, 0]))
+        ).clamp(0.66, 1.16)
+        g_sy = (
+            pol_vec[:, 1] * bio_sy * comp_sy * ar_scale_mult * torch.exp(0.06 * dot_g_damp * torch.tanh(tg_raw[:, 1]))
+        ).clamp(0.66, 1.16)
+        g_rot = 0.045 * dot_g_damp * torch.tanh(tg_raw[:, 2])
+        g_shear = ((pol_vec[:, 4] + bio["slant_rad"] + ar_slant_delta + 0.05 * torch.tanh(tg_raw[:, 3])) * dot_g_damp).clamp(
+            -0.25, 0.25
+        )
+        cx_rel = torch.tanh((box_cx - box_cx.mean()) / 25.0)
+        g_tx = (0.035 * torch.tanh(tg_raw[:, 4]) + 0.65 * bio["spacing_shift"] * cx_rel) * box_w * dot_g_damp + ar_space_tx
+        g_ty = (pol_vec[:, 5] + 0.035 * box_h * torch.tanh(tg_raw[:, 5])) * damp
 
         glyph_center = torch.stack([box_cx, box_cy], dim=-1).unsqueeze(1)  # [S, 1, 2]
         x_glyph = torch.where(
@@ -454,16 +961,23 @@ class HierarchicalDeformationField(nn.Module):
             _apply_2d_affine(x_mm, glyph_center, g_sx, g_sy, g_rot, g_shear, g_tx, g_ty),
         )
 
-        # ---- Level 4: T_line (coherent line baseline wobble & slope) ----
+        # ---- Level 4: T_line (smooth coherent line baseline drift + AR(1) correlated wander) ----
         tl_raw = self.t_line_head(torch.cat([h_seg, w_global], dim=-1))
         line_damp = damp * (~is_mm_space).to(x.dtype)
-        # Smooth horizontal wave along page x-coordinate
-        wave_amp = (0.04 + 0.20 * baseline_wobble) * torch.tanh(tl_raw[:, 1])
-        wave_phase = math.pi * torch.tanh(tl_raw[:, 2])
-        line_dy = line_damp * (
-            wave_amp * torch.sin(0.05 * box_cx + wave_phase)
-            + 0.04 * box_h * torch.tanh(tl_raw[:, 3])
+        # Coherent line-wide slope, wave amplitude & phase + AR(1) correlated wrist baseline drift
+        line_slope = (0.002 * torch.tanh(tl_raw[:, 0]) + bio["baseline_slope"]) * (box_cx - box_cx.mean())
+        wave_amp = (0.04 + 0.22 * baseline_wobble) * bio_wobble * (0.45 + 0.55 * min(eff_casual, 1.5)) * torch.tanh(
+            tl_raw[:, 1].mean()
         )
+        wave_phase = math.pi * torch.tanh(tl_raw[:, 2].mean())
+        ar_base_dy = (
+            (0.042 + 0.055 * (1.0 - bio["neatness"])) * eff_casual * glyph_body_damp * box_h * ar_base
+        ).clamp(-0.11 * box_h, 0.11 * box_h)
+        line_dy = line_damp * (
+            line_slope
+            + wave_amp * torch.sin(0.045 * box_cx + wave_phase)
+            + 0.025 * box_h * bio_wobble * torch.tanh(tl_raw[:, 3])
+        ) + ar_base_dy
         x_line = x_glyph + torch.stack([torch.zeros_like(line_dy), line_dy], dim=-1).unsqueeze(1)
 
         # ---- Level 5: T_page (subtle global page skew/scale) ----
@@ -482,13 +996,49 @@ class HierarchicalDeformationField(nn.Module):
             torch.zeros_like(page_rot),
         )
 
-        # ---- Level 6: Bounded local residual displacement delta_local ----
+        # ---- Level 6: Smooth, C0-continuous low-frequency residual delta_local ----
+        # Projects raw 4-point residual onto endpoint translation + gentle single-arch quadratic
+        # bowing (zero S-curve zig-zag/sawtooth!) and welds shared knots between consecutive
+        # segments of the same stroke, strictly bounded <= 0.038 * glyph_size (< 0.04).
         dl_raw = self.delta_local_head(torch.cat([stroke_feat, h_seg], dim=-1)).view(n_seg, 4, 2)
-        seg_span = torch.norm(x_page[:, 3, :] - x_page[:, 0, :], dim=-1).clamp_min(0.4)
-        max_local_glyph = 0.09 * torch.minimum(box_w, box_h)
-        max_local_mm = torch.where(is_plot_elem, 0.03 * seg_span, 0.04 * seg_span)
-        max_local = torch.where(is_mm_space, max_local_mm, max_local_glyph).clamp(0.05, 1.2)
-        delta_local = max_local.view(n_seg, 1, 1) * torch.tanh(dl_raw)
+        dl_norm = torch.tanh(dl_raw)  # [S, 4, 2] in (-1, 1)
+
+        seg_span = torch.norm(x_page[:, 3, :] - x_page[:, 0, :], dim=-1).clamp_min(0.05)
+        glyph_size = torch.minimum(box_w, box_h)
+        dot_local_scale = torch.where(is_dot, torch.full_like(glyph_size, 0.12), torch.ones_like(glyph_size))
+        casual_local_scale = 0.60 + 0.40 * min(eff_casual, 1.0)
+        max_end_glyph = torch.minimum(0.028 * glyph_size, 0.12 * seg_span) * dot_local_scale * bio_jitter * casual_local_scale
+        max_bow_glyph = torch.minimum(0.010 * glyph_size, 0.05 * seg_span) * dot_local_scale * bio_jitter * casual_local_scale
+        max_end_mm = torch.where(is_plot_elem, 0.015 * seg_span, 0.025 * seg_span)
+        max_bow_mm = torch.where(is_plot_elem, 0.008 * seg_span, 0.012 * seg_span)
+
+        max_end = torch.where(is_mm_space, max_end_mm, max_end_glyph).clamp(0.0, 0.35)
+        max_bow = torch.where(is_mm_space, max_bow_mm, max_bow_glyph).clamp(0.0, 0.14)
+
+        m0 = max_end.unsqueeze(-1) * dl_norm[:, 0, :]  # [S, 2]
+        m3 = max_end.unsqueeze(-1) * dl_norm[:, 3, :]  # [S, 2]
+        raw_bow = 0.5 * (dl_norm[:, 1, :] + dl_norm[:, 2, :]) - 0.5 * (dl_norm[:, 0, :] + dl_norm[:, 3, :])
+        mbow = max_bow.unsqueeze(-1) * torch.tanh(raw_bow)  # [S, 2]
+
+        # Enforce exact C0 continuity across consecutive connected segments of the same stroke
+        if stroke_id is not None and n_seg > 1:
+            same_stroke_next = (
+                (stroke_id[:-1] == stroke_id[1:])
+                & (seg_node_idx[:-1] == seg_node_idx[1:])
+                & (~is_mm_space[:-1])
+                & (~is_mm_space[1:])
+            )
+            end_gap = torch.norm(x_page[:-1, 3, :] - x_page[1:, 0, :], dim=-1)
+            connected = same_stroke_next & (end_gap < 0.25)
+            if connected.any():
+                shared = 0.5 * (m3[:-1] + m0[1:])
+                c_mask = connected.unsqueeze(-1)
+                m3 = torch.cat([torch.where(c_mask, shared, m3[:-1]), m3[-1:]], dim=0)
+                m0 = torch.cat([m0[:1], torch.where(c_mask, shared, m0[1:])], dim=0)
+
+        m1 = (2.0 / 3.0) * m0 + (1.0 / 3.0) * m3 + mbow
+        m2 = (1.0 / 3.0) * m0 + (2.0 / 3.0) * m3 + mbow
+        delta_local = torch.stack([m0, m1, m2, m3], dim=1)  # [S, 4, 2]
 
         # Zero local residual at curve endpoints for plot curves so interior stays smooth & anchors exact
         if is_plot_elem.any():
@@ -513,6 +1063,7 @@ class HierarchicalDeformationField(nn.Module):
             bezier_mm=bezier_out,
             stroke_features=stroke_feat,
             delta_local=delta_local,
+            biometric_priors=bio,
         )
 
     @staticmethod

@@ -138,126 +138,131 @@ class MaterialEstimator(nn.Module):
             has_ink: ``[B]`` boolean mask
         """
         b, n, _, ph, pw = rgb.shape
-        device, dtype = rgb.device, rgb.dtype
-        v_mask = valid[:, :, None, None, None].to(dtype)
+        device = rgb.device
+        dtype = torch.float64 if rgb.dtype == torch.float64 else torch.float32
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            rgb = rgb.to(dtype=dtype)
+            hw = hw.to(dtype=dtype)
+            occ = occ.to(dtype=dtype)
+            v_mask = valid[:, :, None, None, None].to(dtype)
 
-        rgb_lin = srgb_to_linear(rgb.clamp(0.0, 1.0))
-        hw_c = hw.clamp(0.0, 1.0)
-        clear = (1.0 - occ.clamp(0.0, 1.0))
+            rgb_lin = srgb_to_linear(rgb.clamp(0.0, 1.0))
+            hw_c = hw.clamp(0.0, 1.0)
+            clear = (1.0 - occ.clamp(0.0, 1.0))
 
-        # Core ink weight emphasizes stroke center; paper weight emphasizes clean background.
-        w_ink = v_mask * (hw_c * hw_c) * clear  # [B, N, 1, H, W]
-        w_bg = v_mask * ((1.0 - hw_c) ** 2) * clear
+            # Core ink weight emphasizes stroke center; paper weight emphasizes clean background.
+            w_ink = v_mask * (hw_c * hw_c) * clear  # [B, N, 1, H, W]
+            w_bg = v_mask * ((1.0 - hw_c) ** 2) * clear
 
-        ink_mass_page = w_ink.sum(dim=(1, 3, 4))  # [B, 1]
-        bg_mass_page = w_bg.sum(dim=(1, 3, 4))  # [B, 1]
-        has_ink = (ink_mass_page.squeeze(-1) > 1e-4) & valid.any(dim=1)
+            ink_mass_page = w_ink.sum(dim=(1, 3, 4))  # [B, 1]
+            bg_mass_page = w_bg.sum(dim=(1, 3, 4))  # [B, 1]
+            has_ink = (ink_mass_page.squeeze(-1) > 1e-4) & valid.any(dim=1)
 
-        fg_lin = (rgb_lin * w_ink).sum(dim=(1, 3, 4)) / ink_mass_page.clamp(min=1e-6)  # [B, 3]
-        bg_lin = (rgb_lin * w_bg).sum(dim=(1, 3, 4)) / bg_mass_page.clamp(min=1e-6)  # [B, 3]
-        bg_lin = torch.where(bg_mass_page > 1e-4, bg_lin, torch.ones_like(bg_lin))
+            fg_lin = (rgb_lin * w_ink).sum(dim=(1, 3, 4)) / ink_mass_page.clamp(min=1e-6)  # [B, 3]
+            bg_lin = (rgb_lin * w_bg).sum(dim=(1, 3, 4)) / bg_mass_page.clamp(min=1e-6)  # [B, 3]
+            bg_lin = torch.where(bg_mass_page > 1e-4, bg_lin, torch.ones_like(bg_lin))
 
-        # Beer-Lambert transmittance ratio T = fg / bg in linear RGB space.
-        trans = (fg_lin / bg_lin.clamp(min=0.05)).clamp(0.01, 0.99)
-        prior_ink = torch.sigmoid(self.prior_ink_rgb_logit).unsqueeze(0).expand(b, -1)
-        ink_rgb_analytic = torch.where(has_ink.unsqueeze(-1), trans, prior_ink)
+            # Beer-Lambert transmittance ratio T = fg / bg in linear RGB space.
+            trans = (fg_lin / bg_lin.clamp(min=0.05)).clamp(0.01, 0.99)
+            prior_ink = torch.sigmoid(self.prior_ink_rgb_logit.to(dtype=dtype)).unsqueeze(0).expand(b, -1)
+            ink_rgb_analytic = torch.where(has_ink.unsqueeze(-1), trans, prior_ink)
 
-        # Per-patch texture, optical density, anisotropy, and grain descriptors.
-        lum_lin = (
-            0.2126 * rgb_lin[:, :, 0:1]
-            + 0.7152 * rgb_lin[:, :, 1:2]
-            + 0.0722 * rgb_lin[:, :, 2:3]
-        )
-        bg_lum_page = (
-            0.2126 * bg_lin[:, 0:1] + 0.7152 * bg_lin[:, 1:2] + 0.0722 * bg_lin[:, 2:3]
-        ).view(b, 1, 1, 1, 1)
-        opt_density = -torch.log((lum_lin / bg_lum_page.clamp(min=0.05)).clamp(0.01, 1.0))
-
-        # High-frequency micro-texture (Laplacian) & directional gradients inside patches.
-        flat_lum = lum_lin.reshape(b * n, 1, ph, pw) if n > 0 else torch.zeros(0, 1, ph, pw, device=device, dtype=dtype)
-        if n > 0:
-            lap_k = torch.tensor(
-                [[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]],
-                device=device,
-                dtype=dtype,
-            ).reshape(1, 1, 3, 3)
-            sx_k = torch.tensor(
-                [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]],
-                device=device,
-                dtype=dtype,
-            ).reshape(1, 1, 3, 3)
-            sy_k = sx_k.transpose(-1, -2)
-
-            lum_pad = F.pad(flat_lum, (1, 1, 1, 1), mode="reflect")
-            hf_energy = F.conv2d(lum_pad, lap_k).abs().reshape(b, n, 1, ph, pw)
-            gx = F.conv2d(lum_pad, sx_k).abs().reshape(b, n, 1, ph, pw)
-            gy = F.conv2d(lum_pad, sy_k).abs().reshape(b, n, 1, ph, pw)
-
-            p_mass = w_ink.sum(dim=(-3, -2, -1)).clamp(min=1e-6)  # [B, N]
-            d_mean = (opt_density * w_ink).sum(dim=(-3, -2, -1)) / p_mass
-            d_var = (((opt_density - d_mean[:, :, None, None, None]) ** 2) * w_ink).sum(
-                dim=(-3, -2, -1)
-            ) / p_mass
-            d_std = torch.sqrt(d_var.clamp(min=0.0) + 1e-8)
-            grain = (hf_energy * w_ink).sum(dim=(-3, -2, -1)) / p_mass
-            ex = (gx * w_ink).sum(dim=(-3, -2, -1)) / p_mass
-            ey = (gy * w_ink).sum(dim=(-3, -2, -1)) / p_mass
-            aniso = (ex - ey).abs() / (ex + ey + 1e-4)
-            coverage = (hw_c * v_mask).mean(dim=(-3, -2, -1))
-            core_sat = ((opt_density > 1.2).to(dtype) * w_ink).sum(dim=(-3, -2, -1)) / p_mass
-            rgb_p = (rgb_lin * w_ink).sum(dim=(-2, -1)) / p_mass.unsqueeze(-1)  # [B, N, 3]
-            chroma_std = rgb_p.std(dim=-1, unbiased=False)
-
-            phys_feats_patch = torch.stack(
-                [
-                    d_mean,
-                    d_std,
-                    grain,
-                    aniso,
-                    coverage,
-                    core_sat,
-                    chroma_std,
-                    rgb_p[:, :, 0],
-                    rgb_p[:, :, 1],
-                    rgb_p[:, :, 2],
-                ],
-                dim=-1,
+            # Per-patch texture, optical density, anisotropy, and grain descriptors.
+            lum_lin = (
+                0.2126 * rgb_lin[:, :, 0:1]
+                + 0.7152 * rgb_lin[:, :, 1:2]
+                + 0.0722 * rgb_lin[:, :, 2:3]
             )
-            phys_feats_patch = torch.where(
-                valid.unsqueeze(-1), phys_feats_patch, torch.zeros_like(phys_feats_patch)
-            )
+            bg_lum_page = (
+                0.2126 * bg_lin[:, 0:1] + 0.7152 * bg_lin[:, 1:2] + 0.0722 * bg_lin[:, 2:3]
+            ).view(b, 1, 1, 1, 1)
+            opt_density = -torch.log((lum_lin / bg_lum_page.clamp(min=0.05)).clamp(0.01, 1.0))
 
-            # Page-level weighted averages across valid patches for analytical pen logits.
-            pw_norm = (valid.to(dtype) * p_mass).clamp(min=0.0)
-            pw_sum = pw_norm.sum(dim=1, keepdim=True).clamp(min=1e-6)
-            w_avg = lambda t: (t * pw_norm).sum(dim=1) / pw_sum.squeeze(-1)
+            # High-frequency micro-texture (Laplacian) & directional gradients inside patches.
+            flat_lum = lum_lin.reshape(b * n, 1, ph, pw) if n > 0 else torch.zeros(0, 1, ph, pw, device=device, dtype=dtype)
+            if n > 0:
+                lap_k = torch.tensor(
+                    [[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]],
+                    device=device,
+                    dtype=dtype,
+                ).reshape(1, 1, 3, 3)
+                sx_k = torch.tensor(
+                    [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]],
+                    device=device,
+                    dtype=dtype,
+                ).reshape(1, 1, 3, 3)
+                sy_k = sx_k.transpose(-1, -2)
 
-            D_p = w_avg(d_mean)
-            S_p = w_avg(d_std)
-            G_p = w_avg(grain)
-            A_p = w_avg(aniso)
-            C_p = w_avg(core_sat)
-            Ch_p = w_avg(chroma_std)
+                lum_pad = F.pad(flat_lum, (1, 1, 1, 1), mode="reflect")
+                hf_energy = F.conv2d(lum_pad, lap_k).abs().reshape(b, n, 1, ph, pw)
+                gx = F.conv2d(lum_pad, sx_k).abs().reshape(b, n, 1, ph, pw)
+                gy = F.conv2d(lum_pad, sy_k).abs().reshape(b, n, 1, ph, pw)
 
-            # Analytical physical signatures for [gel, ballpoint, fountain, pencil]:
-            # - gel: high density, high core saturation, low grain, low anisotropy
-            # - ballpoint: moderate density, low core saturation, low anisotropy, moderate grain
-            # - fountain: high directional anisotropy + density shading variance
-            # - pencil: lower density + high paper-grain texture + near-achromatic graphite
-            gel_logit = 1.6 * (D_p - 1.0) + 1.5 * C_p - 4.0 * G_p - 1.5 * A_p
-            ballpoint_logit = 1.2 - 1.2 * (D_p - 0.85).abs() - 3.0 * G_p - 1.2 * A_p - 0.8 * C_p
-            fountain_logit = 4.2 * (A_p - 0.18) + 1.2 * S_p + 0.6 * D_p - 2.5 * G_p
-            pencil_logit = 6.5 * (G_p - 0.06) + 1.4 * (0.95 - D_p) - 3.5 * Ch_p - 1.2 * C_p
-            pen_logits_raw = torch.stack(
-                [gel_logit, ballpoint_logit, fountain_logit, pencil_logit], dim=-1
-            )
-            prior_pen = self.prior_pen_logits.unsqueeze(0).expand(b, -1)
-            pen_logits_analytic = torch.where(has_ink.unsqueeze(-1), pen_logits_raw, prior_pen)
-        else:
-            phys_feats_patch = torch.zeros(b, 0, 10, device=device, dtype=dtype)
-            pen_logits_analytic = self.prior_pen_logits.unsqueeze(0).expand(b, -1).clone()
+                p_mass = w_ink.sum(dim=(-3, -2, -1)).clamp(min=1e-6)  # [B, N]
+                d_mean = (opt_density * w_ink).sum(dim=(-3, -2, -1)) / p_mass
+                d_var = (((opt_density - d_mean[:, :, None, None, None]) ** 2) * w_ink).sum(
+                    dim=(-3, -2, -1)
+                ) / p_mass
+                d_std = torch.sqrt(d_var.clamp(min=0.0) + 1e-8)
+                grain = (hf_energy * w_ink).sum(dim=(-3, -2, -1)) / p_mass
+                ex = (gx * w_ink).sum(dim=(-3, -2, -1)) / p_mass
+                ey = (gy * w_ink).sum(dim=(-3, -2, -1)) / p_mass
+                aniso = (ex - ey).abs() / (ex + ey + 1e-4)
+                coverage = (hw_c * v_mask).mean(dim=(-3, -2, -1))
+                core_sat = ((opt_density > 1.2).to(dtype) * w_ink).sum(dim=(-3, -2, -1)) / p_mass
+                rgb_p = (rgb_lin * w_ink).sum(dim=(-2, -1)) / p_mass.unsqueeze(-1)  # [B, N, 3]
+                chroma_std = rgb_p.std(dim=-1, unbiased=False)
 
-        return ink_rgb_analytic, pen_logits_analytic, phys_feats_patch, has_ink
+                phys_feats_patch = torch.stack(
+                    [
+                        d_mean,
+                        d_std,
+                        grain,
+                        aniso,
+                        coverage,
+                        core_sat,
+                        chroma_std,
+                        rgb_p[:, :, 0],
+                        rgb_p[:, :, 1],
+                        rgb_p[:, :, 2],
+                    ],
+                    dim=-1,
+                )
+                phys_feats_patch = torch.where(
+                    valid.unsqueeze(-1), phys_feats_patch, torch.zeros_like(phys_feats_patch)
+                )
+
+                # Page-level weighted averages across valid patches for analytical pen logits.
+                pw_norm = (valid.to(dtype) * p_mass).clamp(min=0.0)
+                pw_sum = pw_norm.sum(dim=1, keepdim=True).clamp(min=1e-6)
+                w_avg = lambda t: (t * pw_norm).sum(dim=1) / pw_sum.squeeze(-1)
+
+                D_p = w_avg(d_mean)
+                S_p = w_avg(d_std)
+                G_p = w_avg(grain)
+                A_p = w_avg(aniso)
+                C_p = w_avg(core_sat)
+                Ch_p = w_avg(chroma_std)
+
+                # Analytical physical signatures for [gel, ballpoint, fountain, pencil]:
+                # - gel: high density, high core saturation, low grain, low anisotropy
+                # - ballpoint: moderate density, low core saturation, low anisotropy, moderate grain
+                # - fountain: high directional anisotropy + density shading variance
+                # - pencil: lower density + high paper-grain texture + near-achromatic graphite
+                gel_logit = 1.6 * (D_p - 1.0) + 1.5 * C_p - 4.0 * G_p - 1.5 * A_p
+                ballpoint_logit = 1.2 - 1.2 * (D_p - 0.85).abs() - 3.0 * G_p - 1.2 * A_p - 0.8 * C_p
+                fountain_logit = 4.2 * (A_p - 0.18) + 1.2 * S_p + 0.6 * D_p - 2.5 * G_p
+                pencil_logit = 6.5 * (G_p - 0.06) + 1.4 * (0.95 - D_p) - 3.5 * Ch_p - 1.2 * C_p
+                pen_logits_raw = torch.stack(
+                    [gel_logit, ballpoint_logit, fountain_logit, pencil_logit], dim=-1
+                )
+                prior_pen = self.prior_pen_logits.to(dtype=dtype).unsqueeze(0).expand(b, -1)
+                pen_logits_analytic = torch.where(has_ink.unsqueeze(-1), pen_logits_raw, prior_pen)
+            else:
+                phys_feats_patch = torch.zeros(b, 0, 10, device=device, dtype=dtype)
+                pen_logits_analytic = self.prior_pen_logits.to(dtype=dtype).unsqueeze(0).expand(b, -1).clone()
+
+            return ink_rgb_analytic, pen_logits_analytic, phys_feats_patch, has_ink
 
     def forward(self, reference: ReferenceBatch) -> MaterialPosterior:
         """Infer ``MaterialPosterior`` strictly from valid patches of ``ReferenceBatch``."""
@@ -304,50 +309,84 @@ class MaterialEstimator(nn.Module):
         patch_emb = pooled.reshape(b, n, -1) + self.phys_proj(phys_patch)
         patch_emb = torch.where(valid.unsqueeze(-1), patch_emb, torch.zeros_like(patch_emb))
 
-        # Precision-weighted Bayesian fusion for 24-D material parameters (padding-invariant).
-        obs_mu = torch.where(valid.unsqueeze(-1), self.param_mean_head(patch_emb), torch.zeros(b, n, self.param_dim, device=device, dtype=dtype))
-        obs_lv = torch.where(
-            valid.unsqueeze(-1),
-            self.param_logvar_head(patch_emb).clamp(self.logvar_min, self.logvar_max),
-            torch.zeros(b, n, self.param_dim, device=device, dtype=dtype),
-        )
-        obs_rel = torch.where(
-            valid,
-            torch.sigmoid(self.param_rel_head(patch_emb).squeeze(-1)),
-            torch.zeros(b, n, device=device, dtype=dtype),
-        )
+        # Precision-weighted Bayesian fusion for 24-D material parameters in FP32+ (padding-invariant).
+        work_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            p_emb_f = patch_emb.to(dtype=work_dtype)
+            prior_mu_f = prior_mu.to(dtype=work_dtype)
+            prior_lv_f = prior_lv.to(dtype=work_dtype)
+            ink_an_f = ink_analytic.to(dtype=work_dtype)
+            pen_an_f = pen_analytic.to(dtype=work_dtype)
 
-        tau_0 = torch.exp(-prior_lv)
-        obs_prec = torch.exp(-obs_lv)
-        w_rel = obs_rel.unsqueeze(-1)
-        delta_tau = (w_rel * obs_prec).sum(dim=1)
-        weighted_y = (w_rel * obs_prec * obs_mu).sum(dim=1)
-        delta_num = weighted_y - delta_tau * prior_mu
-        tau_post = tau_0 + delta_tau
-        params_post = prior_mu + delta_num / tau_post
-        logvar_post = prior_lv - torch.log1p(delta_tau / tau_0)
+            obs_mu = torch.where(
+                valid.unsqueeze(-1),
+                self.param_mean_head(patch_emb).to(dtype=work_dtype),
+                torch.zeros(b, n, self.param_dim, device=device, dtype=work_dtype),
+            )
+            obs_lv = torch.where(
+                valid.unsqueeze(-1),
+                self.param_logvar_head(patch_emb).to(dtype=work_dtype).clamp(self.logvar_min, self.logvar_max),
+                torch.zeros(b, n, self.param_dim, device=device, dtype=work_dtype),
+            )
+            obs_rel = torch.where(
+                valid,
+                torch.sigmoid(self.param_rel_head(patch_emb).to(dtype=work_dtype).squeeze(-1)),
+                torch.zeros(b, n, device=device, dtype=work_dtype),
+            )
 
-        # Page-level masked mean embedding for neural residual refinements.
-        v_f = valid.to(dtype)
-        v_cnt = v_f.sum(dim=1, keepdim=True)
-        page_emb = (patch_emb * v_f.unsqueeze(-1)).sum(dim=1) / v_cnt.clamp(min=1.0)
+            tau_0 = torch.exp(-prior_lv_f)
+            obs_prec = torch.exp(-obs_lv)
+            w_rel = obs_rel.unsqueeze(-1)
+            delta_tau = (w_rel * obs_prec).sum(dim=1)
+            weighted_y = (w_rel * obs_prec * obs_mu).sum(dim=1)
+            delta_num = weighted_y - delta_tau * prior_mu_f
+            tau_post = tau_0 + delta_tau
+            params_post = prior_mu_f + delta_num / tau_post
+            logvar_post = (prior_lv_f - torch.log1p(delta_tau / tau_0)).clamp(self.logvar_min, self.logvar_max)
 
-        pen_delta = torch.where(
-            has_ink.unsqueeze(-1), self.pen_delta_head(page_emb), torch.zeros_like(pen_analytic)
-        )
-        pen_logits = pen_analytic + self.pen_residual_scale * pen_delta
+            # Page-level masked mean embedding for neural residual refinements.
+            v_f = valid.to(work_dtype)
+            v_cnt = v_f.sum(dim=1, keepdim=True)
+            page_emb = (p_emb_f * v_f.unsqueeze(-1)).sum(dim=1) / v_cnt.clamp(min=1.0)
+            page_emb_head = page_emb.to(dtype=dtype)
 
-        ink_base_logit = torch.logit(ink_analytic.clamp(1e-3, 1.0 - 1e-3))
-        ink_delta = torch.where(
-            has_ink.unsqueeze(-1), self.ink_delta_head(page_emb), torch.zeros_like(ink_analytic)
-        )
-        ink_rgb_linear = torch.sigmoid(ink_base_logit + self.ink_residual_scale * ink_delta)
+            pen_delta = torch.where(
+                has_ink.unsqueeze(-1),
+                self.pen_delta_head(page_emb_head).to(dtype=work_dtype),
+                torch.zeros_like(pen_an_f),
+            )
+            pen_logits = pen_an_f + self.pen_residual_scale.to(dtype=work_dtype) * pen_delta
+
+            ink_base_logit = torch.logit(ink_an_f.clamp(1e-3, 1.0 - 1e-3))
+            ink_delta = torch.where(
+                has_ink.unsqueeze(-1),
+                self.ink_delta_head(page_emb_head).to(dtype=work_dtype),
+                torch.zeros_like(ink_an_f),
+            )
+            ink_rgb_linear = torch.sigmoid(ink_base_logit + self.ink_residual_scale.to(dtype=work_dtype) * ink_delta)
+
+        mat_meta: Dict[str, object] = {}
+        if bool(has_ink.any().item()):
+            ink0 = ink_rgb_linear[0].detach().cpu().tolist()
+            ink_sum = max(float(sum(ink0)), 1e-6)
+            chrom0 = [round(float(c) / ink_sum, 4) for c in ink0]
+            lum0 = 0.2126 * float(ink0[0]) + 0.7152 * float(ink0[1]) + 0.0722 * float(ink0[2])
+            sat0 = (max(ink0) - min(ink0)) / max(max(ink0), 1e-4)
+            dom_pen_idx = int(pen_logits[0].detach().argmax().item())
+            mat_meta["biometrics"] = {
+                "ink_rgb_linear": [round(float(c), 5) for c in ink0],
+                "ink_chromaticity": chrom0,
+                "ink_luminance_linear": round(lum0, 5),
+                "ink_saturation": round(sat0, 4),
+                "dominant_pen": PEN_TYPES[dom_pen_idx],
+            }
 
         return MaterialPosterior(
             pen_logits=pen_logits,
             ink_rgb_linear=ink_rgb_linear,
             params=params_post,
             logvar=logvar_post,
+            metadata=mat_meta,
         )
 
 
@@ -381,46 +420,52 @@ def material_posterior_distance(
     ink_weight: float = 4.0,
     param_weight: float = 0.25,
 ) -> torch.Tensor:
-    """Differentiable divergence between two ``MaterialPosterior``s (per-batch ``[B]``)."""
+    """Differentiable divergence between two ``MaterialPosterior``s (per-batch FP32+ ``[B]``)."""
     device = pred.pen_logits.device if isinstance(pred.pen_logits, torch.Tensor) else torch.device("cpu")
-    dtype = pred.pen_logits.dtype if isinstance(pred.pen_logits, torch.Tensor) else torch.float32
+    raw_dtype = pred.pen_logits.dtype if isinstance(pred.pen_logits, torch.Tensor) else torch.float32
+    dtype = torch.float64 if raw_dtype == torch.float64 else torch.float32
 
-    p_logits = _as_tensor(pred.pen_logits, device, dtype)
-    t_logits = _as_tensor(target.pen_logits, device, dtype)
-    p_ink = _as_tensor(pred.ink_rgb_linear, device, dtype)
-    t_ink = _as_tensor(target.ink_rgb_linear, device, dtype)
-    p_par = _as_tensor(pred.params, device, dtype)
-    t_par = _as_tensor(target.params, device, dtype)
-    p_lv = _as_tensor(pred.logvar, device, dtype)
-    t_lv = _as_tensor(target.logvar, device, dtype)
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        p_logits = _as_tensor(pred.pen_logits, device, dtype)
+        t_logits = _as_tensor(target.pen_logits, device, dtype)
+        p_ink = _as_tensor(pred.ink_rgb_linear, device, dtype)
+        t_ink = _as_tensor(target.ink_rgb_linear, device, dtype)
+        p_par = _as_tensor(pred.params, device, dtype)
+        t_par = _as_tensor(target.params, device, dtype)
+        p_lv = _as_tensor(pred.logvar, device, dtype)
+        t_lv = _as_tensor(target.logvar, device, dtype)
 
-    # Symmetric soft KL on pen type probabilities.
-    p_prob = F.softmax(p_logits, dim=-1)
-    t_prob = F.softmax(t_logits, dim=-1)
-    p_logp = F.log_softmax(p_logits, dim=-1)
-    t_logp = F.log_softmax(t_logits, dim=-1)
-    pen_sym_kl = 0.5 * (
-        (t_prob * (t_logp - p_logp)).sum(dim=-1) + (p_prob * (p_logp - t_logp)).sum(dim=-1)
-    )
+        # Symmetric soft KL on pen type probabilities.
+        p_prob = F.softmax(p_logits, dim=-1)
+        t_prob = F.softmax(t_logits, dim=-1)
+        p_logp = F.log_softmax(p_logits, dim=-1)
+        t_logp = F.log_softmax(t_logits, dim=-1)
+        pen_sym_kl = (
+            0.5 * ((t_prob * (t_logp - p_logp)).sum(dim=-1) + (p_prob * (p_logp - t_logp)).sum(dim=-1))
+        ).clamp(min=0.0)
 
-    ink_err = ((p_ink - t_ink) ** 2).mean(dim=-1) + (p_ink - t_ink).abs().mean(dim=-1)
-    par_sym_kl = 0.5 * (
-        gaussian_kl_divergence(p_par, p_lv, t_par, t_lv, reduce_dims=(-1,))
-        + gaussian_kl_divergence(t_par, t_lv, p_par, p_lv, reduce_dims=(-1,))
-    )
-    return pen_weight * pen_sym_kl + ink_weight * ink_err + param_weight * par_sym_kl
+        ink_err = (p_ink - t_ink).pow(2).mean(dim=-1) + (p_ink - t_ink).abs().mean(dim=-1)
+        par_sym_kl = 0.5 * (
+            gaussian_kl_divergence(p_par, p_lv, t_par, t_lv, reduce_dims=(-1,))
+            + gaussian_kl_divergence(t_par, t_lv, p_par, p_lv, reduce_dims=(-1,))
+        )
+        return pen_weight * pen_sym_kl + ink_weight * ink_err + param_weight * par_sym_kl
 
 
 def _cross_covariance_penalty(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Normalized squared Frobenius cross-covariance between ``a [B, Da]`` and ``b [B, Db]``."""
-    if a.shape[0] < 2:
-        return torch.zeros((), device=a.device, dtype=a.dtype)
-    a_c = a - a.mean(dim=0, keepdim=True)
-    b_c = b - b.mean(dim=0, keepdim=True)
-    a_n = a_c / (a_c.std(dim=0, keepdim=True, unbiased=False) + 1e-4)
-    b_n = b_c / (b_c.std(dim=0, keepdim=True, unbiased=False) + 1e-4)
-    cov = (a_n.T @ b_n) / float(a.shape[0])
-    return (cov * cov).mean()
+    """Normalized squared Frobenius cross-covariance between ``a [B, Da]`` and ``b [B, Db]`` (FP32+)."""
+    work_dtype = torch.float64 if a.dtype == torch.float64 else torch.float32
+    with torch.amp.autocast(device_type=a.device.type, enabled=False):
+        af = a.to(dtype=work_dtype)
+        bf = b.to(dtype=work_dtype)
+        if af.shape[0] < 2:
+            return torch.zeros((), device=af.device, dtype=work_dtype)
+        a_c = af - af.mean(dim=0, keepdim=True)
+        b_c = bf - bf.mean(dim=0, keepdim=True)
+        a_n = a_c / (a_c.std(dim=0, keepdim=True, unbiased=False) + 1e-4)
+        b_n = b_c / (b_c.std(dim=0, keepdim=True, unbiased=False) + 1e-4)
+        cov = (a_n.T @ b_n) / float(af.shape[0])
+        return (cov * cov).mean()
 
 
 class DisentanglementLoss(nn.Module):

@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Sequence
 
+from openwriting.compiler.layout import compute_glyph_box_mm
 from openwriting.contracts.document_graph import (
     ConstraintFlag,
     DocumentGraph,
@@ -383,12 +384,12 @@ def _measure(node: MathNode, font_mm: float) -> MathBox:
     if isinstance(node, MathRoot):
         rad_box = _measure(node.radicand, font_mm * 0.94)
         radical_w = 0.65 * font_mm
-        pad_top = 0.25 * font_mm
+        pad_top = 0.38 * font_mm
         deg_w = 0.0
         if node.degree is not None:
             deg_w = _measure(node.degree, font_mm * 0.55).width_mm * 0.6
         return MathBox(
-            width_mm=deg_w + radical_w + rad_box.width_mm + 0.2 * font_mm,
+            width_mm=deg_w + radical_w + rad_box.width_mm + 0.28 * font_mm,
             ascent_mm=rad_box.ascent_mm + pad_top,
             descent_mm=rad_box.descent_mm,
         )
@@ -466,12 +467,17 @@ def _emit(
             payload["expected_numeric"] = node.text
         y0 = axis_y - box.ascent_mm
         y1 = axis_y + box.descent_mm
+        gx0, g_y0, gx1, g_y1 = (
+            compute_glyph_box_mm(node.text, x0, box.width_mm, y0, y1, axis_y + 0.16 * font_mm)
+            if len(node.text) == 1 and node.text in ".,·，。、:：;；"
+            else (x0, y0, x0 + box.width_mm, y1)
+        )
         nid = builder.add_node(
             NodeType.GLYPH,
-            [x0, y0, x0 + box.width_mm, y1],
+            [gx0, g_y0, gx1, g_y1],
             parent_id=parent_id,
             content=node.text,
-            anchor_mm=[x0 + 0.5 * box.width_mm, axis_y],
+            anchor_mm=[0.5 * (gx0 + gx1), axis_y],
             constraints=flags,
             payload=payload,
         )
@@ -598,12 +604,15 @@ def _emit(
         rad_font = font_mm * 0.94
         rad_box = _measure(node.radicand, rad_font)
         radical_w = 0.65 * font_mm
+        overbar_h = max(0.32, 0.07 * font_mm)
         deg_w = 0.0
         if node.degree is not None:
             deg_w = _measure(node.degree, font_mm * 0.55).width_mm * 0.6
 
         ry0 = axis_y - box.ascent_mm
         ry1 = axis_y + box.descent_mm
+        hook_x0 = x0 + deg_w
+        hook_x1 = hook_x0 + radical_w
         root_id = builder.add_node(
             NodeType.ROOT,
             [x0, ry0, x0 + box.width_mm, ry1],
@@ -615,19 +624,46 @@ def _emit(
         )
         rad_sym_id = builder.add_node(
             NodeType.RADICAL,
-            [x0 + deg_w, ry0, x0 + deg_w + radical_w, ry1],
+            [hook_x0, ry0, hook_x1, ry1],
             parent_id=root_id,
             content="√",
-            anchor_mm=[x0 + deg_w + 0.5 * radical_w, axis_y],
+            anchor_mm=[hook_x1, ry0 + 0.5 * overbar_h],
             constraints=leaf_flags,
             payload={"role": "radical_sign"},
         )
         leaf_ids.append(rad_sym_id)
-        radicand_x0 = x0 + deg_w + radical_w + 0.08 * font_mm
-        radicand_id, _ = _emit(
+
+        # Explicit connected horizontal overbar RULE spanning the full radicand width
+        overbar_x0 = max(hook_x0, hook_x1 - 0.08 * font_mm)
+        overbar_x1 = x0 + box.width_mm
+        overbar_id = builder.add_node(
+            NodeType.RULE,
+            [overbar_x0, ry0, overbar_x1, ry0 + overbar_h],
+            parent_id=root_id,
+            content="—",
+            anchor_mm=[0.5 * (overbar_x0 + overbar_x1), ry0 + 0.5 * overbar_h],
+            constraints=leaf_flags,
+            payload={"role": "radical_overbar", "orientation": "horizontal"},
+        )
+        leaf_ids.append(overbar_id)
+        builder.add_edge(rad_sym_id, overbar_id, EdgeType.CONNECTED_TO)
+
+        radicand_x0 = hook_x1 + 0.08 * font_mm
+        rad_y0 = max(ry0 + overbar_h + 0.14 * font_mm, axis_y - rad_box.ascent_mm)
+        rad_y1 = axis_y + rad_box.descent_mm
+        radicand_group = builder.add_node(
+            NodeType.FORMULA,
+            [radicand_x0, rad_y0, radicand_x0 + rad_box.width_mm, rad_y1],
+            parent_id=root_id,
+            content=_flatten_text(node.radicand),
+            anchor_mm=[radicand_x0 + 0.5 * rad_box.width_mm, axis_y],
+            constraints=base_flags,
+            payload={"role": "radicand"},
+        )
+        _emit(
             node.radicand,
             builder,
-            root_id,
+            radicand_group,
             radicand_x0,
             axis_y,
             rad_font,
@@ -635,7 +671,8 @@ def _emit(
             template_locked=template_locked,
             leaf_ids=leaf_ids,
         )
-        builder.add_edge(rad_sym_id, radicand_id, EdgeType.CONNECTED_TO)
+        builder.add_edge(rad_sym_id, radicand_group, EdgeType.CONNECTED_TO)
+        builder.add_edge(overbar_id, radicand_group, EdgeType.ABOVE)
         if node.degree is not None:
             deg_font = font_mm * 0.55
             deg_id, _ = _emit(
@@ -801,16 +838,22 @@ def compile_math(
     handwritten: bool = True,
     template_locked: bool = False,
     center_width_mm: float | None = None,
+    max_width_mm: float | None = None,
 ) -> MathCompileResult:
     """Compile a 2D LaTeX/Unicode math expression into `builder` under `parent_id`."""
     ast = parse_math_ast(expr)
-    box = _measure(ast, font_size_mm)
+    pad = 0.6 if display else 0.25
+    effective_font = float(font_size_mm)
+    box = _measure(ast, effective_font)
+    if max_width_mm is not None and (box.width_mm + 2.0 * pad) > max_width_mm and box.width_mm > 0:
+        avail = max(4.0, float(max_width_mm) - 2.0 * pad)
+        effective_font = max(3.6, effective_font * (avail / box.width_mm))
+        box = _measure(ast, effective_font)
 
     start_x = x0_mm
     if display and center_width_mm is not None and center_width_mm > box.width_mm:
         start_x = x0_mm + 0.5 * (center_width_mm - box.width_mm)
 
-    pad = 0.6 if display else 0.25
     fx0 = start_x
     fy0 = y0_mm
     fx1 = fx0 + box.width_mm + 2.0 * pad
@@ -840,7 +883,7 @@ def compile_math(
         formula_id,
         fx0 + pad,
         axis_y,
-        font_size_mm,
+        effective_font,
         handwritten=handwritten,
         template_locked=template_locked,
         leaf_ids=leaf_ids,

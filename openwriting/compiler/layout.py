@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
 
 from openwriting.contracts.document_graph import (
     ConstraintFlag,
@@ -14,6 +18,94 @@ from openwriting.contracts.document_graph import (
 
 _NUMERIC_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?")
 
+_CJK_FONT_CANDIDATES: tuple[str, ...] = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/truetype/arphic/uming.ttc",
+    "/usr/share/fonts/truetype/arphic/ukai.ttc",
+    "/usr/share/fonts/opentype/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+    "/usr/share/fonts/opentype/adobe-source-han-serif/SourceHanSerifCN-Regular.otf",
+    "/System/Library/Fonts/PingFang.ttc",
+)
+
+_CJK_FONT_PATTERNS: tuple[str, ...] = (
+    "*NotoSansCJK*",
+    "*NotoSerifCJK*",
+    "*SourceHanSans*",
+    "*SourceHanSerif*",
+    "*wqy-zenhei*",
+    "*wqy-microhei*",
+    "*DroidSansFallback*",
+    "*uming*",
+    "*ukai*",
+    "*SimHei*",
+    "*SimSun*",
+)
+
+
+@lru_cache(maxsize=1)
+def find_cjk_font_path() -> str | None:
+    """Locate a CJK-capable TrueType/OpenType font on Linux/Colab/macOS."""
+    for cand in _CJK_FONT_CANDIDATES:
+        if Path(cand).is_file():
+            return cand
+
+    for root_str in ("/usr/share/fonts", "/usr/local/share/fonts"):
+        root = Path(root_str)
+        if not root.is_dir():
+            continue
+        for pat in _CJK_FONT_PATTERNS:
+            matches = sorted(
+                p
+                for p in root.rglob(pat)
+                if p.is_file() and p.suffix.lower() in {".ttc", ".ttf", ".otf"}
+            )
+            if matches:
+                regular = [p for p in matches if "regular" in p.name.lower()]
+                return str(regular[0] if regular else matches[0])
+
+    try:
+        proc = subprocess.run(
+            ["fc-match", "-f", "%{file}\n", "sans:lang=zh"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        matched = proc.stdout.strip().splitlines()[0].strip() if proc.stdout.strip() else ""
+        if matched and Path(matched).is_file():
+            return matched
+    except Exception:
+        pass
+
+    for fallback in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ):
+        if Path(fallback).is_file():
+            return fallback
+    return None
+
+
+def load_cjk_font(size_px: int) -> Any:
+    """Load a PIL FreeType font covering Chinese CJK + ASCII glyphs cleanly."""
+    from PIL import ImageFont
+
+    px = max(8, int(size_px))
+    font_path = find_cjk_font_path()
+    if font_path is not None:
+        try:
+            return ImageFont.truetype(font_path, size=px)
+        except Exception:
+            pass
+    return ImageFont.load_default()
+
 
 @dataclass(frozen=True)
 class PageSpec:
@@ -21,16 +113,16 @@ class PageSpec:
 
     width_mm: float = 210.0
     height_mm: float = 297.0
-    margin_left_mm: float = 20.0
-    margin_right_mm: float = 20.0
-    margin_top_mm: float = 18.0
-    margin_bottom_mm: float = 18.0
-    line_height_mm: float = 10.0
-    paragraph_gap_mm: float = 4.0
-    cjk_advance_mm: float = 6.2
-    ascii_advance_mm: float = 3.5
+    margin_left_mm: float = 18.0
+    margin_right_mm: float = 18.0
+    margin_top_mm: float = 16.0
+    margin_bottom_mm: float = 16.0
+    line_height_mm: float = 10.2
+    paragraph_gap_mm: float = 3.6
+    cjk_advance_mm: float = 6.6
+    ascii_advance_mm: float = 3.8
     space_advance_mm: float = 2.2
-    glyph_height_mm: float = 6.2
+    glyph_height_mm: float = 6.8
 
     @property
     def content_width_mm(self) -> float:
@@ -66,15 +158,78 @@ def estimate_char_advance_mm(ch: str, spec: PageSpec, scale: float = 1.0) -> flo
     """Deterministic character advance width in mm."""
     if ch.isspace():
         return spec.space_advance_mm * scale
+    if ch in "，。、；：！？":
+        return spec.cjk_advance_mm * 0.62 * scale
+    if ch in "（）【】《》“”‘’":
+        return spec.cjk_advance_mm * 0.68 * scale
     if is_cjk_char(ch):
         return spec.cjk_advance_mm * scale
     if ch in "ΔΣΩΠαβγθπσω±×÷≈≤≥≠→":
         return spec.ascii_advance_mm * 1.25 * scale
-    if ch in "ilI.,:;'|!()[]":
-        return spec.ascii_advance_mm * 0.65 * scale
+    if ch in ".,·":
+        return max(1.3 * scale, spec.ascii_advance_mm * 0.48 * scale)
+    if ch in "ilI:;'|!()[]":
+        return spec.ascii_advance_mm * 0.62 * scale
     if ch in "mwMW":
         return spec.ascii_advance_mm * 1.25 * scale
     return spec.ascii_advance_mm * scale
+
+
+def compute_glyph_box_mm(
+    ch: str,
+    cursor_x: float,
+    adv: float,
+    gy0: float,
+    gy1: float,
+    baseline_y: float,
+) -> tuple[float, float, float, float]:
+    """Compute realistic glyph bounding box [x0, y0, x1, y1] in mm."""
+    glyph_h = max(gy1 - gy0, 1.0)
+
+    if ch == ".":
+        h = max(0.80, min(1.6, 0.22 * glyph_h))
+        w = max(0.80, min(adv * 0.72, 0.24 * glyph_h))
+        cx = cursor_x + 0.5 * adv
+        by1 = min(gy1, baseline_y)
+        by0 = max(gy0, by1 - h)
+        return (cx - 0.5 * w, by0, cx + 0.5 * w, by1)
+
+    if ch == "·":
+        h = max(0.80, min(1.5, 0.22 * glyph_h))
+        w = max(0.80, min(adv * 0.70, 0.22 * glyph_h))
+        cx = cursor_x + 0.5 * adv
+        cy = 0.5 * (gy0 + gy1)
+        return (cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h)
+
+    if ch == "。":
+        h = max(1.05, min(2.3, 0.32 * glyph_h))
+        w = max(1.05, min(adv * 0.65, 0.34 * glyph_h))
+        gx0 = cursor_x + 0.14 * adv
+        by1 = min(gy1, baseline_y)
+        by0 = max(gy0, by1 - h)
+        return (gx0, by0, gx0 + w, by1)
+
+    if ch in ",，、":
+        h = max(1.05, min(2.4, 0.35 * glyph_h))
+        w = max(0.95, min(adv * 0.62, 0.32 * glyph_h))
+        gx0 = cursor_x + (0.14 * adv if ch in "，、" else 0.5 * (adv - w))
+        by1 = min(gy1 + 0.2, baseline_y + 0.15 * h)
+        by0 = max(gy0, by1 - h)
+        return (gx0, by0, gx0 + w, by1)
+
+    if ch in ":：;；":
+        h = max(1.5, min(3.6, 0.54 * glyph_h))
+        w = max(0.90, min(adv * 0.52, 0.28 * glyph_h))
+        gx0 = cursor_x + (0.16 * adv if ch in "：；" else 0.5 * (adv - w))
+        cy = gy0 + 0.58 * glyph_h
+        by0 = max(gy0, cy - 0.5 * h)
+        by1 = min(gy1, by0 + h)
+        return (gx0, by0, gx0 + w, by1)
+
+    pad = min(0.22 * adv, 0.45)
+    gx0 = cursor_x + 0.3 * pad
+    gx1 = max(gx0 + 0.8, cursor_x + adv - 0.3 * pad)
+    return (gx0, gy0, gx1, gy1)
 
 
 def _numeric_char_spans(text: str) -> dict[int, str]:
@@ -160,9 +315,9 @@ def layout_text_line(
             if ch.isspace():
                 cursor_x += adv
                 continue
-            pad = min(0.25 * adv, 0.5)
-            gx0 = cursor_x + 0.3 * pad
-            gx1 = max(gx0 + 0.8, cursor_x + adv - 0.3 * pad)
+            gx0, g_y0, gx1, g_y1 = compute_glyph_box_mm(
+                ch, cursor_x, adv, gy0, gy1, baseline_y
+            )
             g_flags = ConstraintFlag.ALIGN_BASELINE
             g_payload: dict[str, object] = {"role": role, "char_index": orig_idx}
             if template_locked:
@@ -178,7 +333,7 @@ def layout_text_line(
 
             gid = builder.add_node(
                 NodeType.GLYPH,
-                [gx0, gy0, gx1, gy1],
+                [gx0, g_y0, gx1, g_y1],
                 parent_id=line_node,
                 content=ch,
                 anchor_mm=[0.5 * (gx0 + gx1), baseline_y],

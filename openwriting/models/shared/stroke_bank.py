@@ -71,28 +71,131 @@ def _quad_to_cubic(
 
 
 def _polyline_to_beziers(pts: Sequence[Tuple[float, float]]) -> List[np.ndarray]:
-    """Convert a 2D polyline into smooth cubic Bézier segments."""
+    """Convert a 2D polyline into smooth, corner-preserving cubic Bézier segments.
+
+    Splits at sharp interior corners (turn angle > ~56 deg, e.g. 横折, 2, 4, 7, Δ)
+    and clamps Catmull-Rom handle lengths so curves NEVER overshoot into loops.
+    """
     arr = np.asarray(pts, dtype=np.float32)
     if len(arr) < 2:
         p = arr[0] if len(arr) == 1 else np.array([0.5, 0.5], dtype=np.float32)
-        return [_line_to_bezier((float(p[0]), float(p[1])), (float(p[0]) + 0.04, float(p[1]) + 0.04))]
+        return [_line_to_bezier((float(p[0]), float(p[1])), (float(p[0]) + 0.03, float(p[1]) + 0.015))]
     if len(arr) == 2:
         return [_line_to_bezier(tuple(arr[0]), tuple(arr[1]))]
-    if len(arr) == 3:
-        return [_quad_to_cubic(tuple(arr[0]), tuple(arr[1]), tuple(arr[2]))]
 
-    # Catmull-Rom to cubic Bézier for >= 4 points so curves pass cleanly through every knot
-    segs: List[np.ndarray] = []
+    # Detect sharp interior corners where incoming and outgoing directions turn sharply
+    corner_indices: List[int] = [0]
     n = len(arr)
-    for i in range(n - 1):
-        p0 = arr[max(i - 1, 0)]
-        p1 = arr[i]
-        p2 = arr[i + 1]
-        p3 = arr[min(i + 2, n - 1)]
-        c1 = p1 + (p2 - p0) / 6.0
-        c2 = p2 - (p3 - p1) / 6.0
-        segs.append(np.stack([p1, c1, c2, p2], axis=0).astype(np.float32))
-    return segs
+    for i in range(1, n - 1):
+        v1 = arr[i] - arr[i - 1]
+        v2 = arr[i + 1] - arr[i]
+        l1 = float(np.linalg.norm(v1))
+        l2 = float(np.linalg.norm(v2))
+        if l1 < 1e-5 or l2 < 1e-5:
+            continue
+        cos_ang = float(np.dot(v1, v2)) / (l1 * l2)
+        if cos_ang < 0.55:
+            corner_indices.append(i)
+    corner_indices.append(n - 1)
+
+    segs: List[np.ndarray] = []
+    for c_idx in range(len(corner_indices) - 1):
+        sub = arr[corner_indices[c_idx] : corner_indices[c_idx + 1] + 1]
+        m = len(sub)
+        if m < 2:
+            continue
+        if m == 2:
+            segs.append(_line_to_bezier(tuple(sub[0]), tuple(sub[1])))
+            continue
+        if m == 3:
+            segs.append(_quad_to_cubic(tuple(sub[0]), tuple(sub[1]), tuple(sub[2])))
+            continue
+        # Smooth corner-free sub-chain: Catmull-Rom with clamped handle lengths
+        for i in range(m - 1):
+            p0 = sub[max(i - 1, 0)]
+            p1 = sub[i]
+            p2 = sub[i + 1]
+            p3 = sub[min(i + 2, m - 1)]
+            seg_len = float(np.linalg.norm(p2 - p1))
+            max_handle = max(0.42 * seg_len, 1e-4)
+            h1 = (p2 - p0) / 6.0
+            h1_norm = float(np.linalg.norm(h1))
+            if h1_norm > max_handle:
+                h1 = h1 * (max_handle / h1_norm)
+            h2 = (p3 - p1) / 6.0
+            h2_norm = float(np.linalg.norm(h2))
+            if h2_norm > max_handle:
+                h2 = h2 * (max_handle / h2_norm)
+            c1 = p1 + h1
+            c2 = p2 - h2
+            segs.append(np.stack([p1, c1, c2, p2], axis=0).astype(np.float32))
+    return segs if segs else [_line_to_bezier(tuple(arr[0]), tuple(arr[-1]))]
+
+
+def _simplify_polyline_dp(
+    pts: np.ndarray,
+    eps: float = 0.016,
+    max_knots: int = 7,
+) -> List[Tuple[float, float]]:
+    """Corner-preserving Ramer-Douglas-Peucker polyline simplification."""
+    arr = np.asarray(pts, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] < 2 or len(arr) == 0:
+        return []
+    xy = arr[:, :2]
+    # Deduplicate consecutive identical points
+    dedup = [xy[0]]
+    for pt in xy[1:]:
+        if float(np.linalg.norm(pt - dedup[-1])) > 1e-5:
+            dedup.append(pt)
+    xy = np.stack(dedup, axis=0)
+    if len(xy) == 1:
+        x, y = float(xy[0, 0]), float(xy[0, 1])
+        return [(x, y), (x + 0.025, y + 0.01)]
+    if len(xy) <= 2:
+        return [(float(p[0]), float(p[1])) for p in xy]
+
+    def _dp_mask(points: np.ndarray, tol: float) -> np.ndarray:
+        n_pts = len(points)
+        keep = np.zeros((n_pts,), dtype=bool)
+        keep[0] = True
+        keep[-1] = True
+        stack: List[Tuple[int, int]] = [(0, n_pts - 1)]
+        while stack:
+            lo, hi = stack.pop()
+            if hi <= lo + 1:
+                continue
+            a = points[lo]
+            b = points[hi]
+            ab = b - a
+            ab_len2 = float(np.dot(ab, ab))
+            sub = points[lo + 1 : hi]
+            if ab_len2 < 1e-10:
+                dists = np.linalg.norm(sub - a[None, :], axis=-1)
+            else:
+                t = np.clip(((sub - a[None, :]) @ ab) / ab_len2, 0.0, 1.0)
+                proj = a[None, :] + t[:, None] * ab[None, :]
+                dists = np.linalg.norm(sub - proj, axis=-1)
+            best_rel = int(np.argmax(dists))
+            if float(dists[best_rel]) > tol:
+                mid = lo + 1 + best_rel
+                keep[mid] = True
+                stack.append((lo, mid))
+                stack.append((mid, hi))
+        return keep
+
+    cur_eps = float(eps)
+    keep = _dp_mask(xy, cur_eps)
+    for _ in range(8):
+        if int(keep.sum()) <= max_knots:
+            break
+        cur_eps *= 1.45
+        keep = _dp_mask(xy, cur_eps)
+
+    simplified = xy[keep]
+    if len(simplified) > max_knots:
+        idx = np.linspace(0, len(simplified) - 1, max_knots, dtype=np.int64)
+        simplified = simplified[idx]
+    return [(float(p[0]), float(p[1])) for p in simplified]
 
 
 def _arc_beziers(
@@ -196,17 +299,17 @@ def _build_builtin_glyph_strokes() -> Dict[str, List[List[Tuple[float, float]]]]
     """Canonical multi-stroke polylines in [0, 1]^2 for ASCII, digits, Greek, math, and key CJK."""
     g: Dict[str, List[List[Tuple[float, float]]]] = {}
 
-    # Digits 0-9
-    g["0"] = [[(0.50, 0.12), (0.22, 0.25), (0.18, 0.55), (0.28, 0.85), (0.52, 0.90), (0.78, 0.78), (0.82, 0.45), (0.72, 0.18), (0.50, 0.12)]]
-    g["1"] = [[(0.32, 0.28), (0.52, 0.12), (0.52, 0.88)], [(0.30, 0.88), (0.74, 0.88)]]
-    g["2"] = [[(0.22, 0.30), (0.35, 0.14), (0.65, 0.14), (0.78, 0.30), (0.68, 0.52), (0.22, 0.88), (0.82, 0.88)]]
-    g["3"] = [[(0.24, 0.22), (0.55, 0.12), (0.76, 0.26), (0.62, 0.46), (0.44, 0.48), (0.70, 0.54), (0.78, 0.74), (0.56, 0.90), (0.22, 0.82)]]
-    g["4"] = [[(0.64, 0.12), (0.20, 0.62), (0.84, 0.62)], [(0.64, 0.14), (0.64, 0.90)]]
-    g["5"] = [[(0.76, 0.14), (0.28, 0.14), (0.24, 0.48), (0.56, 0.44), (0.78, 0.60), (0.74, 0.82), (0.46, 0.90), (0.22, 0.82)]]
-    g["6"] = [[(0.72, 0.16), (0.44, 0.18), (0.22, 0.48), (0.22, 0.76), (0.48, 0.90), (0.76, 0.78), (0.74, 0.56), (0.48, 0.48), (0.24, 0.60)]]
-    g["7"] = [[(0.20, 0.16), (0.80, 0.16), (0.42, 0.90)]]
-    g["8"] = [[(0.50, 0.48), (0.26, 0.34), (0.32, 0.14), (0.68, 0.14), (0.74, 0.34), (0.50, 0.48), (0.22, 0.66), (0.30, 0.88), (0.70, 0.88), (0.78, 0.66), (0.50, 0.48)]]
-    g["9"] = [[(0.76, 0.34), (0.60, 0.14), (0.32, 0.18), (0.22, 0.38), (0.42, 0.54), (0.74, 0.44), (0.76, 0.34), (0.66, 0.72), (0.46, 0.90), (0.24, 0.86)]]
+    # Digits 0-9 (clean unambiguous handwritten proportions with horizontal breathing room)
+    g["0"] = [[(0.50, 0.14), (0.26, 0.24), (0.20, 0.52), (0.28, 0.80), (0.50, 0.88), (0.74, 0.78), (0.80, 0.48), (0.72, 0.20), (0.50, 0.14)]]
+    g["1"] = [[(0.36, 0.26), (0.52, 0.14), (0.52, 0.88)]]
+    g["2"] = [[(0.24, 0.30), (0.38, 0.14), (0.64, 0.14), (0.76, 0.28), (0.66, 0.48), (0.22, 0.86), (0.80, 0.86)]]
+    g["3"] = [[(0.24, 0.24), (0.48, 0.14), (0.74, 0.24), (0.66, 0.42), (0.44, 0.48), (0.70, 0.54), (0.78, 0.72), (0.56, 0.88), (0.22, 0.80)]]
+    g["4"] = [[(0.64, 0.14), (0.20, 0.62), (0.82, 0.62)], [(0.64, 0.14), (0.64, 0.88)]]
+    g["5"] = [[(0.28, 0.16), (0.24, 0.46), (0.54, 0.44), (0.76, 0.60), (0.72, 0.80), (0.48, 0.88), (0.22, 0.80)], [(0.28, 0.16), (0.76, 0.16)]]
+    g["6"] = [[(0.70, 0.16), (0.44, 0.20), (0.24, 0.48), (0.24, 0.74), (0.48, 0.88), (0.74, 0.76), (0.72, 0.54), (0.48, 0.48), (0.24, 0.60)]]
+    g["7"] = [[(0.22, 0.16), (0.78, 0.16), (0.42, 0.88)]]
+    g["8"] = [[(0.50, 0.48), (0.28, 0.34), (0.32, 0.16), (0.68, 0.16), (0.72, 0.34), (0.50, 0.48), (0.24, 0.66), (0.32, 0.88), (0.68, 0.88), (0.76, 0.66), (0.50, 0.48)]]
+    g["9"] = [[(0.74, 0.32), (0.58, 0.14), (0.32, 0.18), (0.24, 0.38), (0.44, 0.52), (0.72, 0.42), (0.74, 0.32), (0.64, 0.70), (0.44, 0.88)]]
 
     # Common lowercase & uppercase Latin + physics symbols
     g["a"] = [[(0.70, 0.44), (0.48, 0.36), (0.24, 0.52), (0.26, 0.80), (0.52, 0.88), (0.72, 0.70)], [(0.72, 0.40), (0.72, 0.88)]]
@@ -215,10 +318,10 @@ def _build_builtin_glyph_strokes() -> Dict[str, List[List[Tuple[float, float]]]]
     g["d"] = [[(0.72, 0.48), (0.44, 0.38), (0.22, 0.58), (0.28, 0.84), (0.56, 0.88), (0.72, 0.74)], [(0.72, 0.12), (0.72, 0.88)]]
     g["e"] = [[(0.24, 0.62), (0.76, 0.60), (0.70, 0.40), (0.42, 0.38), (0.22, 0.58), (0.28, 0.84), (0.58, 0.88), (0.76, 0.80)]]
     g["f"] = [[(0.72, 0.16), (0.52, 0.12), (0.42, 0.28), (0.42, 0.88)], [(0.24, 0.46), (0.68, 0.46)]]
-    g["g"] = [[(0.72, 0.44), (0.46, 0.36), (0.24, 0.54), (0.30, 0.78), (0.58, 0.80), (0.72, 0.64)], [(0.72, 0.40), (0.72, 0.90), (0.50, 0.98), (0.26, 0.92)]]
+    g["g"] = [[(0.72, 0.44), (0.46, 0.36), (0.24, 0.54), (0.30, 0.78), (0.58, 0.80), (0.72, 0.64)], [(0.72, 0.40), (0.72, 0.90), (0.50, 0.96), (0.26, 0.92)]]
     g["h"] = [[(0.24, 0.12), (0.24, 0.88)], [(0.24, 0.56), (0.46, 0.40), (0.72, 0.48), (0.74, 0.88)]]
-    g["i"] = [[(0.50, 0.42), (0.50, 0.88)], [(0.48, 0.20), (0.52, 0.24)]]
-    g["j"] = [[(0.56, 0.42), (0.56, 0.88), (0.42, 0.96), (0.26, 0.90)], [(0.54, 0.20), (0.58, 0.24)]]
+    g["i"] = [[(0.50, 0.42), (0.50, 0.88)], [(0.50, 0.195), (0.465, 0.215), (0.50, 0.235), (0.535, 0.215), (0.50, 0.195)]]
+    g["j"] = [[(0.56, 0.42), (0.56, 0.88), (0.42, 0.96), (0.26, 0.90)], [(0.56, 0.195), (0.525, 0.215), (0.56, 0.235), (0.595, 0.215), (0.56, 0.195)]]
     g["k"] = [[(0.24, 0.12), (0.24, 0.88)], [(0.74, 0.40), (0.26, 0.64)], [(0.42, 0.56), (0.76, 0.88)]]
     g["l"] = [[(0.48, 0.12), (0.48, 0.86), (0.60, 0.88)]]
     g["m"] = [[(0.14, 0.42), (0.14, 0.88)], [(0.14, 0.54), (0.34, 0.40), (0.50, 0.52), (0.50, 0.88)], [(0.50, 0.54), (0.70, 0.40), (0.86, 0.52), (0.86, 0.88)]]
@@ -230,13 +333,13 @@ def _build_builtin_glyph_strokes() -> Dict[str, List[List[Tuple[float, float]]]]
     g["s"] = [[(0.74, 0.44), (0.50, 0.36), (0.26, 0.46), (0.34, 0.60), (0.66, 0.66), (0.74, 0.80), (0.48, 0.88), (0.24, 0.82)]]
     g["t"] = [[(0.46, 0.16), (0.46, 0.82), (0.60, 0.88), (0.74, 0.84)], [(0.26, 0.42), (0.70, 0.42)]]
     g["u"] = [[(0.24, 0.42), (0.26, 0.78), (0.46, 0.88), (0.70, 0.74)], [(0.72, 0.42), (0.74, 0.88)]]
-    g["v"] = [[(0.20, 0.42), (0.48, 0.88), (0.80, 0.42)]]
+    g["v"] = [[(0.22, 0.42), (0.50, 0.88), (0.78, 0.42)]]
     g["w"] = [[(0.14, 0.42), (0.32, 0.88), (0.50, 0.56), (0.68, 0.88), (0.86, 0.42)]]
     g["x"] = [[(0.22, 0.42), (0.78, 0.88)], [(0.78, 0.42), (0.22, 0.88)]]
     g["y"] = [[(0.22, 0.42), (0.50, 0.78)], [(0.78, 0.42), (0.36, 0.96)]]
     g["z"] = [[(0.22, 0.44), (0.76, 0.44), (0.22, 0.88), (0.78, 0.88)]]
 
-    # Uppercase Latin (common physics variables + general fallback)
+    # Complete uppercase Latin A-Z
     g["A"] = [[(0.50, 0.12), (0.18, 0.88)], [(0.50, 0.12), (0.82, 0.88)], [(0.30, 0.62), (0.70, 0.62)]]
     g["B"] = [[(0.24, 0.14), (0.24, 0.88)], [(0.24, 0.14), (0.64, 0.16), (0.72, 0.34), (0.56, 0.48), (0.24, 0.48), (0.68, 0.54), (0.78, 0.72), (0.60, 0.88), (0.24, 0.88)]]
     g["C"] = [[(0.78, 0.24), (0.50, 0.12), (0.22, 0.34), (0.20, 0.66), (0.46, 0.88), (0.78, 0.78)]]
@@ -245,12 +348,15 @@ def _build_builtin_glyph_strokes() -> Dict[str, List[List[Tuple[float, float]]]]
     g["F"] = [[(0.26, 0.14), (0.26, 0.88)], [(0.26, 0.14), (0.76, 0.14)], [(0.26, 0.50), (0.66, 0.50)]]
     g["G"] = [[(0.76, 0.24), (0.48, 0.12), (0.22, 0.36), (0.24, 0.72), (0.52, 0.88), (0.78, 0.76), (0.78, 0.54), (0.52, 0.54)]]
     g["H"] = [[(0.24, 0.14), (0.24, 0.88)], [(0.76, 0.14), (0.76, 0.88)], [(0.24, 0.50), (0.76, 0.50)]]
-    g["I"] = [[(0.32, 0.14), (0.68, 0.14)], [(0.50, 0.14), (0.50, 0.88)], [(0.32, 0.88), (0.68, 0.88)]]
+    g["I"] = [[(0.34, 0.14), (0.66, 0.14)], [(0.50, 0.14), (0.50, 0.88)], [(0.34, 0.88), (0.66, 0.88)]]
+    g["J"] = [[(0.30, 0.16), (0.74, 0.16)], [(0.58, 0.16), (0.58, 0.74), (0.42, 0.88), (0.24, 0.80)]]
+    g["K"] = [[(0.24, 0.14), (0.24, 0.88)], [(0.76, 0.14), (0.26, 0.54)], [(0.42, 0.44), (0.78, 0.88)]]
     g["L"] = [[(0.26, 0.14), (0.26, 0.88), (0.78, 0.88)]]
     g["M"] = [[(0.16, 0.88), (0.20, 0.14), (0.50, 0.62), (0.80, 0.14), (0.84, 0.88)]]
     g["N"] = [[(0.22, 0.88), (0.22, 0.14), (0.78, 0.88), (0.78, 0.14)]]
     g["O"] = g["0"]
     g["P"] = [[(0.24, 0.14), (0.24, 0.88)], [(0.24, 0.14), (0.68, 0.18), (0.76, 0.38), (0.60, 0.54), (0.24, 0.54)]]
+    g["Q"] = [[(0.50, 0.14), (0.22, 0.28), (0.20, 0.60), (0.38, 0.86), (0.66, 0.84), (0.80, 0.56), (0.74, 0.24), (0.50, 0.14)], [(0.56, 0.66), (0.84, 0.92)]]
     g["R"] = [[(0.24, 0.14), (0.24, 0.88)], [(0.24, 0.14), (0.68, 0.18), (0.74, 0.38), (0.56, 0.52), (0.24, 0.52)], [(0.48, 0.52), (0.78, 0.88)]]
     g["S"] = [[(0.74, 0.24), (0.48, 0.12), (0.24, 0.26), (0.34, 0.46), (0.68, 0.56), (0.76, 0.76), (0.48, 0.88), (0.22, 0.78)]]
     g["T"] = [[(0.18, 0.16), (0.82, 0.16)], [(0.50, 0.16), (0.50, 0.88)]]
@@ -261,15 +367,35 @@ def _build_builtin_glyph_strokes() -> Dict[str, List[List[Tuple[float, float]]]]
     g["Y"] = [[(0.20, 0.14), (0.50, 0.52)], [(0.80, 0.14), (0.50, 0.52), (0.50, 0.88)]]
     g["Z"] = [[(0.20, 0.16), (0.80, 0.16), (0.20, 0.88), (0.80, 0.88)]]
 
-    # Punctuation, operators, Greek & math symbols
-    g["."] = [[(0.46, 0.82), (0.54, 0.86)]]
-    g[","] = [[(0.52, 0.78), (0.44, 0.94)]]
-    g[":"] = [[(0.48, 0.34), (0.52, 0.38)], [(0.48, 0.74), (0.52, 0.78)]]
+    # Punctuation, operators, Greek & math symbols (natural proportional footprints!)
+    # Decimal point `.` is a crisp round tiny dot centered at (0.48, 0.86) (radius ~0.04, NEVER a tall `/`)
+    g["."] = [[(0.48, 0.840), (0.438, 0.860), (0.48, 0.880), (0.522, 0.860), (0.48, 0.840)]]
+    g[","] = [[(0.52, 0.76), (0.49, 0.84), (0.41, 0.92)]]
+    g[":"] = [
+        [(0.48, 0.340), (0.440, 0.360), (0.48, 0.380), (0.520, 0.360), (0.48, 0.340)],
+        [(0.48, 0.760), (0.440, 0.780), (0.48, 0.800), (0.520, 0.780), (0.48, 0.760)],
+    ]
     g["："] = g[":"]
-    g["；"] = [[(0.48, 0.34), (0.52, 0.38)], [(0.52, 0.72), (0.44, 0.90)]]
+    g["；"] = [
+        [(0.48, 0.340), (0.440, 0.360), (0.48, 0.380), (0.520, 0.360), (0.48, 0.340)],
+        [(0.52, 0.75), (0.48, 0.84), (0.40, 0.92)],
+    ]
     g[";"] = g["；"]
-    g["，"] = g[","]
-    g["。"] = [[(0.32, 0.76), (0.24, 0.84), (0.34, 0.90), (0.42, 0.82), (0.32, 0.76)]]
+    g["，"] = [[(0.44, 0.64), (0.40, 0.78), (0.28, 0.92)]]
+    g["、"] = [[(0.28, 0.66), (0.46, 0.84)]]
+    g["。"] = [[(0.32, 0.62), (0.16, 0.77), (0.32, 0.92), (0.48, 0.77), (0.32, 0.62)]]
+    g["!"] = [[(0.50, 0.14), (0.50, 0.68)], [(0.50, 0.825), (0.460, 0.845), (0.50, 0.865), (0.540, 0.845), (0.50, 0.825)]]
+    g["！"] = g["!"]
+    g["?"] = [[(0.30, 0.28), (0.44, 0.14), (0.68, 0.20), (0.68, 0.38), (0.50, 0.52), (0.50, 0.68)], [(0.50, 0.825), (0.460, 0.845), (0.50, 0.865), (0.540, 0.845), (0.50, 0.825)]]
+    g["？"] = g["?"]
+    g["'"] = [[(0.50, 0.16), (0.46, 0.34)]]
+    g["’"] = g["'"]
+    g["‘"] = [[(0.46, 0.16), (0.50, 0.34)]]
+    g['"'] = [[(0.38, 0.16), (0.36, 0.34)], [(0.60, 0.16), (0.58, 0.34)]]
+    g["“"] = [[(0.40, 0.16), (0.34, 0.34)], [(0.62, 0.16), (0.56, 0.34)]]
+    g["”"] = [[(0.36, 0.16), (0.42, 0.34)], [(0.58, 0.16), (0.64, 0.34)]]
+    g["|"] = [[(0.50, 0.12), (0.50, 0.90)]]
+    g["%"] = [[(0.76, 0.16), (0.24, 0.86)], [(0.30, 0.20), (0.20, 0.28), (0.30, 0.36), (0.40, 0.28), (0.30, 0.20)], [(0.70, 0.66), (0.60, 0.74), (0.70, 0.82), (0.80, 0.74), (0.70, 0.66)]]
     g["("] = [[(0.64, 0.12), (0.38, 0.38), (0.38, 0.64), (0.64, 0.90)]]
     g[")"] = [[(0.36, 0.12), (0.62, 0.38), (0.62, 0.64), (0.36, 0.90)]]
     g["（"] = g["("]
@@ -282,29 +408,36 @@ def _build_builtin_glyph_strokes() -> Dict[str, List[List[Tuple[float, float]]]]
     g["="] = [[(0.18, 0.40), (0.82, 0.40)], [(0.18, 0.64), (0.82, 0.64)]]
     g["/"] = [[(0.74, 0.12), (0.26, 0.90)]]
     g["×"] = [[(0.24, 0.26), (0.76, 0.78)], [(0.76, 0.26), (0.24, 0.78)]]
-    g["÷"] = [[(0.20, 0.52), (0.80, 0.52)], [(0.48, 0.28), (0.52, 0.32)], [(0.48, 0.74), (0.52, 0.78)]]
+    g["÷"] = [[(0.20, 0.52), (0.80, 0.52)], [(0.46, 0.29), (0.54, 0.30)], [(0.46, 0.75), (0.54, 0.76)]]
     g["±"] = [[(0.22, 0.42), (0.78, 0.42)], [(0.50, 0.18), (0.50, 0.66)], [(0.22, 0.80), (0.78, 0.80)]]
+    g["≠"] = [[(0.18, 0.40), (0.82, 0.40)], [(0.18, 0.64), (0.82, 0.64)], [(0.68, 0.20), (0.32, 0.84)]]
+    g["→"] = [[(0.16, 0.52), (0.84, 0.52)], [(0.64, 0.34), (0.84, 0.52), (0.64, 0.70)]]
     g["Δ"] = [[(0.50, 0.14), (0.16, 0.86), (0.84, 0.86), (0.50, 0.14)]]
+    g["Σ"] = [[(0.80, 0.16), (0.20, 0.16), (0.54, 0.52), (0.20, 0.86), (0.80, 0.86)]]
+    g["Π"] = [[(0.18, 0.18), (0.82, 0.18)], [(0.32, 0.18), (0.32, 0.86)], [(0.68, 0.18), (0.68, 0.86)]]
     g["δ"] = [[(0.64, 0.22), (0.40, 0.14), (0.34, 0.30), (0.64, 0.52), (0.70, 0.76), (0.46, 0.88), (0.24, 0.74), (0.34, 0.50), (0.56, 0.46)]]
     g["α"] = [[(0.76, 0.42), (0.52, 0.76), (0.26, 0.82), (0.18, 0.62), (0.34, 0.40), (0.56, 0.52), (0.76, 0.86)]]
     g["β"] = [[(0.28, 0.92), (0.34, 0.18), (0.62, 0.14), (0.68, 0.34), (0.42, 0.48), (0.72, 0.58), (0.72, 0.80), (0.44, 0.86), (0.32, 0.78)]]
     g["θ"] = [[(0.50, 0.14), (0.24, 0.34), (0.22, 0.72), (0.48, 0.88), (0.76, 0.68), (0.76, 0.30), (0.50, 0.14)], [(0.26, 0.50), (0.74, 0.50)]]
-    g["π"] = [[(0.18, 0.40), (0.82, 0.40)], [(0.36, 0.40), (0.32, 0.86)], [(0.64, 0.40), (0.68, 0.86)]]
-    g["μ"] = [[(0.24, 0.36), (0.20, 0.94)], [(0.24, 0.66), (0.44, 0.82), (0.68, 0.64)], [(0.68, 0.36), (0.68, 0.82), (0.82, 0.84)]]
-    g["Ω"] = [[(0.14, 0.86), (0.38, 0.86), (0.24, 0.56), (0.28, 0.24), (0.50, 0.14), (0.72, 0.24), (0.76, 0.56), (0.62, 0.86), (0.86, 0.86)]]
+    g["π"] = [[(0.18, 0.38), (0.82, 0.38)], [(0.36, 0.38), (0.32, 0.86)], [(0.64, 0.38), (0.66, 0.82), (0.76, 0.86)]]
+    g["μ"] = [[(0.26, 0.38), (0.20, 0.95)], [(0.25, 0.56), (0.36, 0.78), (0.56, 0.78), (0.68, 0.58)], [(0.70, 0.38), (0.68, 0.78), (0.82, 0.82)]]
+    g["Ω"] = [[(0.14, 0.86), (0.36, 0.86)], [(0.36, 0.86), (0.22, 0.60), (0.24, 0.28), (0.50, 0.14), (0.76, 0.28), (0.78, 0.60), (0.64, 0.86)], [(0.64, 0.86), (0.86, 0.86)]]
     g["ω"] = [[(0.16, 0.42), (0.24, 0.84), (0.48, 0.72), (0.50, 0.50), (0.54, 0.76), (0.76, 0.84), (0.84, 0.42)]]
     g["γ"] = [[(0.20, 0.38), (0.50, 0.76)], [(0.80, 0.38), (0.50, 0.76), (0.44, 0.94)]]
     g["λ"] = [[(0.24, 0.16), (0.42, 0.20), (0.76, 0.88)], [(0.52, 0.48), (0.22, 0.88)]]
     g["σ"] = [[(0.84, 0.38), (0.44, 0.38), (0.22, 0.54), (0.24, 0.80), (0.50, 0.86), (0.70, 0.72), (0.66, 0.44), (0.44, 0.38)]]
     g["τ"] = [[(0.18, 0.38), (0.82, 0.38)], [(0.50, 0.38), (0.48, 0.84), (0.64, 0.88)]]
+    g["ρ"] = [[(0.26, 0.94), (0.30, 0.54), (0.44, 0.36), (0.68, 0.40), (0.74, 0.60), (0.56, 0.76), (0.30, 0.68)]]
+    g["φ"] = [[(0.50, 0.16), (0.46, 0.94)], [(0.42, 0.36), (0.22, 0.54), (0.36, 0.78), (0.68, 0.72), (0.76, 0.48), (0.56, 0.36)]]
+    g["ε"] = [[(0.74, 0.40), (0.46, 0.34), (0.26, 0.46), (0.38, 0.58), (0.58, 0.58), (0.34, 0.62), (0.24, 0.78), (0.48, 0.88), (0.76, 0.80)]]
     g["≤"] = [[(0.78, 0.20), (0.22, 0.46), (0.78, 0.70)], [(0.22, 0.84), (0.78, 0.84)]]
     g["≥"] = [[(0.22, 0.20), (0.78, 0.46), (0.22, 0.70)], [(0.22, 0.84), (0.78, 0.84)]]
     g["≈"] = [[(0.16, 0.42), (0.36, 0.32), (0.64, 0.50), (0.84, 0.40)], [(0.16, 0.66), (0.36, 0.56), (0.64, 0.74), (0.84, 0.64)]]
     g["∞"] = [[(0.50, 0.52), (0.28, 0.34), (0.14, 0.52), (0.28, 0.70), (0.50, 0.52), (0.72, 0.34), (0.86, 0.52), (0.72, 0.70), (0.50, 0.52)]]
-    g["·"] = [[(0.46, 0.50), (0.54, 0.54)]]
-    g["°"] = [[(0.50, 0.16), (0.38, 0.24), (0.50, 0.34), (0.62, 0.24), (0.50, 0.16)]]
+    g["·"] = [[(0.50, 0.495), (0.462, 0.515), (0.50, 0.535), (0.538, 0.515), (0.50, 0.495)]]
+    g["°"] = [[(0.50, 0.16), (0.40, 0.24), (0.50, 0.32), (0.60, 0.24), (0.50, 0.16)]]
     g["√"] = [[(0.10, 0.56), (0.24, 0.52), (0.38, 0.88), (0.62, 0.14), (0.94, 0.14)]]
-    g["∑"] = [[(0.80, 0.16), (0.20, 0.16), (0.56, 0.52), (0.20, 0.86), (0.80, 0.86)]]
+    g["∑"] = g["Σ"]
     g["∫"] = [[(0.68, 0.14), (0.54, 0.16), (0.48, 0.50), (0.42, 0.86), (0.28, 0.88)]]
 
     # Key Chinese characters for the physics lab report vertical slice
@@ -639,6 +772,29 @@ def _build_builtin_glyph_strokes() -> Dict[str, List[List[Tuple[float, float]]]]
         [(0.56, 0.34), (0.86, 0.34), (0.82, 0.86), (0.68, 0.82)],
         [(0.56, 0.52), (0.66, 0.64)],
     ]
+    g["误"] = [
+        [(0.20, 0.16), (0.28, 0.26)],
+        [(0.12, 0.42), (0.30, 0.40), (0.28, 0.80), (0.38, 0.70)],
+        [(0.48, 0.18), (0.48, 0.40)],
+        [(0.48, 0.18), (0.80, 0.18), (0.78, 0.40)],
+        [(0.50, 0.38), (0.78, 0.38)],
+        [(0.44, 0.52), (0.84, 0.52)],
+        [(0.38, 0.66), (0.88, 0.66)],
+        [(0.58, 0.68), (0.40, 0.88)],
+        [(0.70, 0.68), (0.86, 0.88)],
+    ]
+    g["差"] = [
+        [(0.34, 0.12), (0.42, 0.22)],
+        [(0.68, 0.12), (0.60, 0.22)],
+        [(0.24, 0.26), (0.78, 0.26)],
+        [(0.28, 0.38), (0.74, 0.38)],
+        [(0.18, 0.50), (0.84, 0.50)],
+        [(0.50, 0.26), (0.50, 0.50)],
+        [(0.42, 0.52), (0.16, 0.88)],
+        [(0.38, 0.66), (0.78, 0.66)],
+        [(0.58, 0.66), (0.58, 0.86)],
+        [(0.30, 0.88), (0.86, 0.88)],
+    ]
     return g
 
 
@@ -689,57 +845,138 @@ def _deterministic_cjk_fallback(ch: str) -> List[List[Tuple[float, float]]]:
     return out
 
 
+# Small/flat punctuation target footprints [x0, y0, x1, y1] inside [0, 1]^2
+# so tiny punctuation is NEVER stretched to fill the full glyph em-box.
+_SMALL_PUNCT_TARGET_BOXES: Dict[str, Tuple[float, float, float, float]] = {
+    ".": (0.44, 0.82, 0.52, 0.90),
+    "·": (0.46, 0.48, 0.54, 0.56),
+    "°": (0.38, 0.14, 0.62, 0.34),
+    "。": (0.20, 0.72, 0.40, 0.90),
+    ",": (0.40, 0.74, 0.56, 0.94),
+    "，": (0.28, 0.72, 0.46, 0.92),
+    "、": (0.28, 0.72, 0.48, 0.88),
+    ":": (0.42, 0.34, 0.58, 0.86),
+    "：": (0.42, 0.34, 0.58, 0.86),
+    ";": (0.38, 0.34, 0.58, 0.92),
+    "；": (0.38, 0.34, 0.58, 0.92),
+    "-": (0.18, 0.46, 0.82, 0.58),
+    "−": (0.18, 0.46, 0.82, 0.58),
+    "=": (0.18, 0.36, 0.82, 0.68),
+    "≈": (0.16, 0.34, 0.84, 0.70),
+    "'": (0.42, 0.14, 0.56, 0.36),
+    "’": (0.42, 0.14, 0.56, 0.36),
+    "‘": (0.42, 0.14, 0.56, 0.36),
+    '"': (0.30, 0.14, 0.70, 0.36),
+    "“": (0.28, 0.14, 0.68, 0.36),
+    "”": (0.28, 0.14, 0.68, 0.36),
+}
+
+_TINY_PUNCT_CHARS: frozenset[str] = frozenset(".,。，、：；:;·°'\"“”‘’")
+_NARROW_CHARS: frozenset[str] = frozenset("1liI|!！()[]（）")
+
+# Punctuation & math operators ALWAYS use crisp curated prototypes so noisy
+# MathWriting/CASIA dot taps NEVER stretch into tall `/` or giant `J`/`|`.
+_CURATED_ONLY_SYMBOLS: frozenset[str] = frozenset(
+    ".,。，、：；:;-−=≈+×÷±/()（）[]'\"“”‘’·°≤≥≠→!?！？%|"
+)
+
+# Digits, Latin letters, and Greek symbols require strict fidelity against
+# curated canonical shapes so numeric tables & equations stay 100% unambiguous.
+_CURATED_PRIORITY_SYMBOLS: frozenset[str] = frozenset(
+    "0123456789"
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "ΔΣΠδαβγθπμΩωλστρεφ"
+)
+
+
 def _apply_structural_variant(
     base_polylines: Sequence[Sequence[Tuple[float, float]]],
     variant_id: int,
+    *,
+    char: Optional[str] = None,
 ) -> List[Tuple[List[np.ndarray], int, int]]:
-    """Construct structural variant k in {0, 1, 2, 3} from canonical polylines."""
+    """Construct clean structural variant k in {0, 1, 2, 3} from canonical polylines.
+
+    Preserves natural baseline footprints for tiny punctuation (`.` never bends
+    into a `v` or floats off baseline) and narrow proportions for `1, l, i, |`.
+    """
     n_strokes = len(base_polylines)
+    is_tiny_punct = char is not None and char in _TINY_PUNCT_CHARS
+    is_narrow = char is not None and char in _NARROW_CHARS
+
+    # Compute overall centroid for tiny punctuation so scaling/jitter stays anchored in place
+    if is_tiny_punct and base_polylines:
+        all_p = np.concatenate([np.asarray(p, dtype=np.float32) for p in base_polylines if len(p) > 0], axis=0)
+        punct_center = all_p.mean(axis=0) if len(all_p) > 0 else np.array([0.5, 0.85], dtype=np.float32)
+    else:
+        punct_center = np.array([0.5, 0.5], dtype=np.float32)
+
     packed: List[Tuple[List[np.ndarray], int, int]] = []
     for idx, poly in enumerate(base_polylines):
         arr = np.asarray(poly, dtype=np.float32)
         if arr.ndim != 2 or arr.shape[0] < 2:
             continue
-        # Assign coarse component id (left/right or top/bottom half)
         mean_x = float(arr[:, 0].mean())
         mean_y = float(arr[:, 1].mean())
         comp_id = (0 if mean_x < 0.5 else 1) + (0 if mean_y < 0.5 else 2)
 
         pts = arr.copy()
-        if variant_id == 1:
-            # Flowing / slightly cursive: gentle forward slant + curved mid-lift + entry/exit flare
-            pts[:, 0] = pts[:, 0] - 0.08 * (pts[:, 1] - 0.5)
-            if len(pts) == 2:
-                mid = 0.5 * (pts[0] + pts[1]) + np.array([0.02, -0.025], dtype=np.float32)
-                pts = np.stack([pts[0], mid, pts[1]], axis=0)
-            # Subtle upward flick on final stroke
-            if idx == n_strokes - 1:
-                pts[-1] = pts[-1] + np.array([0.03, -0.02], dtype=np.float32)
-        elif variant_id == 2:
-            # Compact / brisk: slightly narrower, tighter stroke endpoints
-            pts[:, 0] = 0.5 + 0.88 * (pts[:, 0] - 0.5)
-            pts[:, 1] = 0.5 + 0.94 * (pts[:, 1] - 0.5)
-        elif variant_id == 3:
-            # Wide / expressive: broader stance, slight clockwise rotation, rounded corners
-            dx = pts[:, 0] - 0.5
-            dy = pts[:, 1] - 0.5
-            pts[:, 0] = 0.5 + 1.07 * dx + 0.04 * dy
-            pts[:, 1] = 0.5 - 0.03 * dx + 0.98 * dy
-            if len(pts) == 2:
-                mid = 0.5 * (pts[0] + pts[1]) + np.array([-0.015, 0.025], dtype=np.float32)
-                pts = np.stack([pts[0], mid, pts[1]], axis=0)
+        chord = pts[-1] - pts[0]
+        chord_len = float(np.linalg.norm(chord))
+
+        if is_tiny_punct:
+            # Ultra-conservative local micro-variation around punctuation's own footprint
+            if variant_id == 1:
+                pts = punct_center + 1.04 * (pts - punct_center) + np.array([0.006, -0.004], dtype=np.float32)
+            elif variant_id == 2:
+                pts = punct_center + 0.94 * (pts - punct_center) + np.array([-0.005, 0.004], dtype=np.float32)
+            elif variant_id == 3:
+                pts = punct_center + 1.02 * (pts - punct_center) + np.array([0.004, 0.006], dtype=np.float32)
+        else:
+            slant_gain = 0.035 if is_narrow else 0.055
+            if variant_id == 1:
+                # Flowing / slightly forward-slanted with chord-proportional gentle arch
+                pts[:, 0] = pts[:, 0] - slant_gain * (pts[:, 1] - 0.5)
+                if len(pts) == 2 and chord_len >= 0.16:
+                    unit = chord / max(chord_len, 1e-4)
+                    perp = np.array([-unit[1], unit[0]], dtype=np.float32)
+                    mid = 0.5 * (pts[0] + pts[1]) + (0.025 * chord_len) * perp
+                    pts = np.stack([pts[0], mid, pts[1]], axis=0)
+                if idx == n_strokes - 1 and chord_len >= 0.22 and not is_narrow:
+                    pts[-1] = pts[-1] + np.array([0.015, -0.010], dtype=np.float32)
+            elif variant_id == 2:
+                # Compact / brisk: slightly narrower, tighter stance
+                sx = 0.94 if is_narrow else 0.91
+                pts[:, 0] = 0.5 + sx * (pts[:, 0] - 0.5)
+                pts[:, 1] = 0.5 + 0.95 * (pts[:, 1] - 0.5)
+            elif variant_id == 3:
+                # Broad / expressive: subtle width & gentle tilt, chord-proportional bowing
+                dx = pts[:, 0] - 0.5
+                dy = pts[:, 1] - 0.5
+                sx = 1.02 if is_narrow else 1.05
+                pts[:, 0] = 0.5 + sx * dx + 0.028 * dy
+                pts[:, 1] = 0.5 - 0.020 * dx + 0.98 * dy
+                if len(pts) == 2 and chord_len >= 0.16:
+                    unit = chord / max(chord_len, 1e-4)
+                    perp = np.array([-unit[1], unit[0]], dtype=np.float32)
+                    mid = 0.5 * (pts[0] + pts[1]) - (0.022 * chord_len) * perp
+                    pts = np.stack([pts[0], mid, pts[1]], axis=0)
 
         pts = np.clip(pts, 0.03, 0.97)
         segs = _polyline_to_beziers([tuple(p) for p in pts])
-        # Mark very short strokes as DOT
-        chord_len = float(np.linalg.norm(pts[-1] - pts[0]))
-        op = OP_DOT if (len(segs) == 1 and chord_len < 0.09) else OP_DRAW
+        final_chord = float(np.linalg.norm(pts[-1] - pts[0]))
+        span_xy = pts.max(axis=0) - pts.min(axis=0)
+        max_dim = float(max(span_xy[0], span_xy[1]))
+        is_tiny_dot = (len(segs) == 1 and final_chord < 0.095) or (max_dim < 0.10)
+        op = OP_DOT if is_tiny_dot else OP_DRAW
         packed.append((segs, op, comp_id))
     return packed
 
 
 LATEX_SYMBOL_TO_UNICODE: Dict[str, str] = {
     r"\Delta": "Δ",
+    r"\Sigma": "Σ",
+    r"\Pi": "Π",
     r"\delta": "δ",
     r"\pi": "π",
     r"\mu": "μ",
@@ -752,6 +989,9 @@ LATEX_SYMBOL_TO_UNICODE: Dict[str, str] = {
     r"\lambda": "λ",
     r"\sigma": "σ",
     r"\tau": "τ",
+    r"\rho": "ρ",
+    r"\phi": "φ",
+    r"\epsilon": "ε",
     r"\sum": "∑",
     r"\int": "∫",
     r"\sqrt": "√",
@@ -763,6 +1003,9 @@ LATEX_SYMBOL_TO_UNICODE: Dict[str, str] = {
     r"\le": "≤",
     r"\geq": "≥",
     r"\ge": "≥",
+    r"\neq": "≠",
+    r"\to": "→",
+    r"\rightarrow": "→",
     r"\approx": "≈",
     r"\infty": "∞",
     r"\circ": "°",
@@ -804,29 +1047,121 @@ def normalize_math_symbol_label(label: str) -> Optional[str]:
 
 
 def _resample_stroke_polyline(pts: np.ndarray, max_knots: int = 7) -> List[Tuple[float, float]]:
-    """Subsample a raw tablet polyline by arc-length to <= `max_knots` crisp knots."""
-    arr = np.asarray(pts, dtype=np.float32)
-    if arr.ndim != 2 or arr.shape[1] < 2 or len(arr) == 0:
+    """Corner-preserving simplification of a normalized polyline to <= `max_knots` crisp knots."""
+    return _simplify_polyline_dp(pts, eps=0.016, max_knots=max_knots)
+
+
+def _clean_and_split_raw_strokes(raw_strokes: Sequence[np.ndarray]) -> List[np.ndarray]:
+    """Clean raw 2D strokes and split any anomalous pen-up teleport jumps inside a stroke.
+
+    Guarantees that missed pen-up transitions in raw tablet streams (e.g. CASIA-OLHWDB 2.x
+    DiffInk `.h5` or MathWriting InkML) NEVER become stray `DRAW` chords crossing a glyph.
+    """
+    valid: List[np.ndarray] = []
+    for st in raw_strokes:
+        arr = np.asarray(st, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] < 2 or len(arr) == 0:
+            continue
+        xy = arr[:, :2]
+        if not np.all(np.isfinite(xy)):
+            continue
+        valid.append(xy)
+    if not valid:
         return []
-    xy = arr[:, :2]
-    if len(xy) == 1:
-        x, y = float(xy[0, 0]), float(xy[0, 1])
-        return [(x, y), (x + 0.02, y + 0.02)]
-    diffs = np.diff(xy, axis=0)
-    seg_lens = np.linalg.norm(diffs, axis=-1)
-    total_len = float(seg_lens.sum())
-    if total_len < 1e-5:
-        x, y = float(xy[0, 0]), float(xy[0, 1])
-        return [(x, y), (x + 0.02, y + 0.02)]
-    if len(xy) <= max_knots:
-        return [(float(p[0]), float(p[1])) for p in xy]
-    cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
-    # Choose knot count proportional to stroke length (2..max_knots)
-    n_knots = max(3, min(max_knots, int(round(2 + total_len * 6.0))))
-    targets = np.linspace(0.0, total_len, n_knots)
-    xs = np.interp(targets, cum, xy[:, 0])
-    ys = np.interp(targets, cum, xy[:, 1])
-    return [(float(x), float(y)) for x, y in zip(xs, ys)]
+
+    all_pts = np.concatenate(valid, axis=0)
+    span = all_pts.max(axis=0) - all_pts.min(axis=0)
+    char_span = float(max(span[0], span[1], 1e-4))
+
+    cleaned: List[np.ndarray] = []
+    for xy in valid:
+        if len(xy) < 5:
+            cleaned.append(xy)
+            continue
+        steps = np.linalg.norm(np.diff(xy, axis=0), axis=-1)
+        pos_steps = steps[steps > 1e-5]
+        if len(pos_steps) < 3:
+            cleaned.append(xy)
+            continue
+        med_step = float(np.median(pos_steps))
+        # A genuine teleport jump is both huge relative to character size AND huge vs typical sampling step
+        jump_thresh = max(0.45 * char_span, 5.5 * med_step)
+        jumps = np.flatnonzero(steps > jump_thresh)
+        if len(jumps) == 0:
+            cleaned.append(xy)
+            continue
+        start = 0
+        for j in jumps.tolist():
+            sub = xy[start : j + 1]
+            if len(sub) >= 2:
+                cleaned.append(sub)
+            start = j + 1
+        tail = xy[start:]
+        if len(tail) >= 2:
+            cleaned.append(tail)
+    return cleaned
+
+
+def _extract_diffink_char_strokes(sub_seq: np.ndarray) -> List[np.ndarray]:
+    """Extract top-left (+Y down) strokes from a DiffInk 5D character slice.
+
+    Verifies exact pen-state breaks across `[x, y, p_draw, p_stroke_end, p_char_end]`,
+    auto-detects whether stroke-end flags mark the last point of a stroke (standard)
+    or first point of the next stroke, flips Y (+Y up -> +Y down), and splits any
+    remaining pen-up jumps so ZERO stray chords can cross a character.
+    """
+    arr = np.asarray(sub_seq, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] < 4 or len(arr) == 0:
+        return []
+    if not np.all(np.isfinite(arr[:, :2])):
+        return []
+
+    # Flip Y (+Y up in DiffInk HDF5 -> top-left +Y down in OpenWriting)
+    xy = np.stack([arr[:, 0], -arr[:, 1]], axis=1)
+    n = len(xy)
+    if n == 1:
+        return [xy]
+
+    span = xy.max(axis=0) - xy.min(axis=0)
+    char_span = float(max(span[0], span[1], 1e-4))
+    steps = np.linalg.norm(np.diff(xy, axis=0), axis=-1)
+    pos_steps = steps[steps > 1e-5]
+    med_step = float(np.median(pos_steps)) if len(pos_steps) > 0 else (0.05 * char_span)
+
+    is_stroke_end = arr[:, 3] > 0.5
+    if arr.shape[1] >= 5:
+        is_stroke_end = is_stroke_end | (arr[:, 4] > 0.5)
+    # Also treat explicit pen-up state (p_draw < 0.5 with neither end flag set) as break
+    is_pen_up = (arr[:, 2] < 0.5) & (~is_stroke_end)
+
+    strokes: List[np.ndarray] = []
+    start = 0
+    for i in range(n):
+        if is_pen_up[i]:
+            if i > start:
+                strokes.append(xy[start:i])
+            start = i + 1
+            continue
+        if is_stroke_end[i]:
+            # Verify whether a huge jump occurred right BEFORE i (start-of-next-stroke convention)
+            # instead of AFTER i (standard end-of-stroke convention)
+            jump_before = float(steps[i - 1]) if i > 0 else 0.0
+            jump_after = float(steps[i]) if i < n - 1 else 0.0
+            if (
+                i > start
+                and i < n - 1
+                and jump_before > max(0.35 * char_span, 3.5 * med_step)
+                and jump_after < 0.45 * jump_before
+            ):
+                strokes.append(xy[start:i])
+                start = i
+            else:
+                strokes.append(xy[start : i + 1])
+                start = i + 1
+    if start < n:
+        strokes.append(xy[start:n])
+
+    return _clean_and_split_raw_strokes(strokes)
 
 
 def _normalize_raw_strokes_to_prototype(
@@ -834,9 +1169,16 @@ def _normalize_raw_strokes_to_prototype(
     *,
     variant_id: int = 0,
     max_knots_per_stroke: int = 7,
+    char: Optional[str] = None,
 ) -> Optional[StrokePrototype]:
-    """Convert raw 2D strokes (top-left +Y down) into a normalized [0.06, 0.94]^2 StrokePrototype."""
-    valid = [np.asarray(st, dtype=np.float32)[:, :2] for st in raw_strokes if len(st) > 0]
+    """Convert raw 2D strokes (top-left +Y down) into a normalized StrokePrototype.
+
+    - Preserves true aspect ratio via uniform scaling by `max(w, h)`.
+    - NEVER stretches tiny/flat punctuation (`.`, `。`, `，`, `、`, `：`, `；`, `-`, `=`, `'`, `"`)
+      to fill `[0, 1]^2`; maps them into their natural proportional footprint near baseline.
+    - Splits anomalous pen-up teleport jumps before Bézier fitting.
+    """
+    valid = _clean_and_split_raw_strokes(raw_strokes)
     if not valid:
         return None
     all_pts = np.concatenate(valid, axis=0)
@@ -845,10 +1187,25 @@ def _normalize_raw_strokes_to_prototype(
     xy_min = all_pts.min(axis=0)
     xy_max = all_pts.max(axis=0)
     span = xy_max - xy_min
-    max_span = float(max(span[0], span[1], 1e-4))
-    scale = 0.86 / max_span
-    offset_x = 0.5 - 0.5 * float(span[0]) * scale
-    offset_y = 0.5 - 0.5 * float(span[1]) * scale
+
+    if char is not None and char in _SMALL_PUNCT_TARGET_BOXES:
+        tx0, ty0, tx1, ty1 = _SMALL_PUNCT_TARGET_BOXES[char]
+        tw = max(tx1 - tx0, 1e-4)
+        th = max(ty1 - ty0, 1e-4)
+        cx = 0.5 * (tx0 + tx1)
+        cy = 0.5 * (ty0 + ty1)
+        sx = tw / float(span[0]) if float(span[0]) > 1e-4 else float("inf")
+        sy = th / float(span[1]) if float(span[1]) > 1e-4 else float("inf")
+        min_s = min(sx, sy)
+        scale = float(min_s) if math.isfinite(min_s) else 0.0
+        offset_x = cx - 0.5 * float(span[0]) * scale
+        offset_y = cy - 0.5 * float(span[1]) * scale
+    else:
+        max_span = float(max(span[0], span[1], 1e-4))
+        target_span = 0.78 if (char is not None and char in _NARROW_CHARS) else 0.84
+        scale = target_span / max_span
+        offset_x = 0.5 - 0.5 * float(span[0]) * scale
+        offset_y = 0.5 - 0.5 * float(span[1]) * scale
 
     packed: List[Tuple[List[np.ndarray], int, int]] = []
     for st in valid:
@@ -863,11 +1220,46 @@ def _normalize_raw_strokes_to_prototype(
         mean_x, mean_y = float(k_arr[:, 0].mean()), float(k_arr[:, 1].mean())
         comp_id = (0 if mean_x < 0.5 else 1) + (0 if mean_y < 0.5 else 2)
         chord_len = float(np.linalg.norm(k_arr[-1] - k_arr[0]))
-        op = OP_DOT if (len(segs) == 1 and chord_len < 0.08) else OP_DRAW
+        op = OP_DOT if (len(segs) == 1 and chord_len < 0.095) else OP_DRAW
         packed.append((segs, op, comp_id))
     if not packed:
         return None
     return _pack_strokes(packed, variant_id=variant_id, is_mm_space=False)
+
+
+def _sample_prototype_points_np(proto: StrokePrototype, samples_per_seg: int = 5) -> np.ndarray:
+    """Sample 2D points `[M, 2]` along all segments of a StrokePrototype in `[0, 1]^2`."""
+    bez = proto.bezier
+    if len(bez) == 0:
+        return np.zeros((0, 2), dtype=np.float32)
+    t = np.linspace(0.0, 1.0, samples_per_seg, dtype=np.float32)
+    u = 1.0 - t
+    basis = np.stack([u**3, 3.0 * u**2 * t, 3.0 * u * t**2, t**3], axis=-1)  # [T, 4]
+    pts = np.einsum("tc,scd->std", basis, bez).reshape(-1, 2)
+    return pts
+
+
+def _prototype_chamfer_np(proto_a: StrokePrototype, proto_b: StrokePrototype) -> float:
+    """Symmetric Chamfer distance between two normalized StrokePrototypes in `[0, 1]^2`."""
+    pa = _sample_prototype_points_np(proto_a, samples_per_seg=5)
+    pb = _sample_prototype_points_np(proto_b, samples_per_seg=5)
+    if len(pa) == 0 or len(pb) == 0:
+        return 1.0
+    diff = pa[:, None, :] - pb[None, :, :]
+    d = np.sqrt(np.sum(diff * diff, axis=-1) + 1e-8)
+    return float(0.5 * (d.min(axis=1).mean() + d.min(axis=0).mean()))
+
+
+def _stroke_count_bounds_for_canonical(canon_strokes: int) -> Tuple[int, int]:
+    """Sensible allowed real human stroke count range around canonical stroke count."""
+    if canon_strokes <= 1:
+        return (1, 2)
+    if canon_strokes <= 3:
+        return (max(1, canon_strokes - 1), canon_strokes + 2)
+    if canon_strokes <= 5:
+        return (max(2, int(math.floor(0.50 * canon_strokes))), int(math.ceil(1.35 * canon_strokes)) + 1)
+    # Complex multi-stroke Hanzi (6+ strokes): reject degenerate 1-2 stroke cursive scribbles
+    return (max(3, int(math.floor(0.55 * canon_strokes))), int(math.ceil(1.35 * canon_strokes)) + 1)
 
 
 def _prototype_cluster_signature(proto: StrokePrototype) -> np.ndarray:
@@ -917,12 +1309,11 @@ def _prototype_cluster_signature(proto: StrokePrototype) -> np.ndarray:
 
 
 def _select_k_medoids(protos: Sequence[StrokePrototype], k: int) -> List[StrokePrototype]:
-    """Deterministically select up to `k` diverse real human exemplar medoids.
+    """Deterministically select up to `k` clean, diverse real human exemplar medoids.
 
-    Variant 0 is the global medoid (most typical real human writing of the char);
-    variants 1..k-1 are chosen via farthest-point k-medoids refinement so they
-    capture genuinely distinct personal structural styles (stroke merges, slant,
-    proportions) while keeping every exemplar a crisp real human trajectory.
+    Trims the wild outlier tail (top 30% farthest samples when `n >= 6`) BEFORE
+    picking diverse medoids, so corrupted scribbles or mislabeled samples are NEVER
+    selected as structural variants 1..k-1.
     """
     n = len(protos)
     if n == 0 or k <= 0:
@@ -944,51 +1335,63 @@ def _select_k_medoids(protos: Sequence[StrokePrototype], k: int) -> List[StrokeP
         return out
 
     feats = np.stack([_prototype_cluster_signature(p) for p in protos], axis=0)  # [N, 32]
-    # Standardize features mildly for balanced distance across stroke count + shape
     std = np.maximum(feats.std(axis=0, keepdims=True), 1e-3)
     z = (feats - feats.mean(axis=0, keepdims=True)) / std
-    # Pairwise squared Euclidean distance matrix [N, N]
     sq = np.sum(z * z, axis=1, keepdims=True)
     dist2 = np.maximum(sq + sq.T - 2.0 * (z @ z.T), 0.0)
 
-    # Seed 0: exact global medoid
-    medoids: List[int] = [int(np.argmin(dist2.sum(axis=1)))]
-    # Remaining k-1 seeds: greedy farthest-point sampling from chosen medoids
-    while len(medoids) < k:
-        min_d = dist2[:, medoids].min(axis=1)
+    # Trim extreme outlier tail when population is large enough (keep cleanest 70% core)
+    if n >= 6:
+        med_dists = np.median(dist2, axis=1)
+        keep_n = max(k + 1, int(math.ceil(0.70 * n)))
+        inlier_idx = np.argsort(med_dists)[:keep_n]
+    else:
+        inlier_idx = np.arange(n, dtype=np.int64)
+
+    sub_dist2 = dist2[np.ix_(inlier_idx, inlier_idx)]
+    m_in = len(inlier_idx)
+
+    # Seed 0: exact global medoid within clean inlier core
+    medoids: List[int] = [int(np.argmin(sub_dist2.sum(axis=1)))]
+    # Remaining k-1 seeds: diverse farthest-point sampling strictly inside the clean inlier core
+    while len(medoids) < min(k, m_in):
+        min_d = sub_dist2[:, medoids].min(axis=1)
         min_d[medoids] = -1.0
         nxt = int(np.argmax(min_d))
         if min_d[nxt] < 0.0:
             break
         medoids.append(nxt)
 
-    # 2 steps of PAM/k-medoids cluster medoid refinement (preserving medoid 0 = largest cluster)
+    # 2 steps of PAM/k-medoids refinement inside clean inlier core
     for _ in range(2):
-        assign = np.argmin(dist2[:, medoids], axis=1)
+        assign = np.argmin(sub_dist2[:, medoids], axis=1)
         new_medoids: List[int] = []
         for c_idx in range(len(medoids)):
             members = np.flatnonzero(assign == c_idx)
             if len(members) == 0:
                 new_medoids.append(medoids[c_idx])
             else:
-                sub = dist2[np.ix_(members, members)]
+                sub = sub_dist2[np.ix_(members, members)]
                 best_local = int(np.argmin(sub.sum(axis=1)))
                 new_medoids.append(int(members[best_local]))
         medoids = new_medoids
 
-    # Order clusters by decreasing membership count so variant 0 is the most common real style
-    assign = np.argmin(dist2[:, medoids], axis=1)
+    # Order clusters by decreasing membership count so variant 0 is the most common clean style
+    assign = np.argmin(sub_dist2[:, medoids], axis=1)
     counts = [int(np.sum(assign == c)) for c in range(len(medoids))]
     order = sorted(range(len(medoids)), key=lambda c: (-counts[c], medoids[c]))
 
     selected: List[StrokePrototype] = []
-    seen_idx: set[int] = set()
+    seen_orig: set[int] = set()
     for c_idx in order:
-        m_idx = medoids[c_idx]
-        if m_idx in seen_idx:
+        # Skip singleton outlier clusters when we have plenty of samples
+        if m_in >= 2 * k and counts[c_idx] < 2 and len(selected) >= 1:
             continue
-        seen_idx.add(m_idx)
-        p = protos[m_idx]
+        orig_idx = int(inlier_idx[medoids[c_idx]])
+        if orig_idx in seen_orig:
+            continue
+        seen_orig.add(orig_idx)
+        p = protos[orig_idx]
         selected.append(
             StrokePrototype(
                 bezier=p.bezier.copy(),
@@ -1021,6 +1424,71 @@ class StrokeBank:
         self._makemeahanzi_chars: set[str] = set()
         self._casia_chars: set[str] = set()
         self._mathwriting_symbols: set[str] = set()
+        self._canonical_proto_cache: Dict[str, StrokePrototype] = {}
+
+    def _get_canonical_prototype(self, char: str) -> Optional[StrokePrototype]:
+        """Build/cache canonical variant-0 prototype from MakeMeAHanzi or built-in polylines."""
+        if char in self._canonical_proto_cache:
+            return self._canonical_proto_cache[char]
+        poly = self._builtin_polylines.get(char)
+        if poly is None:
+            return None
+        packed = _apply_structural_variant(poly, 0, char=char)
+        proto = _pack_strokes(packed, variant_id=0, is_mm_space=False)
+        self._canonical_proto_cache[char] = proto
+        return proto
+
+    def _is_clean_real_prototype(
+        self,
+        char: str,
+        proto: StrokePrototype,
+        *,
+        strict_chamfer: bool = False,
+    ) -> bool:
+        """Audit a candidate real-data prototype for stroke-count, aspect, and shape sanity."""
+        if char in _CURATED_ONLY_SYMBOLS:
+            return False
+        if proto.bezier.ndim != 3 or len(proto.bezier) == 0:
+            return False
+        if not np.all(np.isfinite(proto.bezier)):
+            return False
+
+        pts = proto.bezier.reshape(-1, 2)
+        mn, mx = pts.min(axis=0), pts.max(axis=0)
+        span_x = float(mx[0] - mn[0])
+        span_y = float(mx[1] - mn[1])
+        max_span = max(span_x, span_y)
+        if max_span < 0.08:
+            return False
+
+        # Reject stray full-box diagonal jump chords (> 1.15 in [0, 1]^2)
+        chords = np.linalg.norm(proto.bezier[:, 3] - proto.bezier[:, 0], axis=-1)
+        if float(chords.max()) > 1.15:
+            return False
+
+        n_strokes = int(proto.stroke_id.max()) + 1 if len(proto.stroke_id) > 0 else 1
+        canon_poly = self._builtin_polylines.get(char)
+        if canon_poly is not None:
+            canon_n = len(canon_poly)
+            min_st, max_st = _stroke_count_bounds_for_canonical(canon_n)
+            if n_strokes < min_st or n_strokes > max_st:
+                return False
+
+            canon_proto = self._get_canonical_prototype(char)
+            if canon_proto is not None:
+                c_pts = canon_proto.bezier.reshape(-1, 2)
+                c_span = c_pts.max(axis=0) - c_pts.min(axis=0)
+                c_min_span = float(min(c_span[0], c_span[1]))
+                # Reject collapsed line-like distortion if canonical glyph is 2D
+                if c_min_span > 0.30 and min(span_x, span_y) < 0.12:
+                    return False
+
+                if strict_chamfer:
+                    chamfer = _prototype_chamfer_np(proto, canon_proto)
+                    thresh = 0.16 if char in _CURATED_PRIORITY_SYMBOLS else 0.24
+                    if chamfer > thresh:
+                        return False
+        return True
 
     def stats(self) -> Dict[str, int]:
         """Return inventory counts of loaded real datasets & clusters."""
@@ -1098,18 +1566,25 @@ class StrokeBank:
                     if len(med) < 2:
                         continue
                     # MakeMeAHanzi y is Cartesian up in [-124, 900]; flip to top-left +Y down
-                    pts = [
-                        (
-                            float(np.clip(pt[0] / 1024.0, 0.04, 0.96)),
-                            float(np.clip((900.0 - pt[1]) / 1024.0, 0.04, 0.96)),
-                        )
-                        for pt in med
-                    ]
-                    polylines.append(pts)
+                    # while preserving exact em-square proportions & simplifying dense SVG knots
+                    raw_arr = np.asarray(
+                        [
+                            [
+                                float(np.clip(pt[0] / 1024.0, 0.04, 0.96)),
+                                float(np.clip((900.0 - pt[1]) / 1024.0, 0.04, 0.96)),
+                            ]
+                            for pt in med
+                        ],
+                        dtype=np.float32,
+                    )
+                    pts = _simplify_polyline_dp(raw_arr, eps=0.018, max_knots=6)
+                    if len(pts) >= 2:
+                        polylines.append(pts)
                 if polylines:
                     self._builtin_polylines[ch] = polylines
                     self._makemeahanzi_chars.add(ch)
                     self._cache.pop(ch, None)
+                    self._canonical_proto_cache.pop(ch, None)
                     loaded += 1
                     if max_chars is not None and loaded >= max_chars:
                         break
@@ -1126,9 +1601,11 @@ class StrokeBank:
     ) -> int:
         """Cluster real CASIA-OLHWDB 1.x (.pot) and/or 2.x DiffInk (.h5) trajectories into K variants/char.
 
-        Returns the number of unique characters populated with real human variant clusters.
+        Verifies DiffInk pen-state breaks & +Y-down orientation, skips curated-only punctuation,
+        and filters out degenerate 1-stroke or wildly distorted clusters before inlier-trimmed
+        k-medoid clustering.
         """
-        from openwriting.data.casia_loader import iter_diffink_h5_chars, iter_pot_file
+        from openwriting.data.casia_loader import iter_diffink_h5_lines, iter_pot_file
 
         root = Path(source_path)
         if not root.exists():
@@ -1142,13 +1619,15 @@ class StrokeBank:
             nonlocal seen_total
             if not ch or len(ch) != 1 or ch.isspace():
                 return True
+            if ch in _CURATED_ONLY_SYMBOLS:
+                return True
             if writer_filter is not None and wid not in writer_filter:
                 return True
             bucket = buckets.setdefault(ch, [])
             if len(bucket) >= max_per_char:
                 return True
-            proto = _normalize_raw_strokes_to_prototype(strokes_xy, variant_id=len(bucket))
-            if proto is not None:
+            proto = _normalize_raw_strokes_to_prototype(strokes_xy, variant_id=len(bucket), char=ch)
+            if proto is not None and self._is_clean_real_prototype(ch, proto, strict_chamfer=False):
                 bucket.append(proto)
                 seen_total += 1
             if max_samples is not None and seen_total >= max_samples:
@@ -1184,17 +1663,37 @@ class StrokeBank:
             if not keep_going:
                 break
             try:
-                for wid, ch, raw_strokes in iter_diffink_h5_chars(hf):
-                    xy_list = [rs.xy for rs in raw_strokes if len(rs.xy) > 0]
-                    if not _ingest_char(ch, xy_list, wid):
-                        keep_going = False
+                for line in iter_diffink_h5_lines(hf):
+                    if writer_filter is not None and line.writer_id not in writer_filter:
+                        continue
+                    n_chars = min(len(line.text), len(line.char_points_idx))
+                    prev = 0
+                    for idx in range(n_chars):
+                        end = int(line.char_points_idx[idx])
+                        if end > prev and end <= len(line.point_seq):
+                            xy_list = _extract_diffink_char_strokes(line.point_seq[prev:end])
+                            if xy_list:
+                                if not _ingest_char(line.text[idx], xy_list, line.writer_id):
+                                    keep_going = False
+                                    break
+                        prev = end
+                    if not keep_going:
                         break
             except ImportError:
                 break
 
         clustered_chars = 0
         for ch, protos in buckets.items():
-            medoids = _select_k_medoids(protos, k_target)
+            if not protos:
+                continue
+            # When plenty of real samples exist alongside a MakeMeAHanzi canonical skeleton,
+            # reject wild shape outliers before k-medoid selection
+            filtered = protos
+            if len(protos) >= 6 and (ch in self._makemeahanzi_chars or ch in _CURATED_PRIORITY_SYMBOLS):
+                vetted = [p for p in protos if self._is_clean_real_prototype(ch, p, strict_chamfer=True)]
+                if len(vetted) >= 2:
+                    filtered = vetted
+            medoids = _select_k_medoids(filtered, k_target)
             if medoids:
                 self.register_real_cluster(ch, medoids, source="casia")
                 clustered_chars += 1
@@ -1211,8 +1710,8 @@ class StrokeBank:
     ) -> int:
         """Cluster real MathWriting (.tgz or .inkml dir/file) single symbols into K variants/symbol.
 
-        Supports Greek letters (Δ, π, μ, Ω, ...), digits 0-9, Latin letters, and math operators.
-        Returns the number of unique symbols populated with real human variant clusters.
+        Skips curated-only punctuation (so `.` never stretches into `/`), preserves true
+        aspect ratios for narrow symbols (`1, l, i`), and filters noisy outliers.
         """
         from openwriting.data.mathwriting_loader import (
             iter_mathwriting_dir,
@@ -1249,13 +1748,13 @@ class StrokeBank:
 
         for sample in stream:
             sym = normalize_math_symbol_label(sample.normalized_label or sample.label)
-            if sym is None:
+            if sym is None or sym in _CURATED_ONLY_SYMBOLS:
                 continue
             bucket = buckets.setdefault(sym, [])
             if len(bucket) >= max_per_symbol:
                 continue
             xy_list = [tr.xy for tr in sample.traces if len(tr.xy) > 0]
-            proto = _normalize_raw_strokes_to_prototype(xy_list, variant_id=len(bucket))
+            proto = _normalize_raw_strokes_to_prototype(xy_list, variant_id=len(bucket), char=sym)
             if proto is not None:
                 bucket.append(proto)
                 seen_total += 1
@@ -1264,7 +1763,14 @@ class StrokeBank:
 
         clustered_syms = 0
         for sym, protos in buckets.items():
-            medoids = _select_k_medoids(protos, k_target)
+            if not protos:
+                continue
+            filtered = protos
+            if len(protos) >= 4 and sym in _CURATED_PRIORITY_SYMBOLS:
+                vetted = [p for p in protos if self._is_clean_real_prototype(sym, p, strict_chamfer=True)]
+                if len(vetted) >= 1:
+                    filtered = vetted
+            medoids = _select_k_medoids(filtered, k_target)
             if medoids:
                 self.register_real_cluster(sym, medoids, source="mathwriting")
                 clustered_syms += 1
@@ -1336,13 +1842,25 @@ class StrokeBank:
             gesture_family = arc["gesture_family"]
 
         for ch, polys in mmh.items():
-            self._builtin_polylines[ch] = [[(float(p[0]), float(p[1])) for p in st] for st in polys]
-            self._makemeahanzi_chars.add(ch)
-            self._cache.pop(ch, None)
+            simplified_polys: List[List[Tuple[float, float]]] = []
+            for st in polys:
+                if len(st) < 2:
+                    continue
+                arr = np.asarray(st, dtype=np.float32)
+                s_pts = _simplify_polyline_dp(arr, eps=0.018, max_knots=6) if len(arr) > 6 else [(float(p[0]), float(p[1])) for p in arr]
+                if len(s_pts) >= 2:
+                    simplified_polys.append(s_pts)
+            if simplified_polys:
+                self._builtin_polylines[ch] = simplified_polys
+                self._makemeahanzi_chars.add(ch)
+                self._cache.pop(ch, None)
+                self._canonical_proto_cache.pop(ch, None)
 
         casia_set = set(meta.get("casia_chars", []))
         mw_set = set(meta.get("mathwriting_symbols", []))
         for ch, entries in meta.get("cluster_index", {}).items():
+            if ch in _CURATED_ONLY_SYMBOLS:
+                continue
             protos: List[StrokePrototype] = []
             for e in entries:
                 s, t = int(e["start"]), int(e["end"])
@@ -1407,7 +1925,7 @@ class StrokeBank:
         return bank
 
     def get_variants(self, text: str) -> List[StrokePrototype]:
-        """Return K structural variants V_c = {G_{c,1}, ..., G_{c,K}} for a glyph or short token."""
+        """Return K clean, topology-verified structural variants V_c = {G_{c,1}, ..., G_{c,K}}."""
         key = text.strip()
         if not key:
             key = "-"
@@ -1417,11 +1935,6 @@ class StrokeBank:
         # If multi-character token (e.g. "1.25" or "Δx" in a single node), tile sub-glyphs horizontally
         if len(key) > 1 and key not in self._builtin_polylines and key not in self._real_clusters:
             return self._compose_multi_char_variants(key)
-
-        variants: List[StrokePrototype] = []
-        if key in self._real_clusters:
-            for k, proto in enumerate(self._real_clusters[key][: self.num_variants]):
-                variants.append(proto)
 
         base_poly = self._builtin_polylines.get(key)
         if base_poly is None:
@@ -1433,10 +1946,57 @@ class StrokeBank:
             else:
                 base_poly = _deterministic_cjk_fallback(key[0])
 
+        variants: List[StrokePrototype] = []
+        if key in _CURATED_ONLY_SYMBOLS:
+            # Punctuation & math operators ALWAYS come from crisp curated prototypes
+            pass
+        elif key in _CURATED_PRIORITY_SYMBOLS:
+            # Digits, Latin, Greek: guarantee crisp curated canonical prototype in variant 0,
+            # and only admit real MathWriting/CASIA variants that pass strict geometric fidelity!
+            packed0 = _apply_structural_variant(base_poly, 0, char=key)
+            variants.append(_pack_strokes(packed0, variant_id=0, is_mm_space=False))
+            if key in self._real_clusters:
+                for proto in self._real_clusters[key]:
+                    if len(variants) >= self.num_variants:
+                        break
+                    if self._is_clean_real_prototype(key, proto, strict_chamfer=True):
+                        variants.append(
+                            StrokePrototype(
+                                bezier=proto.bezier.copy(),
+                                operation=proto.operation.copy(),
+                                stroke_id=proto.stroke_id.copy(),
+                                component_id=proto.component_id.copy(),
+                                gesture_family=proto.gesture_family.copy(),
+                                variant_id=len(variants),
+                                is_mm_space=False,
+                            )
+                        )
+        elif key in self._real_clusters:
+            # Chinese & general characters: vet real CASIA clusters (stroke count, non-degeneracy,
+            # plus shape fidelity when MakeMeAHanzi canonical skeleton is loaded!)
+            use_strict = key in self._makemeahanzi_chars
+            for proto in self._real_clusters[key]:
+                if len(variants) >= self.num_variants:
+                    break
+                if self._is_clean_real_prototype(key, proto, strict_chamfer=use_strict):
+                    variants.append(
+                        StrokePrototype(
+                            bezier=proto.bezier.copy(),
+                            operation=proto.operation.copy(),
+                            stroke_id=proto.stroke_id.copy(),
+                            component_id=proto.component_id.copy(),
+                            gesture_family=proto.gesture_family.copy(),
+                            variant_id=len(variants),
+                            is_mm_space=False,
+                        )
+                    )
+
+        next_struct_id = 0 if not variants else len(variants)
         while len(variants) < self.num_variants:
             v_id = len(variants)
-            packed = _apply_structural_variant(base_poly, v_id)
+            packed = _apply_structural_variant(base_poly, next_struct_id % 4, char=key)
             variants.append(_pack_strokes(packed, variant_id=v_id, is_mm_space=False))
+            next_struct_id += 1
 
         self._cache[key] = variants
         return variants

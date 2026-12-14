@@ -152,6 +152,7 @@ class EnrollmentPipeline(nn.Module):
         seed: int = 42,
         enable_lora: Optional[bool] = None,
         lora_rank: Optional[int] = None,
+        verbose: Optional[bool] = None,
         return_details: bool = False,
     ) -> WriterPosterior | Tuple[WriterPosterior, AdaptationReport, Optional[LoRAAdapterGroup]]:
         """Run constrained latent TTA on ``writer`` given ``reference`` within ``budget_seconds``."""
@@ -169,6 +170,7 @@ class EnrollmentPipeline(nn.Module):
             seed=seed,
             enable_lora=enable_lora,
             lora_rank=lora_rank,
+            verbose=verbose,
             return_details=return_details,
         )
 
@@ -245,6 +247,7 @@ def adapt(
     config: Optional[AdaptationConfig] = None,
     enable_lora: Optional[bool] = None,
     lora_rank: Optional[int] = None,
+    verbose: Optional[bool] = None,
     return_details: bool = False,
 ) -> WriterPosterior | Tuple[WriterPosterior, AdaptationReport, Optional[LoRAAdapterGroup]]:
     """Top-level Frozen Contract API: ``adapt(reference, writer, budget_seconds=15, ...) -> WriterPosterior``."""
@@ -260,6 +263,7 @@ def adapt(
         seed=seed,
         enable_lora=enable_lora,
         lora_rank=lora_rank,
+        verbose=verbose,
         return_details=return_details,
     )
 

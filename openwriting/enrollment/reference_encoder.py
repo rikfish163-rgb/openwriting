@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -37,7 +37,13 @@ from openwriting.enrollment.motor_dictionary import (
     MotorDictionary,
     _as_tensor,
 )
-from openwriting.enrollment.preprocess import LINE_FEATURE_DIM, MAX_LINES, compute_soft_skeleton
+from openwriting.enrollment.preprocess import (
+    LINE_FEATURE_DIM,
+    MAX_LINES,
+    compute_soft_skeleton,
+    extract_writer_biometrics,
+    fuse_biometrics_into_style_vectors,
+)
 
 
 @dataclass(frozen=True)
@@ -765,7 +771,12 @@ class ReferenceEncoder(nn.Module):
         rhythm = torch.where(has_any, prior_rhythm + rhythm_delta, prior_rhythm)
         constraint_style = torch.where(has_any, prior_cstyle + cstyle_delta, prior_cstyle)
 
-        aux = {
+        # Fuse calibrated material-invariant geometric biometrics into rhythm/constraint_style [:, 24:32].
+        # Returns exact prior untouched when zero valid patches exist; zero extra parameters.
+        biometrics = extract_writer_biometrics(reference)
+        rhythm, constraint_style = fuse_biometrics_into_style_vectors(rhythm, constraint_style, biometrics)
+
+        aux: Dict[str, Any] = {
             "global_obs_mean": glob_mean,
             "global_obs_logvar": glob_logvar,
             "global_reliability": glob_rel,
@@ -773,6 +784,7 @@ class ReferenceEncoder(nn.Module):
             "rhythm": rhythm,
             "constraint_style": constraint_style,
             "patch_vis": patch_vis,
+            "biometrics": biometrics,
         }
         return evidence, aux
 
@@ -823,6 +835,15 @@ class ReferenceEncoder(nn.Module):
             (ev_factor * (0.35 + 0.65 * mean_vis)).clamp(0.0, 1.0),
             torch.zeros_like(ev_factor),
         )
+        biometrics = aux.get("biometrics")
+        meta: Dict[str, Any] = {}
+        if biometrics is not None and bool(biometrics.has_evidence.any().item()):
+            meta["biometrics"] = biometrics.to_metadata_dict(0)
+            if posterior.batch_size > 1:
+                meta["biometrics_batch"] = [
+                    biometrics.to_metadata_dict(i) for i in range(posterior.batch_size)
+                ]
+
         posterior = WriterPosterior(
             global_mean=posterior.global_mean,
             global_logvar=posterior.global_logvar,
@@ -832,6 +853,7 @@ class ReferenceEncoder(nn.Module):
             rhythm=posterior.rhythm,
             constraint_style=posterior.constraint_style,
             quality=quality,
+            metadata=meta,
         )
         if return_evidence:
             return posterior, evidence

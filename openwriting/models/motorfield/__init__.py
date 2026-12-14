@@ -9,6 +9,7 @@ from openwriting.models.motorfield.boundary_ligature import (
     find_eligible_prose_boundaries,
 )
 from openwriting.models.motorfield.deformation_field import (
+    BiometricStyleBridge,
     DeformationFieldConfig,
     DeformationOutput,
     HierarchicalDeformationField,
@@ -33,6 +34,7 @@ from openwriting.models.motorfield.variant_selector import (
 )
 
 __all__ = [
+    "BiometricStyleBridge",
     "BoundaryLigatureConfig",
     "BoundaryLigatureModule",
     "BoundaryPair",

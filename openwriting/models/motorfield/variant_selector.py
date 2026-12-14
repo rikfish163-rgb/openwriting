@@ -239,6 +239,7 @@ class VariantSelector(nn.Module):
         generator: Optional[torch.Generator] = None,
         temperature: float = 0.85,
         force_canonical: bool = False,
+        neatness: Optional[float] = None,
     ) -> Tuple[List[int], torch.Tensor]:
         """Select one variant index per node for a single document (B=1).
 
@@ -250,6 +251,7 @@ class VariantSelector(nn.Module):
             generator: optional seeded torch.Generator for reproducible sampling
             temperature: sampling temperature (> 0); <= 0 uses argmax
             force_canonical: if True (E04 ablation), forces k=0 for all nodes
+            neatness: optional writer regularity index in [0, 1] biasing canonical selection & temperature
 
         Returns:
             (selected_indices: list[int], logits: Tensor[1, M, K])
@@ -273,10 +275,20 @@ class VariantSelector(nn.Module):
         if force_canonical:
             return [0] * m_nodes, logits
 
-        if temperature <= 1e-4:
-            chosen = torch.argmax(logits[0], dim=-1).tolist()
+        eff_temp = float(temperature)
+        sample_logits = logits[0]
+        if neatness is not None:
+            n_val = max(0.0, min(1.0, float(neatness)))
+            if k_max > 1:
+                canon_bias = torch.zeros((1, k_max), device=sample_logits.device, dtype=sample_logits.dtype)
+                canon_bias[0, 0] = 1.2 * (n_val - 0.5)
+                sample_logits = sample_logits + canon_bias
+            eff_temp = eff_temp * (1.30 - 0.60 * n_val)
+
+        if eff_temp <= 1e-4:
+            chosen = torch.argmax(sample_logits, dim=-1).tolist()
             return [int(idx) for idx in chosen], logits
 
-        probs = F.softmax(logits[0] / float(temperature), dim=-1)
+        probs = F.softmax(sample_logits / eff_temp, dim=-1)
         sampled = torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
         return [int(idx) for idx in sampled.tolist()], logits

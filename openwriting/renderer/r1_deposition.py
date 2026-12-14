@@ -194,8 +194,9 @@ def decode_material(
         ink_rgb_linear=ink_rgb_safe,
         k_beer_lambert=k_bl,
         params=params,
-        # Calibrated for crisp 0.38-0.50 mm everyday Chinese student gel pen width on 5-7 mm boxes
-        base_radius_mm=0.195 * _smooth_scale(params[0], 0.45),
+        # Calibrated to match real CASIA human handwriting ratio (~1/25 of 7mm Chinese glyph height):
+        # Gel 0.24-0.30mm, Ballpoint 0.20-0.26mm, Fountain 0.34-0.44mm broad, Pencil 0.32-0.40mm
+        base_radius_mm=0.135 * _smooth_scale(params[0], 0.45),
         pressure_sens=1.0 * _smooth_scale(params[1], 0.40),
         flow_scale=1.0 * _smooth_scale(params[2], 0.40),
         velocity_thin=0.22 * _smooth_scale(params[3], 0.45),
@@ -312,8 +313,8 @@ def _render_gel_tile(
     u_prog = sampled.stroke_progress[keep]
     arc_w = sampled.arc_weight_mm[keep]
 
-    # Sharp anti-aliasing (~0.35 px -> ~0.5-1 px crisp edge transition at 300 DPI)
-    aa_mm = 0.35 * pixel_size_mm
+    # Crisp anti-aliasing (~0.28 px -> razor-sharp slender ink edge at 300 DPI)
+    aa_mm = 0.28 * pixel_size_mm
 
     # 笔锋 (pressure-release / fast-flick entry-exit taper) vs 顿笔 (firm/slow stop ink bead)
     # Depends purely on stroke-level progress, velocity, curvature, pressure -> resampling-invariant!
@@ -326,22 +327,23 @@ def _render_gel_tile(
     turn_factor = torch.tanh(curv * 0.45)
 
     # Clean tapered width on entry & pressure-releasing lifting exits (笔锋);
-    # firm/slow starts, stops, and corners form crisp 顿笔 ink beads!
+    # firm/slow starts, stops, and corners form subtle crisp 顿笔 ink beads without blobbing dense Hanzi!
     entry_taper = 0.84 + 0.16 * (1.0 - torch.exp(-((u_prog / 0.060) ** 2)))
     exit_taper = 1.0 - (0.04 + 0.44 * exit_flick) * torch.exp(-(((1.0 - u_prog) / 0.105) ** 2))
-    dwell_swell = 1.0 + 0.12 * mat.gel_pooling * (
+    dwell_swell = 1.0 + 0.09 * mat.gel_pooling * (
         0.55 * (start_zone + end_zone * (1.0 - 0.7 * exit_flick)) * (0.45 + 0.55 * slow_factor)
         + 0.45 * turn_factor
     )
 
-    # Crisp 0.5mm rollerball gel nib calibrated to ~0.38-0.48 mm visual full width on 5-7 mm boxes
-    r = mat.base_radius_mm * 0.94 * (0.76 + 0.34 * mat.pressure_sens * press) * entry_taper * exit_taper * dwell_swell
+    # Slender 0.5mm Chinese student gel pen optical core (~0.24-0.30 mm visual FWHM at 300 DPI)
+    r = mat.base_radius_mm * 0.90 * (0.76 + 0.34 * mat.pressure_sens * press) * entry_taper * exit_taper * dwell_swell
     speed_thin = 1.0 / (1.0 + 0.16 * mat.velocity_thin * torch.clamp((vel - 45.0) / 75.0, min=0.0))
     r = r * speed_thin
 
-    # With super-Gaussian cross-section p=1.85, half-max radius is ~1.09 * sigma_perp
-    sigma_par = torch.sqrt((0.58 * r) ** 2 + aa_mm * aa_mm)
-    sigma_perp = torch.sqrt((0.72 * r) ** 2 + aa_mm * aa_mm)
+    # Keep longitudinal sigma_par smoothly convolved along tangent for strict resampling
+    # invariance without widening the razor-slender perpendicular stroke profile sigma_perp!
+    sigma_par = torch.sqrt((1.15 * r) ** 2 + (0.55 * pixel_size_mm) ** 2 + 0.14 ** 2)
+    sigma_perp = torch.sqrt((0.68 * r) ** 2 + aa_mm * aa_mm)
 
     inv_spar2 = 1.0 / (sigma_par * sigma_par)
     inv_sperp2 = 1.0 / (sigma_perp * sigma_perp)
@@ -436,15 +438,15 @@ def _render_ballpoint_tile(
     u_prog = sampled.stroke_progress[keep]
     arc_w = sampled.arc_weight_mm[keep]
 
-    aa_mm = 0.35 * pixel_size_mm
+    aa_mm = 0.28 * pixel_size_mm
     # Subtle entry/exit pen-lift taper
     entry_taper = 0.84 + 0.16 * (1.0 - torch.exp(-((u_prog / 0.06) ** 2)))
     exit_taper = 1.0 - 0.24 * torch.exp(-(((1.0 - u_prog) / 0.09) ** 2))
 
-    # Firm, slightly narrower tungsten-carbide ball tip
-    r = mat.base_radius_mm * 0.82 * (0.64 + 0.52 * mat.pressure_sens * press) * entry_taper * exit_taper
-    sigma_par = torch.sqrt((0.64 * r) ** 2 + aa_mm * aa_mm)
-    sigma_perp = torch.sqrt((0.66 * r) ** 2 + aa_mm * aa_mm)
+    # Firm, fine tungsten-carbide ball tip (~0.20-0.26 mm visual width at 300 DPI)
+    r = mat.base_radius_mm * 0.86 * (0.64 + 0.52 * mat.pressure_sens * press) * entry_taper * exit_taper
+    sigma_par = torch.sqrt((0.95 * r) ** 2 + (0.42 * pixel_size_mm) ** 2)
+    sigma_perp = torch.sqrt((0.68 * r) ** 2 + aa_mm * aa_mm)
 
     inv_spar2 = 1.0 / (sigma_par * sigma_par)
     inv_sperp2 = 1.0 / (sigma_perp * sigma_perp)
@@ -546,7 +548,7 @@ def _render_fountain_tile(
     e1 = torch.stack((c_ang, s_ang), dim=-1)      # broad nib axis
     e2 = torch.stack((-s_ang, c_ang), dim=-1)     # thin slit axis
 
-    aa_mm = 0.35 * pixel_size_mm
+    aa_mm = 0.28 * pixel_size_mm
     # Clean calligraphic entry/exit taper (笔锋 on pressure release / fast flick; crisp firm 顿笔 otherwise)
     lift_release = torch.sigmoid((0.46 - press) * 9.0)
     fast_flick = torch.sigmoid((vel - 110.0) / 22.0) * (1.0 - press)
@@ -554,12 +556,12 @@ def _render_fountain_tile(
     entry_taper = 0.82 + 0.18 * (1.0 - torch.exp(-((u_prog / 0.060) ** 2)))
     exit_taper = 1.0 - (0.04 + 0.40 * exit_flick) * torch.exp(-(((1.0 - u_prog) / 0.105) ** 2))
 
-    # Strong calligraphic thick/thin anisotropy (~3.25x ratio!)
-    aspect = torch.clamp(3.25 * mat.fountain_aniso, min=1.8, max=5.5)
-    r_major = mat.base_radius_mm * 1.98 * (0.76 + 0.46 * mat.pressure_sens * press) * entry_taper * exit_taper
+    # Strong calligraphic thick/thin anisotropy (~3.15x ratio, ~0.34-0.44 mm broad axis at 300 DPI)
+    aspect = torch.clamp(3.15 * mat.fountain_aniso, min=1.8, max=5.5)
+    r_major = mat.base_radius_mm * 1.48 * (0.76 + 0.46 * mat.pressure_sens * press) * entry_taper * exit_taper
     r_minor = r_major / aspect
-    sigma_1 = torch.sqrt((0.70 * r_major) ** 2 + aa_mm * aa_mm)
-    sigma_2 = torch.sqrt((0.68 * r_minor) ** 2 + aa_mm * aa_mm)
+    sigma_1 = torch.sqrt((0.66 * r_major) ** 2 + aa_mm * aa_mm)
+    sigma_2 = torch.sqrt((0.66 * r_minor) ** 2 + aa_mm * aa_mm)
 
     q11, q12, q22 = _precision_matrix_2d(e1, e2, sigma_1, sigma_2)
     alpha, shear, kappa_perp = _schur_tangent_normal_decomp(tan, nrm, q11, q12, q22)
@@ -735,7 +737,7 @@ def render_r1_tile(
             x_mm=x_mm,
             y_mm=y_mm,
             pixel_size_mm=pixel_size_mm,
-            base_radius_mm=mat.base_radius_mm * 1.25,
+            base_radius_mm=mat.base_radius_mm * 1.50,
             softness=mat.pencil_softness,
             grain_contrast=mat.pencil_grain,
             tilt_shading_boost=mat.pencil_tilt_boost,

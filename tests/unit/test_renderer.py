@@ -924,10 +924,17 @@ def test_crisp_gel_fountain_ink_contrast_and_pen_tip_cues():
     # Both sides combined should be <= 5 px (<= 2.5 px per side -> crisp ~1 px transition!)
     assert mid_band_px <= 5, f"Gel stroke edge too blurry: {mid_band_px} transition pixels across both edges"
 
-    # 3. Visible 笔锋 exit taper: fast lifting exit (near x=21.2mm -> col ~212) narrower than mid-stroke (col ~120)
-    mid_w = float((out_blk.density[:, 120] > 0.35).sum().item())
-    exit_w = float((out_blk.density[:, 213] > 0.35).sum().item())
-    assert exit_w < mid_w, f"Expected clean tapered exit width (exit={exit_w}px < mid={mid_w}px)"
+    # 3. Visible 笔锋 exit taper: fast lifting exit (near x=21.3mm) markedly narrower than mid-stroke (x=12.0mm).
+    # Measure at 508 DPI (0.05 mm/px) so the slender ~0.25 mm -> ~0.11 mm exit taper is resolved
+    # cleanly above the 2-pixel Nyquist parity floor.
+    out_taper = render_r1_motor_ir_tile(
+        stroke, mat_black, tile_origin_mm=(0.0, 5.0), tile_size_px=(200, 480), dpi=508.0, seed=42
+    )
+    mid_prof = out_taper.density[:, 240]
+    exit_prof = out_taper.density[:, 426]
+    mid_w = float(mid_prof.sum().item() / (mid_prof.max().item() + 1e-6)) * (25.4 / 508.0)
+    exit_w = float(exit_prof.sum().item() / (exit_prof.max().item() + 1e-6)) * (25.4 / 508.0)
+    assert exit_w < mid_w * 0.70, f"Expected clean tapered exit width (exit={exit_w:.3f}mm < 0.70*mid={mid_w:.3f}mm)"
 
     # 4. Vibrant blue-black & red cores remain rich and clearly chromatic
     mat_navy = _make_material(PenType.GEL, ink_rgb_linear=(0.04, 0.09, 0.28))
@@ -1097,25 +1104,56 @@ def test_u6_multipage_pdf_export(tmp_path: Path):
     assert ov_bytes.startswith(b"%PDF-1.4") and out_overlay_pdf.exists()
 
 
-def test_u6_gel_stroke_width_calibrated_038_050mm():
-    """Verify default 0.5mm gel pen visual full width sits cleanly in ~0.35-0.50 mm on 5-7 mm boxes."""
-    stroke = _make_motor_ir_from_segments(
+def test_u6_gel_stroke_width_calibrated_slender_chinese_ratio():
+    """Verify #122 slender everyday Chinese student stroke-width calibration at 300 DPI:
+      - Gel pen:      0.24 - 0.30 mm visual core FWHM (~1/25 of 7mm Chinese glyph height)
+      - Ballpoint:    0.20 - 0.26 mm visual width
+      - Fountain pen: 0.34 - 0.44 mm broad-axis visual width
+      - Pencil:       0.32 - 0.40 mm upright visual width
+    """
+    horiz = _make_motor_ir_from_segments(
         [np.array([[2.0, 5.0], [5.0, 5.0], [8.0, 5.0], [11.0, 5.0]], dtype=np.float32)],
         stroke_ids=[0],
         durations_ms=[160.0],
         pressures=[np.full((4,), 0.60, dtype=np.float32)],
+        tilts=[np.zeros((4, 2), dtype=np.float32)],
+        nib_angles=[np.full((4,), 0.5 * np.pi, dtype=np.float32)],  # broad axis along Y -> horiz stroke is broad!
     )
-    mat_blk = _make_material(PenType.GEL, ink_rgb_linear=(0.025, 0.025, 0.030))
     dpi = 300.0
     px_mm = 25.4 / dpi
-    out = render_r1_motor_ir_tile(
-        stroke, mat_blk, tile_origin_mm=(0.0, 2.0), tile_size_px=(72, 160), dpi=dpi, seed=42
-    )
-    # Measure 50%-reflectance visual stroke width across mid-stroke cross-section
-    cross_luma = out.rgb_linear[:, :, 70:90].mean(dim=(0, 2))
-    visual_width_mm = float((cross_luma < 0.50).sum().item()) * px_mm
-    assert 0.34 <= visual_width_mm <= 0.50, (
-        f"Gel pen visual width {visual_width_mm:.3f} mm outside calibrated 0.34-0.50 mm range"
-    )
+
+    def _measure_visual_fwhm_mm(pen: PenType, rgb: tuple[float, float, float]) -> float:
+        out = render_r1_motor_ir_tile(
+            horiz,
+            _make_material(pen, ink_rgb_linear=rgb),
+            tile_origin_mm=(0.0, 2.0),
+            tile_size_px=(72, 160),
+            dpi=dpi,
+            seed=42,
+        )
+        # Continuous half-drop optical absorption FWHM in mm (avoids integer-pixel rounding artifacts!)
+        luma = out.rgb_linear[:, :, 65:95].mean(dim=(0, 2))
+        paper_luma = float(luma[:10].mean().item())
+        abs_prof = torch.clamp(paper_luma - luma, min=0.0)
+        peak = float(abs_prof.max().item())
+        assert peak > 0.25, f"{pen.name} peak absorption too weak: {peak:.3f}"
+        # Linear-interpolated crossing width at 50% of peak absorption
+        above = (abs_prof >= 0.5 * peak).nonzero(as_tuple=False).squeeze(-1)
+        i0, i1 = int(above[0].item()), int(above[-1].item())
+        # Sub-pixel linear interpolation at left and right 50%-drop edges
+        half = 0.5 * peak
+        left = i0 - (float(abs_prof[i0].item()) - half) / max(float(abs_prof[i0].item() - abs_prof[max(i0 - 1, 0)].item()), 1e-6)
+        right = i1 + (float(abs_prof[i1].item()) - half) / max(float(abs_prof[i1].item() - abs_prof[min(i1 + 1, len(abs_prof) - 1)].item()), 1e-6)
+        return (right - left) * px_mm
+
+    w_gel = _measure_visual_fwhm_mm(PenType.GEL, (0.025, 0.025, 0.030))
+    w_bp = _measure_visual_fwhm_mm(PenType.BALLPOINT, (0.03, 0.06, 0.18))
+    w_fp = _measure_visual_fwhm_mm(PenType.FOUNTAIN, (0.03, 0.07, 0.22))
+    w_pen = _measure_visual_fwhm_mm(PenType.PENCIL, (0.05, 0.05, 0.055))
+
+    assert 0.24 <= w_gel <= 0.30, f"Gel FWHM {w_gel:.3f} mm outside 0.24-0.30 mm"
+    assert 0.20 <= w_bp <= 0.26, f"Ballpoint FWHM {w_bp:.3f} mm outside 0.20-0.26 mm"
+    assert 0.34 <= w_fp <= 0.44, f"Fountain broad FWHM {w_fp:.3f} mm outside 0.34-0.44 mm"
+    assert 0.32 <= w_pen <= 0.40, f"Pencil upright FWHM {w_pen:.3f} mm outside 0.32-0.40 mm"
 
 

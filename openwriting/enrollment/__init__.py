@@ -33,6 +33,8 @@ from openwriting.enrollment.motor_dictionary import (
 )
 from openwriting.enrollment.pipeline import EnrollmentPipeline, adapt, encode
 from openwriting.enrollment.preprocess import (
+    BIOMETRIC_FIELD_NAMES,
+    BIOMETRIC_SLOT_OFFSET,
     LINE_FEATURE_DIM,
     MAX_LINES,
     MAX_PATCHES,
@@ -40,10 +42,13 @@ from openwriting.enrollment.preprocess import (
     ReferencePreprocessor,
     SegmentationMaps,
     SoftSegmentationNet,
+    WriterBiometrics,
     classical_soft_segment,
     compute_soft_skeleton,
     estimate_soft_background,
     extract_reference_batch,
+    extract_writer_biometrics,
+    fuse_biometrics_into_style_vectors,
     load_image_tensor,
     rectify_document,
 )
@@ -68,7 +73,10 @@ __all__ = [
     "MAX_PATCHES",
     "MAX_LINES",
     "LINE_FEATURE_DIM",
+    "BIOMETRIC_SLOT_OFFSET",
+    "BIOMETRIC_FIELD_NAMES",
     "SegmentationMaps",
+    "WriterBiometrics",
     "SoftSegmentationNet",
     "ReferencePreprocessor",
     "load_image_tensor",
@@ -76,6 +84,8 @@ __all__ = [
     "rectify_document",
     "compute_soft_skeleton",
     "classical_soft_segment",
+    "extract_writer_biometrics",
+    "fuse_biometrics_into_style_vectors",
     "extract_reference_batch",
     # Motor dictionary & reference encoder
     "NUM_GESTURE_FAMILIES",
