@@ -395,15 +395,23 @@ def test_train_hybrid_colab_smoke_end_to_end() -> None:
     assert summary["validation"]["val_max_residual_ratio"] <= 0.048 + 1e-5
     assert summary["peak_vram_mb"] <= summary["vram_limit_gb"] * 1024.0
     assert summary["resume_verified"] is True
+    assert summary["enrollment_frozen_verified"] is True
+    assert summary["aesthetic_tiers"]["enabled"] is True
+    assert summary["aesthetic_tiers"]["matched_examples"] == 4
     assert "final_loss_repeat_var" in summary
     assert summary["final_loss_cycle_style"] > 0.0
+    assert summary["final_loss_jerk"] > 0.0
 
-    # Verify CLI defaults for Phase 2/3 Human-vs-AI critic & Cycle-Style knobs
+    # Verify CLI defaults for Phase 2/3/4 Human-vs-AI critic, Cycle-Style & Aesthetic SFT knobs
     default_cfg = mod.parse_args([])
     assert default_cfg.human_loss_weight == 0.80
     assert default_cfg.human_critic_warmup_steps == 150
     assert default_cfg.repeat_var_weight == 0.25
     assert default_cfg.cycle_style_weight == 0.40
+    assert default_cfg.jerk_weight == 0.15
+    assert default_cfg.tier_s_weight == 3.0
+    assert default_cfg.tier_a_weight == 1.0
+    assert default_cfg.tier_b_weight == 0.15
 
     # If verifier's HumanVsAICritic is present, verify live critic guidance ran in --smoke
     if summary.get("human_critic_status", "").startswith("loaded:"):
@@ -533,3 +541,49 @@ def test_motorhybrid_casualness_dial_repeat_var_and_diff_rollout_grads() -> None
     ), "Cycle-style loss gradients must flow through frozen EnrollmentPipeline into ResidualFlowDiT!"
     assert all(p.grad is None for p in en.parameters()), "Frozen EnrollmentPipeline must keep 0 grads!"
     assert all(p.grad is None for p in model.backbone.parameters())
+
+
+def test_phase4_motorhybrid_jerk_grads_and_flow_grpo_smoke() -> None:
+    """Phase 4: Jerk smoothness grads into ResidualFlowDiT + Online Flow-GRPO on MotorHybrid."""
+    import importlib.util
+    import sys
+
+    from openwriting.models.motorflow import compute_stroke_jerk_loss
+
+    torch.manual_seed(83)
+    s_graph, s_ir, s_writer = _make_sample_batch(seed=83)
+    model = MotorHybridModel.from_preset("tiny", freeze_backbone=True)
+    with torch.no_grad():
+        torch.nn.init.normal_(model.residual_flow.out_proj.weight, mean=0.0, std=0.15)
+    model.train()
+    model.zero_grad(set_to_none=True)
+
+    ro = model.rollout_differentiable_residual(s_graph, s_ir, s_writer, ode_steps=2, seed=83)
+    l_jerk = compute_stroke_jerk_loss(ro["bezier_mm"], ro["stroke_id"], ro["operation"], ro["node_id"])
+    assert torch.isfinite(l_jerk) and float(l_jerk.item()) > 0.0
+    l_jerk.backward()
+    assert any(
+        p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum().item() > 0
+        for p in model.residual_flow.parameters()
+    ), "Stroke jerk loss gradients must flow into ResidualFlowDiT!"
+    assert all(p.grad is None for p in model.backbone.parameters())
+
+    repo_root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "train_flow_grpo_hybrid_test", repo_root / "scripts" / "train_flow_grpo_colab.py"
+    )
+    assert spec is not None and spec.loader is not None
+    grpo_mod = importlib.util.module_from_spec(spec)
+    sys.modules["train_flow_grpo_hybrid_test"] = grpo_mod
+    spec.loader.exec_module(grpo_mod)
+
+    res = grpo_mod.run_flow_grpo_colab(grpo_mod.parse_args(["--smoke", "--route", "motorhybrid"]))
+    assert res["route"] == "motorhybrid"
+    assert res["w_human"] == 0.65 and res["w_style"] == 0.35
+    assert res["final_9of9_pass_rate"] == 1.0
+    assert res["validation"]["val_9of9_pass_rate"] == 1.0
+    assert res["validation"]["val_full_report_passed"] == 1.0
+    assert 0.0 <= res["final_kl_to_sft"] <= 2.5
+    assert res["ref_frozen_verified"] is True
+    assert res["enrollment_frozen_verified"] is True
+    assert res["ckpt_reload_verified"] is True

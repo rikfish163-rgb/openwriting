@@ -71,6 +71,10 @@ from openwriting.models.hybrid import (
     inspect_diffink_directory,
     try_load_diffink_priors,
 )
+from openwriting.models.motorflow.aesthetic import (
+    AestheticTierSampler,
+    compute_stroke_jerk_loss,
+)
 from openwriting.models.motorflow.colab_data import (
     ManifestTrainingCorpus,
     TrainingExample,
@@ -113,8 +117,14 @@ class HybridColabArgs:
     human_critic_warmup_steps: int = 150
     cycle_style_weight: float = 0.40
     cycle_ref_patches: int = 6
+    jerk_weight: float = 0.15
+    aesthetic_manifest: Optional[str] = None
+    tier_s_weight: float = 3.0
+    tier_a_weight: float = 1.0
+    tier_b_weight: float = 0.15
     repeat_var_weight: float = 0.25
     critic_ode_steps: int = 2
+    device: str = "auto"
     total_steps: int = 2000
     warmup_steps: int = 150
     lr: float = 2e-4
@@ -834,10 +844,28 @@ def evaluate_hybrid(
     return out
 
 
+def _resolve_train_device(requested: str, *, smoke: bool = False) -> torch.device:
+    req = str(requested or "auto").strip().lower()
+    if req == "cpu":
+        return torch.device("cpu")
+    if req == "cuda":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        if smoke:
+            try:
+                free_b, _ = torch.cuda.mem_get_info()
+                if free_b < 1_000_000_000:
+                    return torch.device("cpu")
+            except Exception:
+                pass
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
 def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
     """Execute full or smoke BF16 MotorHybrid training with enrollment conditioning."""
     seed_everything(cfg.seed)
-    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    device = _resolve_train_device(cfg.device, smoke=cfg.smoke)
 
     tmp_ctx = None
     if cfg.smoke:
@@ -879,6 +907,29 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                 cfg.human_critic_ckpt = str(hc_smoke_path)
             except Exception:
                 pass
+        if cfg.aesthetic_manifest is None and corpus.train_examples:
+            tiers_cycle = ("Tier-S", "Tier-A", "Tier-A", "Tier-B")
+            w_tiers: Dict[str, str] = {}
+            w_weights: Dict[str, float] = {}
+            w_map = {"Tier-S": cfg.tier_s_weight, "Tier-A": cfg.tier_a_weight, "Tier-B": cfg.tier_b_weight}
+            for idx_e, ex in enumerate(corpus.train_examples):
+                wid = str(ex.writer_id or f"smoke_w_{idx_e}")
+                t_lbl = tiers_cycle[idx_e % len(tiers_cycle)]
+                w_tiers[wid] = t_lbl
+                w_weights[wid] = float(w_map[t_lbl])
+            aes_smoke_path = smoke_root / "aesthetic_tiers_smoke.json"
+            aes_smoke_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "openwriting.aesthetic_tiers.v1",
+                        "writer_tiers": w_tiers,
+                        "writer_weights": w_weights,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            cfg.aesthetic_manifest = str(aes_smoke_path)
     else:
         output_dir = Path(cfg.output_dir)
         corpus = ManifestTrainingCorpus.from_manifests_or_raw(
@@ -938,16 +989,29 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                     p.requires_grad_(not cfg.freeze_enrollment)
                 if cfg.freeze_enrollment:
                     enrollment.eval()
+        en_snapshot = (
+            [p.detach().clone() for p in enrollment.parameters()]
+            if (cfg.smoke and enrollment is not None and cfg.freeze_enrollment and cfg.unfreeze_enrollment_after_steps < 0)
+            else None
+        )
 
         # 5. Lazily load frozen HumanVsAICritic for amplified casualness guidance
         human_critic, human_critic_status = _load_human_critic_lazy(
             cfg.human_critic_ckpt, device=device
         )
+        tier_sampler = AestheticTierSampler(
+            corpus.train_examples,
+            cfg.aesthetic_manifest,
+            tier_s_weight=cfg.tier_s_weight,
+            tier_a_weight=cfg.tier_a_weight,
+            tier_b_weight=cfg.tier_b_weight,
+        )
         print(
-            f"[MotorHybrid] preset={cfg.preset} device={device} "
+            f"[MotorHybrid P4] preset={cfg.preset} device={device} "
             f"backbone={backbone_load_status} stroke_bank_entries={stroke_bank_entries} "
             f"enrollment={enrollment_status} human_critic={human_critic_status} "
-            f"corpus={corpus.summary()}",
+            f"aesthetic_tiers={tier_sampler.summary()['tier_counts']} "
+            f"jerk_weight={cfg.jerk_weight:.3f} corpus={corpus.summary()}",
             flush=True,
         )
 
@@ -1085,6 +1149,8 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
             accum_cycle = 0.0
             accum_cycle_cos = 0.0
             cycle_micros = 0
+            accum_jerk = 0.0
+            jerk_micros = 0
 
             # Warmup ramp for amplified Human-vs-AI critic supervision
             w_human = 0.0
@@ -1111,7 +1177,7 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                 if use_mixed:
                     graph, motor_ir, writer = corpus.sample_train(sample_idx, device=device)
                 else:
-                    ex_idx = int(rng.integers(0, len(corpus.train_examples)))
+                    ex_idx = tier_sampler.sample_index(rng)
                     ex = corpus.train_examples[ex_idx]
                     graph = ex.graph
                     motor_ir = ex.motor_ir
@@ -1126,7 +1192,8 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                     and (not use_mixed)
                     and (not train_en_now)
                 )
-                micro_rollout = do_human or do_cycle
+                do_jerk = float(cfg.jerk_weight) > 0.0
+                micro_rollout = do_human or do_cycle or do_jerk
 
                 if use_bf16:
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -1182,6 +1249,16 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                             base_info=losses.get("base_info"),
                         )
                     with torch.amp.autocast("cuda", enabled=False):
+                        if do_jerk:
+                            l_jerk = compute_stroke_jerk_loss(
+                                rollout["bezier_mm"],
+                                rollout["stroke_id"],
+                                rollout["operation"],
+                                rollout["node_id"],
+                            )
+                            step_loss = step_loss + float(cfg.jerk_weight) * l_jerk.float()
+                            accum_jerk += float(l_jerk.detach().item())
+                            jerk_micros += 1
                         if do_human:
                             strip = render_differentiable_line_strip(
                                 rollout["bezier_mm"],
@@ -1255,6 +1332,7 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                 "w_human": w_human,
                 "loss_cycle_style": accum_cycle / float(max(cycle_micros, 1)),
                 "cycle_style_cos": accum_cycle_cos / float(max(cycle_micros, 1)),
+                "loss_jerk": accum_jerk / float(max(jerk_micros, 1)),
                 "lr": float(scheduler.get_last_lr()[0]),
                 "grad_norm": grad_norm,
                 "steps_per_sec": steps_done / elapsed_sec,
@@ -1308,6 +1386,7 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                     f"loss={accum_loss:.4f} geom={accum_geom:.4f} c0={accum_c0:.4f} "
                     f"rep_var={accum_rep_var:.4f} l_hum={rec['loss_human']:.4f} "
                     f"p_hum={rec['p_human_train']:.3f} w_hum={w_human:.2f} "
+                    f"jerk={rec['loss_jerk']:.4f} "
                     f"lr={rec['lr']:.2e} vram={vram['peak_allocated_mb']:.0f}MB "
                     f"sps={rec['steps_per_sec']:.2f}{val_str}",
                     flush=True,
@@ -1381,6 +1460,7 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
             )
 
         resume_verified = False
+        enrollment_frozen_verified = False
         if cfg.smoke:
             assert best_ckpt.exists(), "Missing hybrid_best.pt!"
             fresh = MotorHybridModel.from_preset(
@@ -1398,6 +1478,10 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
                 <= model.config.residual_flow.max_residual_ratio + 1e-5
             )
             resume_verified = True
+            if en_snapshot is not None and enrollment is not None:
+                for p0, p1 in zip(en_snapshot, enrollment.parameters()):
+                    assert torch.equal(p0, p1), "Frozen enrollment parameter mutated during hybrid training!"
+                enrollment_frozen_verified = True
 
         summary = {
             "route": "motorhybrid",
@@ -1407,7 +1491,10 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
             "parameters": model.parameter_breakdown(),
             "backbone_load_status": backbone_load_status,
             "enrollment_status": enrollment_status,
+            "enrollment_frozen_verified": enrollment_frozen_verified,
             "human_critic_status": human_critic_status,
+            "aesthetic_tiers": tier_sampler.summary(),
+            "jerk_weight": float(cfg.jerk_weight),
             "stroke_bank_entries": stroke_bank_entries,
             "diffink_report": diffink_report,
             "corpus": corpus.summary(),
@@ -1416,6 +1503,7 @@ def run_hybrid_colab(cfg: HybridColabArgs) -> Dict[str, Any]:
             "final_loss_repeat_var": history[-1]["loss_repeat_var"] if history else 0.0,
             "final_loss_human": history[-1]["loss_human"] if history else 0.0,
             "final_loss_cycle_style": history[-1]["loss_cycle_style"] if history else 0.0,
+            "final_loss_jerk": history[-1]["loss_jerk"] if history else 0.0,
             "best_loss": best_loss,
             "steps_per_sec": steps_done / elapsed_sec,
             "samples_per_sec": samples_seen / elapsed_sec,
@@ -1447,7 +1535,7 @@ def parse_args(argv: Optional[List[str]] = None) -> HybridColabArgs:
     p.add_argument("--manifest-dir", type=str, default=None)
     p.add_argument("--train-manifest", type=str, default=None)
     p.add_argument("--val-manifest", type=str, default=None)
-    p.add_argument("--output-dir", type=str, default=str(DEFAULT_OUTPUT_DIR))
+    p.add_argument("--output-dir", "--out-dir", dest="output_dir", type=str, default=str(DEFAULT_OUTPUT_DIR))
     p.add_argument("--motorfield-ckpt", type=str, default=str(DEFAULT_MOTORFIELD_CKPT))
     p.add_argument("--enrollment-ckpt", type=str, default=str(DEFAULT_ENROLLMENT_CKPT))
     p.add_argument("--stroke-bank", type=str, default=str(DEFAULT_STROKE_BANK))
@@ -1458,8 +1546,14 @@ def parse_args(argv: Optional[List[str]] = None) -> HybridColabArgs:
     p.add_argument("--human-critic-warmup-steps", type=int, default=150)
     p.add_argument("--cycle-style-weight", type=float, default=0.40)
     p.add_argument("--cycle-ref-patches", type=int, default=6)
+    p.add_argument("--jerk-weight", type=float, default=0.15)
+    p.add_argument("--aesthetic-manifest", type=str, default=None)
+    p.add_argument("--tier-s-weight", type=float, default=3.0)
+    p.add_argument("--tier-a-weight", type=float, default=1.0)
+    p.add_argument("--tier-b-weight", type=float, default=0.15)
     p.add_argument("--repeat-var-weight", type=float, default=0.25)
     p.add_argument("--critic-ode-steps", type=int, default=2)
+    p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p.add_argument("--total-steps", type=int, default=2000)
     p.add_argument("--warmup-steps", type=int, default=150)
     p.add_argument("--lr", type=float, default=2e-4)

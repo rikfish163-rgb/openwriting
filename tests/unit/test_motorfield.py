@@ -1639,6 +1639,131 @@ def test_phase3_frozen_enrollment_zero_e02_drift_and_cycle_style_grad() -> None:
     assert torch.equal(gest_logvar_before, wp_after.gesture_logvar), "E02 gesture_logvar drifted!"
 
 
+def test_phase4_bspline_refitter_smooth_digits_and_aesthetic_quality(tmp_path: Path) -> None:
+    """Phase 4: Corner-preserving cubic B-spline refitter, smooth digits/Greek, calligraphic k=0, & aesthetic_quality."""
+    from openwriting.models.shared.stroke_bank import (
+        StrokePrototype,
+        compute_prototype_aesthetic_quality,
+        refit_prototype_smooth_calligraphic,
+    )
+
+    bank = StrokeBank(num_variants=4)
+
+    # 1. Curated curved digits `0, 2, 3, 5, 6, 8, 9` and Greek/Latin `a, d, e, g, s, μ, π, Ω`
+    # must have high aesthetic quality (>= 0.85) and smooth C1 curves on closed loops (`0`, `8`, `6`, `Ω`)!
+    for ch in ("0", "2", "3", "5", "6", "8", "9", "a", "d", "e", "g", "s", "μ", "π", "Ω"):
+        vs = bank.get_variants(ch)
+        aes = bank.get_aesthetic_vector(ch)
+        assert len(vs) == 4 and len(aes) == 4
+        assert min(aes) >= 0.85, f"Smooth curated `{ch}` aesthetic too low: {aes}"
+    # Verify `0` and `8` are smooth single-stroke curves (no diamond/4-chord corners or 2-piece breaks!)
+    for dch in ("0", "6", "8"):
+        for v in bank.get_variants(dch):
+            assert int(v.stroke_id.max()) + 1 == 1, f"Digit `{dch}` must remain a single fluent stroke"
+    v0_zero = bank.get_variants("0")[0]
+    assert v0_zero.bezier.shape[0] >= 6
+    for i in range(len(v0_zero.bezier)):
+        t_out = v0_zero.bezier[i, 3] - v0_zero.bezier[i, 2]
+        t_in = v0_zero.bezier[(i + 1) % len(v0_zero.bezier), 1] - v0_zero.bezier[(i + 1) % len(v0_zero.bezier), 0]
+        cos_a = float(np.dot(t_out, t_in) / (np.linalg.norm(t_out) * np.linalg.norm(t_in) + 1e-8))
+        assert cos_a > 0.96, f"Polygonal kink detected in `0` seg {i}: cos={cos_a:.4f}"
+
+    # 2. Corner-preserving refitter: preserves genuine >48° calligraphic corner (横折 `┐`) crisply
+    # while smoothing polygonal closed-loop `0` & jagged digitizer tremor!
+    hz_segs = np.array(
+        [
+            [[0.20, 0.25], [0.40, 0.25], [0.60, 0.25], [0.80, 0.25]],  # 横
+            [[0.80, 0.25], [0.80, 0.45], [0.80, 0.65], [0.80, 0.85]],  # 折 -> 竖 (90° corner!)
+        ],
+        dtype=np.float32,
+    )
+    hz_proto = StrokePrototype(
+        bezier=hz_segs,
+        operation=np.full((2,), int(Operation.DRAW), dtype=np.uint8),
+        stroke_id=np.zeros((2,), dtype=np.int32),
+        component_id=np.zeros((2,), dtype=np.int32),
+        gesture_family=np.zeros((2,), dtype=np.int32),
+    )
+    hz_refit = refit_prototype_smooth_calligraphic(hz_proto, char="口")
+    # Corner at (0.80, 0.25) must stay preserved within 0.025 (never rounded away into a blob!)
+    pts_hz = hz_refit.bezier.reshape(-1, 2)
+    corner_err = float(np.linalg.norm(pts_hz - np.array([0.80, 0.25]), axis=-1).min())
+    assert corner_err < 0.025, f"Genuine 90° 横折 corner was lost: min dist={corner_err:.4f}"
+
+    # Coarse 4-chord diamond `0` from MathWriting -> refitted into smooth >= 6-seg oval!
+    diamond_0 = np.array(
+        [
+            [[0.50, 0.14], [0.40, 0.26], [0.30, 0.38], [0.22, 0.50]],
+            [[0.22, 0.50], [0.30, 0.62], [0.40, 0.74], [0.50, 0.86]],
+            [[0.50, 0.86], [0.60, 0.74], [0.70, 0.62], [0.78, 0.50]],
+            [[0.78, 0.50], [0.70, 0.38], [0.60, 0.26], [0.50, 0.14]],
+        ],
+        dtype=np.float32,
+    )
+    d0_proto = StrokePrototype(
+        bezier=diamond_0,
+        operation=np.full((4,), int(Operation.DRAW), dtype=np.uint8),
+        stroke_id=np.zeros((4,), dtype=np.int32),
+        component_id=np.zeros((4,), dtype=np.int32),
+        gesture_family=np.zeros((4,), dtype=np.int32),
+    )
+    d0_refit = refit_prototype_smooth_calligraphic(d0_proto, char="0")
+    assert d0_refit.bezier.shape[0] >= 6
+    assert compute_prototype_aesthetic_quality(d0_refit, v0_zero, char="0") > compute_prototype_aesthetic_quality(
+        d0_proto, v0_zero, char="0"
+    )
+
+    # 3. Canonical Chinese `k=0` gets subtle natural `扛肩` upward-right tilt on horizontals
+    mmh_dir = tmp_path / "mmh_p4"
+    mmh_dir.mkdir()
+    (mmh_dir / "graphics.txt").write_text(
+        json.dumps(
+            {
+                "character": "三",
+                "strokes": [],
+                "medians": [[[200, 720], [800, 720]], [[240, 460], [760, 460]], [[140, 180], [860, 180]]],
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bank_cjk = StrokeBank(num_variants=4)
+    bank_cjk.load_makemeahanzi(mmh_dir / "graphics.txt")
+    san_k0 = bank_cjk.get_variants("三")[0]
+    assert san_k0.cursiveness_score == 0.0
+    # Right endpoint of horizontal strokes lifted slightly upward (-Y) by natural ~3.2° 扛肩
+    for s_i in range(len(san_k0.bezier)):
+        assert float(san_k0.bezier[s_i, 3, 1]) < float(san_k0.bezier[s_i, 0, 1]) - 0.015
+
+    # 4. Aesthetic quality bonus in VariantSelector suppresses ugly/jagged variant vs smooth variant
+    # at equal cursiveness!
+    model = MotorFieldModel(MotorFieldConfig.from_preset("tiny")).eval()
+    graph = _make_repeated_char_graph("测", count=20)
+    writer = make_sample_writer_posterior(batch_size=1, seed=42)
+    graph_enc = model.graph_encoder(graph)
+    w_cond = model.writer_conditioning(writer)
+    ws_out = model.writing_state(graph_enc, w_cond)
+    glyph_ids = graph.nodes_of_type(NodeType.GLYPH).tolist()
+    idx_t = torch.tensor(glyph_ids, dtype=torch.long)
+    proto_ok = bank.get_variants("测")[0]
+    cands = [[proto_ok, proto_ok] for _ in glyph_ids]
+    # Identical cursiveness (0.2 vs 0.2), sharply contrasting aesthetic quality (0.95 vs 0.25)
+    sel_k, _ = model.variant_selector.select(
+        graph_enc.node_embeddings[:, idx_t, :],
+        ws_out.state_seq[:, idx_t, :],
+        w_cond,
+        cands,
+        generator=torch.Generator().manual_seed(42),
+        temperature=0.75,
+        neatness=0.65,
+        cursiveness_scores=[[0.20, 0.20]] * len(glyph_ids),
+        aesthetic_scores=[[0.95, 0.25]] * len(glyph_ids),
+    )
+    assert sum(1 for k in sel_k if k == 0) >= 18, f"Expected aesthetic bonus to strongly prefer smooth v0: {sel_k}"
+
+
+
 
 
 

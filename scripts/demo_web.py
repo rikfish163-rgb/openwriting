@@ -20,6 +20,7 @@ from typing import Sequence
 from openwriting.app import (
     GenerationRequest,
     OpenWritingService,
+    build_sample_reference_photo,
     serve_web_app,
 )
 from openwriting.app.engine import VALID_MODES, VALID_PENS, VALID_ROUTES, VALID_TEMPLATES
@@ -28,6 +29,11 @@ from openwriting.app.engine import VALID_MODES, VALID_PENS, VALID_ROUTES, VALID_
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="OpenWriting Studio Web UI and Headless CLI")
     parser.add_argument("--cli", action="store_true", help="Run single headless CLI generation instead of starting a web server.")
+    parser.add_argument(
+        "--assess-only",
+        action="store_true",
+        help="Assess uploaded reference photo(s) sufficiency & expected similarity, print JSON + Chinese summary, and exit.",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Web server bind host.")
     parser.add_argument("--port", type=int, default=7860, help="Web server port.")
     parser.add_argument("--backend", choices=("auto", "stdlib", "gradio"), default="auto", help="Web UI backend.")
@@ -40,7 +46,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Generation parameters (for --cli)
     parser.add_argument("--template", default="full_lab_report", help=f"One of {VALID_TEMPLATES} or a path to a PDF/PNG template.")
-    parser.add_argument("--reference", type=str, default=None, help="Optional path to casual handwriting reference photo.")
+    parser.add_argument(
+        "--reference",
+        action="append",
+        default=None,
+        help="Optional path to casual handwriting reference photo (repeatable for multi-photo upload).",
+    )
     parser.add_argument("--title", type=str, default=None, help="Optional title override.")
     parser.add_argument("--prose", type=str, default=None, help="Optional Chinese prose text (newline-separated paragraphs).")
     parser.add_argument("--formula", type=str, default=None, help="Optional display LaTeX formula override.")
@@ -75,6 +86,60 @@ def _maybe_read_text(value: str | None) -> str | None:
     return value
 
 
+def format_sufficiency_summary_zh(report: dict[str, object]) -> str:
+    """Format a concise Chinese terminal summary of an UploadSufficiencyReport dict."""
+    n_chars = int(report.get("n_valid_chars", 0))  # type: ignore[arg-type]
+    n_lines = int(report.get("n_lines", 0))  # type: ignore[arg-type]
+    prim = float(report.get("primitive_coverage_pct", 0.0))  # type: ignore[arg-type]
+    qual = float(report.get("image_quality_score", 0.0))  # type: ignore[arg-type]
+    dh = float(report.get("entropy_reduction_bits", 0.0))  # type: ignore[arg-type]
+    lo = float(report.get("expected_similarity_low_pct", 0.0))  # type: ignore[arg-type]
+    hi = float(report.get("expected_similarity_high_pct", 0.0))  # type: ignore[arg-type]
+    grade = str(report.get("confidence_grade", "D"))
+    cats = report.get("category_coverage") or {}
+    recs = report.get("recommendations_zh") or []
+
+    lines = [
+        "=== 字迹充分度与预期相似度评估摘要 ===",
+        f"识别字数：{n_chars} 字（{n_lines} 行） | 96基元覆盖率：{prim:.1f}% | 拍摄质量：{qual:.1f}/100 | 信息增益 ΔH：{dh:.2f} bits",
+        f"预期相似度：{lo:.1f}%–{hi:.1f}%（评级 {grade}）",
+    ]
+    if isinstance(cats, dict) and cats:
+        cat_str = " | ".join(f"{k} {float(v) * 100.0:.0f}%" for k, v in cats.items())
+        lines.append(f"六大运笔类别：{cat_str}")
+    if isinstance(recs, list) and recs:
+        lines.append("中文建议：")
+        for r in recs:
+            lines.append(f"  - {r}")
+    return "\n".join(lines)
+
+
+def run_assess_only(args: argparse.Namespace) -> dict[str, object]:
+    service = OpenWritingService(
+        checkpoint_dir=args.checkpoint_dir,
+        stroke_bank_path=args.stroke_bank,
+        hybrid_ckpt_path=args.hybrid_ckpt,
+        preset=args.preset,
+        device=args.device,
+    )
+    if args.reference:
+        photos: list[object] = []
+        for raw_p in args.reference:
+            rpath = Path(raw_p)
+            if not rpath.is_file():
+                raise FileNotFoundError(f"Reference image does not exist: {rpath}")
+            photos.append(rpath)
+        payload: object = photos if len(photos) > 1 else photos[0]
+    else:
+        payload = build_sample_reference_photo(seed=args.seed)
+
+    report = service.assess_reference_photos(payload, seed=args.seed)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print()
+    print(format_sufficiency_summary_zh(report))
+    return report
+
+
 def run_cli(args: argparse.Namespace) -> dict[str, object]:
     service = OpenWritingService(
         checkpoint_dir=args.checkpoint_dir,
@@ -97,11 +162,17 @@ def run_cli(args: argparse.Namespace) -> dict[str, object]:
         template_kind = "custom"
 
     ref_bytes: bytes | None = None
+    ref_images_bytes: list[bytes] | None = None
     if args.reference:
-        rpath = Path(args.reference)
-        if not rpath.is_file():
-            raise FileNotFoundError(f"Reference image does not exist: {rpath}")
-        ref_bytes = rpath.read_bytes()
+        loaded: list[bytes] = []
+        for raw_p in args.reference:
+            rpath = Path(raw_p)
+            if not rpath.is_file():
+                raise FileNotFoundError(f"Reference image does not exist: {rpath}")
+            loaded.append(rpath.read_bytes())
+        if loaded:
+            ref_bytes = loaded[0]
+            ref_images_bytes = loaded
 
     req = GenerationRequest(
         template_kind=template_kind,
@@ -113,6 +184,7 @@ def run_cli(args: argparse.Namespace) -> dict[str, object]:
         template_bytes=template_bytes,
         template_filename=template_filename,
         reference_image_bytes=ref_bytes,
+        reference_images_bytes=ref_images_bytes,
         route=args.route,
         pen_type=args.pen,
         ink_color=args.ink_color,
@@ -171,6 +243,9 @@ def run_cli(args: argparse.Namespace) -> dict[str, object]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.assess_only:
+        run_assess_only(args)
+        return 0
     if args.cli:
         run_cli(args)
         return 0

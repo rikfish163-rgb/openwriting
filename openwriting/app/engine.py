@@ -27,20 +27,27 @@ from PIL import Image, ImageDraw, ImageFont
 
 from openwriting.compiler import (
     FullPhysicsLabReportSpec,
+    PageSpec,
     PhysicsLabReportSpec,
     PlotSpec,
     TableSpec,
+    add_correction_annotation,
     compile_full_physics_lab_report,
+    compile_math,
     compile_onto_template,
     compile_physics_lab_report,
+    compute_glyph_box_mm,
     default_full_lab_plot,
     default_full_lab_table,
+    layout_text_line,
     load_cjk_font,
 )
 from openwriting.contracts import (
     HAS_TORCH,
     ConstraintFlag,
     DocumentGraph,
+    DocumentGraphBuilder,
+    EdgeType,
     MaterialPosterior,
     MotorIR,
     NodeType,
@@ -55,7 +62,13 @@ from openwriting.contracts import (
 VALID_ROUTES: tuple[str, ...] = ("motorfield", "motorhybrid", "motorflow", "motorcode")
 VALID_PENS: tuple[str, ...] = ("gel", "ballpoint", "fountain", "pencil")
 VALID_MODES: tuple[str, ...] = ("print", "photo")
-VALID_TEMPLATES: tuple[str, ...] = ("full_lab_report", "vertical_slice", "custom")
+VALID_TEMPLATES: tuple[str, ...] = (
+    "full_lab_report",
+    "vertical_slice",
+    "lined_essay",
+    "grid_notebook",
+    "custom",
+)
 
 
 def _srgb_channel_to_linear(c: float) -> float:
@@ -300,6 +313,13 @@ def render_template_background(graph: DocumentGraph, dpi: int = 150) -> Image.Im
             if role == "answer_underline":
                 ym = 0.5 * (y0 + y1)
                 draw.line([(x0, ym), (x1, ym)], fill=(182, 194, 212), width=max(1, dpi // 150))
+            elif role == "grid_line":
+                if payload.get("orientation") == "vertical":
+                    xm = 0.5 * (x0 + x1)
+                    draw.line([(xm, y0), (xm, y1)], fill=(188, 208, 194), width=max(1, dpi // 160))
+                else:
+                    ym = 0.5 * (y0 + y1)
+                    draw.line([(x0, ym), (x1, ym)], fill=(188, 208, 194), width=max(1, dpi // 160))
             elif payload.get("orientation") == "vertical":
                 xm = 0.5 * (x0 + x1)
                 draw.line([(xm, y0), (xm, y1)], fill=(84, 90, 102), width=max(1, dpi // 120))
@@ -328,7 +348,7 @@ def render_template_background(graph: DocumentGraph, dpi: int = 150) -> Image.Im
 class GenerationRequest:
     """User-editable studio generation request."""
 
-    template_kind: str = "full_lab_report"  # "full_lab_report" | "vertical_slice" | "custom"
+    template_kind: str = "full_lab_report"  # "full_lab_report" | "vertical_slice" | "lined_essay" | "grid_notebook" | "custom"
     title: str | None = None
     prose_text: str | None = None
     formulas_text: str | None = None
@@ -337,6 +357,7 @@ class GenerationRequest:
     template_bytes: bytes | None = None
     template_filename: str | None = None
     reference_image_bytes: bytes | None = None
+    reference_images_bytes: list[bytes] | None = None
     route: str = "motorfield"
     pen_type: str = "gel"
     ink_color: str = "#141928"
@@ -453,6 +474,20 @@ class CheckpointRegistry:
             self.checkpoint_dir / "motorfield" / "stroke_bank_cache.npz",
             self.checkpoint_dir / "processed" / "stroke_bank_real.npz",
             self.checkpoint_dir.parent / "processed" / "stroke_bank_real.npz",
+        ]
+        for path in candidates:
+            if path.is_file():
+                return path
+        return None
+
+    def find_sufficiency_calibration(self) -> Path | None:
+        if self.checkpoint_dir is None or not self.checkpoint_dir.exists():
+            return None
+        candidates = [
+            self.checkpoint_dir / "enrollment" / "sufficiency_calibration.json",
+            self.checkpoint_dir / "sufficiency_calibration.json",
+            self.checkpoint_dir / "processed" / "sufficiency_calibration.json",
+            self.checkpoint_dir.parent / "processed" / "sufficiency_calibration.json",
         ]
         for path in candidates:
             if path.is_file():
@@ -819,6 +854,12 @@ class OpenWritingService:
                 seed=req.seed,
             )
 
+        if req.template_kind == "lined_essay":
+            return _compile_lined_essay_graph(req, include_corr=include_corr, corr_count=corr_count)
+
+        if req.template_kind == "grid_notebook":
+            return _compile_grid_notebook_graph(req, include_corr=include_corr, corr_count=corr_count)
+
         if req.template_kind == "vertical_slice":
             vspec = PhysicsLabReportSpec(
                 title=req.title or "实验名称：匀加速直线运动",
@@ -885,11 +926,39 @@ class OpenWritingService:
             )
         return base_mat
 
-    def _load_reference_image(self, req: GenerationRequest) -> np.ndarray:
+    def _load_reference_images(self, req: GenerationRequest) -> tuple[list[np.ndarray], bool]:
+        if req.reference_images_bytes:
+            non_empty = [b for b in req.reference_images_bytes if b]
+            if non_empty:
+                return _coerce_reference_images(non_empty), True
         if req.reference_image_bytes:
-            with Image.open(io.BytesIO(req.reference_image_bytes)) as img:
-                return np.asarray(img.convert("RGB"), dtype=np.uint8)
-        return build_sample_reference_photo(seed=req.seed)
+            return _coerce_reference_images(req.reference_image_bytes), True
+        return [build_sample_reference_photo(seed=req.seed)], False
+
+    def _load_reference_image(self, req: GenerationRequest) -> np.ndarray:
+        imgs, _ = self._load_reference_images(req)
+        return imgs[0]
+
+    def assess_reference_photos(
+        self,
+        reference_photos: Any,
+        *,
+        calibration_path: str | Path | None = None,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        """Evaluate upload sufficiency & expected personal similarity for one or more photos.
+
+        Accepts a single photo (file path, raw bytes, PIL.Image, or RGB ndarray) or a
+        sequence of photos, returning ``UploadSufficiencyReport.to_dict()``.
+        """
+        imgs = _coerce_reference_images(reference_photos)
+        if not HAS_TORCH:
+            return _fallback_sufficiency_dict(num_photos=len(imgs))
+        pipe = self._get_enrollment()
+        calib = calibration_path or self.registry.find_sufficiency_calibration()
+        payload = imgs if len(imgs) > 1 else imgs[0]
+        report = pipe.assess_sufficiency(payload, calibration_path=calib, seed=seed)
+        return report.to_dict()
 
     def _generate_motor_ir(
         self,
@@ -941,17 +1010,31 @@ class OpenWritingService:
             graph = self.compile_request_graph(req, template_disk_path=template_disk_path)
             timings["compile_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
-            # 2. Enroll casual handwriting photo (+ optional 15s latent TTA)
+            # 2. Enroll casual handwriting photo(s) (+ quantify upload sufficiency & optional 15s latent TTA)
             t0 = time.perf_counter()
-            ref_img = self._load_reference_image(req)
+            ref_imgs, user_uploaded_ref = self._load_reference_images(req)
             adapted = False
             enrolled_mat: MaterialPosterior | None = None
+            upload_sufficiency: dict[str, Any] | None = None
             if HAS_TORCH:
+                from openwriting.enrollment import merge_reference_batches
+
                 pipe = self._get_enrollment()
-                writer, enrolled_mat = pipe.encode(ref_img, seed=req.seed)
+                if len(ref_imgs) > 1:
+                    ref_batch = merge_reference_batches([pipe.preprocess(im) for im in ref_imgs])
+                else:
+                    ref_batch = pipe.preprocess(ref_imgs[0])
+                writer, enrolled_mat = pipe.encode(ref_batch, seed=req.seed)
+                calib_path = self.registry.find_sufficiency_calibration()
+                upload_sufficiency = pipe.assess_sufficiency(
+                    ref_batch,
+                    posterior=writer,
+                    calibration_path=calib_path,
+                    seed=req.seed,
+                ).to_dict()
                 if req.enable_adapt:
                     writer = pipe.adapt(
-                        ref_img,
+                        ref_batch,
                         writer,
                         budget_seconds=float(req.adapt_budget_seconds),
                         seed=req.seed,
@@ -959,6 +1042,8 @@ class OpenWritingService:
                     adapted = True
             else:
                 writer = make_sample_writer_posterior(batch_size=1, as_torch=False, seed=req.seed)
+                if user_uploaded_ref:
+                    upload_sufficiency = _fallback_sufficiency_dict(num_photos=len(ref_imgs))
             timings["enroll_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
             material = self._build_material(req, enrolled_mat)
@@ -1024,6 +1109,9 @@ class OpenWritingService:
             "seed": int(req.seed),
             "casualness": float(req.casualness),
             "adapted": adapted,
+            "reference_source": "user_upload" if user_uploaded_ref else "builtin_sample",
+            "reference_photo_count": len(ref_imgs),
+            "upload_sufficiency": upload_sufficiency,
             "num_nodes": graph.num_nodes,
             "num_edges": graph.num_edges,
             "num_segments": motor_ir.num_segments,
@@ -1091,3 +1179,348 @@ def _fallback_cpu_render(
 
 # Public alias matching architecture naming
 OpenWritingEngine = OpenWritingService
+
+
+def _coerce_reference_images(reference_photos: Any) -> list[np.ndarray]:
+    """Decode single or multiple photo inputs (bytes, path, PIL.Image, ndarray) into RGB uint8 arrays."""
+    if isinstance(reference_photos, (list, tuple)):
+        items = list(reference_photos)
+    else:
+        items = [reference_photos]
+    if not items:
+        raise ValueError("At least one reference photo must be provided.")
+
+    images: list[np.ndarray] = []
+    for item in items:
+        if isinstance(item, np.ndarray):
+            arr = item
+            if arr.ndim == 2:
+                arr = np.stack([arr, arr, arr], axis=-1)
+            elif arr.ndim == 3 and arr.shape[-1] == 4:
+                arr = arr[:, :, :3]
+            if arr.dtype != np.uint8:
+                scale = 255.0 if float(arr.max()) <= 1.0 else 1.0
+                arr = np.clip(arr * scale, 0.0, 255.0).astype(np.uint8)
+            images.append(np.ascontiguousarray(arr))
+        elif isinstance(item, Image.Image):
+            images.append(np.asarray(item.convert("RGB"), dtype=np.uint8))
+        elif isinstance(item, (bytes, bytearray, memoryview)):
+            with Image.open(io.BytesIO(bytes(item))) as img:
+                images.append(np.asarray(img.convert("RGB"), dtype=np.uint8))
+        elif isinstance(item, (str, Path)):
+            p = Path(item)
+            if not p.is_file():
+                raise FileNotFoundError(f"Reference photo does not exist: {p}")
+            with Image.open(p) as img:
+                images.append(np.asarray(img.convert("RGB"), dtype=np.uint8))
+        else:
+            raise TypeError(f"Unsupported reference photo type: {type(item).__name__}")
+    return images
+
+
+def _fallback_sufficiency_dict(*, num_photos: int = 1) -> dict[str, Any]:
+    """Minimal UploadSufficiencyReport-shaped fallback when PyTorch is unavailable."""
+    cats = {
+        "横竖基础": 0.0,
+        "撇捺舒展": 0.0,
+        "折钩转角": 0.0,
+        "复杂左右偏旁": 0.0,
+        "上下包围结构": 0.0,
+        "数字标点与连笔": 0.0,
+    }
+    return {
+        "n_valid_chars": 0,
+        "n_lines": 0,
+        "primitive_coverage_pct": 0.0,
+        "category_coverage": cats,
+        "image_quality_score": 0.0,
+        "entropy_reduction_bits": 0.0,
+        "expected_similarity_low_pct": 32.0,
+        "expected_similarity_high_pct": 40.0,
+        "confidence_grade": "D",
+        "missing_categories": list(cats.keys()),
+        "recommendations_zh": [
+            f"当前环境未安装 PyTorch，无法对已上传的 {num_photos} 张照片执行完整字迹充分度评估。"
+        ],
+        "bayesian_primitive_coverage_pct": 0.0,
+        "geometric_primitive_coverage_pct": 0.0,
+        "recommended_additional_chars": 30,
+        "calibration_source": "torch_unavailable_fallback",
+        "quality_breakdown": {"contrast": 0.0, "sharpness": 0.0, "snr": 0.0},
+    }
+
+
+def _compile_lined_essay_graph(
+    req: GenerationRequest,
+    *,
+    include_corr: bool = False,
+    corr_count: int = 0,
+) -> DocumentGraph:
+    """Built-in A4 ruled notebook / composition paper preset (`横线作文纸`)."""
+    spec = PageSpec(
+        width_mm=210.0,
+        height_mm=297.0,
+        margin_left_mm=18.0,
+        margin_right_mm=18.0,
+        margin_top_mm=16.0,
+        margin_bottom_mm=16.0,
+        line_height_mm=10.5,
+        paragraph_gap_mm=2.0,
+    )
+    builder = DocumentGraphBuilder(
+        metadata={
+            "page_width_mm": spec.width_mm,
+            "page_height_mm": spec.height_mm,
+            "template_kind": "lined_essay",
+            "seed": int(req.seed),
+        }
+    )
+    page_id = builder.add_node(
+        NodeType.PAGE,
+        [0.0, 0.0, spec.width_mm, spec.height_mm],
+        content="lined_essay",
+        constraints=ConstraintFlag.NONE,
+        payload={"role": "page", "template_kind": "lined_essay"},
+    )
+    x0 = spec.margin_left_mm
+    x1 = spec.width_mm - spec.margin_right_mm
+    title = (req.title or "手写笔记与随笔").strip()
+    builder.add_node(
+        NodeType.REGION,
+        [x0, 16.0, x1, 24.5],
+        parent_id=page_id,
+        content=title,
+        constraints=ConstraintFlag.TEMPLATE_LOCKED,
+        payload={"role": "title"},
+    )
+
+    # Emit full-page horizontal ruled lines (TEMPLATE_LOCKED answer_underline)
+    first_line_top = 31.0
+    line_step = spec.line_height_mm
+    num_rules = int((spec.height_mm - spec.margin_bottom_mm - first_line_top) // line_step)
+    for r_idx in range(num_rules):
+        rule_y = first_line_top + r_idx * line_step + spec.glyph_height_mm + 1.2
+        builder.add_node(
+            NodeType.RULE,
+            [x0, rule_y - 0.25, x1, rule_y + 0.25],
+            parent_id=page_id,
+            content="",
+            constraints=ConstraintFlag.TEMPLATE_LOCKED,
+            payload={"role": "answer_underline", "orientation": "horizontal", "line_index": r_idx},
+        )
+
+    prose_raw = (
+        req.prose_text.strip()
+        if req.prose_text and req.prose_text.strip()
+        else "实验与日常记录：采用物理约束笔迹合成技术，在标准横线笔记本页面上保持自然连贯的书写节奏、真实个人字形特征与清晰版面秩序。\n字迹风格会随参考样本中横竖、撇捺、折钩、偏旁及标点覆盖率同步提升，支持打印导出与实拍效果预览。"
+    )
+    paragraphs = [p.strip() for p in prose_raw.splitlines() if p.strip()]
+    body_reg = builder.add_node(
+        NodeType.REGION,
+        [x0, first_line_top, x1, spec.height_mm - spec.margin_bottom_mm],
+        parent_id=page_id,
+        content="essay_body",
+        constraints=ConstraintFlag.NONE,
+        payload={"role": "prose_region"},
+    )
+
+    y_cur = first_line_top
+    all_glyph_ids: list[int] = []
+    for para in paragraphs:
+        if y_cur + spec.glyph_height_mm > spec.height_mm - spec.margin_bottom_mm - 6.0:
+            break
+        lines = layout_text_line(
+            builder,
+            body_reg,
+            para,
+            x0 + 1.0,
+            y_cur,
+            spec.content_width_mm - 2.0,
+            spec=spec,
+            handwritten=True,
+            role="prose",
+        )
+        for ln in lines:
+            all_glyph_ids.extend(ln.glyph_node_ids)
+        y_cur += max(1, len(lines)) * line_step
+
+    if req.formulas_text and req.formulas_text.strip():
+        flines = [ln.strip() for ln in req.formulas_text.strip().splitlines() if ln.strip()]
+        if flines and y_cur + 20.0 < spec.height_mm - spec.margin_bottom_mm:
+            compile_math(
+                builder,
+                body_reg,
+                flines[0],
+                x0 + 10.0,
+                y_cur + 3.0,
+                spec=spec,
+                scale=1.05,
+                role="display_math",
+            )
+
+    if include_corr and all_glyph_ids:
+        step = max(1, len(all_glyph_ids) // max(1, corr_count + 1))
+        for idx in range(min(corr_count, len(all_glyph_ids))):
+            target = all_glyph_ids[min(len(all_glyph_ids) - 1, (idx + 1) * step)]
+            add_correction_annotation(builder, target, spec=spec)
+
+    return builder.build()
+
+
+def _compile_grid_notebook_graph(
+    req: GenerationRequest,
+    *,
+    include_corr: bool = False,
+    corr_count: int = 0,
+) -> DocumentGraph:
+    """Built-in A4 Chinese squared manuscript paper preset (`方格稿纸 / 作文纸`)."""
+    page_w, page_h = 210.0, 297.0
+    cols = 16
+    rows = 19
+    cell_mm = 10.5
+    row_gap_mm = 1.8
+    grid_w = cols * cell_mm
+    x0 = round(0.5 * (page_w - grid_w), 2)
+    x1 = x0 + grid_w
+    y_top = 31.0
+    spec = PageSpec(width_mm=page_w, height_mm=page_h)
+
+    builder = DocumentGraphBuilder(
+        metadata={
+            "page_width_mm": page_w,
+            "page_height_mm": page_h,
+            "template_kind": "grid_notebook",
+            "grid_cols": cols,
+            "grid_rows": rows,
+            "cell_mm": cell_mm,
+            "seed": int(req.seed),
+        }
+    )
+    page_id = builder.add_node(
+        NodeType.PAGE,
+        [0.0, 0.0, page_w, page_h],
+        content="grid_notebook",
+        constraints=ConstraintFlag.NONE,
+        payload={"role": "page", "template_kind": "grid_notebook"},
+    )
+    title = (req.title or "方格作文稿纸").strip()
+    builder.add_node(
+        NodeType.REGION,
+        [x0, 15.5, x1, 24.5],
+        parent_id=page_id,
+        content=title,
+        constraints=ConstraintFlag.TEMPLATE_LOCKED,
+        payload={"role": "title"},
+    )
+
+    # Emit locked Chinese manuscript paper rows (top/bottom horizontal rules + cell vertical dividers)
+    for r in range(rows):
+        ry0 = y_top + r * (cell_mm + row_gap_mm)
+        ry1 = ry0 + cell_mm
+        builder.add_node(
+            NodeType.RULE,
+            [x0, ry0 - 0.15, x1, ry0 + 0.15],
+            parent_id=page_id,
+            content="",
+            constraints=ConstraintFlag.TEMPLATE_LOCKED,
+            payload={"role": "grid_line", "orientation": "horizontal", "row": r},
+        )
+        builder.add_node(
+            NodeType.RULE,
+            [x0, ry1 - 0.15, x1, ry1 + 0.15],
+            parent_id=page_id,
+            content="",
+            constraints=ConstraintFlag.TEMPLATE_LOCKED,
+            payload={"role": "grid_line", "orientation": "horizontal", "row": r},
+        )
+        for c in range(cols + 1):
+            cx = x0 + c * cell_mm
+            builder.add_node(
+                NodeType.RULE,
+                [cx - 0.15, ry0, cx + 0.15, ry1],
+                parent_id=page_id,
+                content="",
+                constraints=ConstraintFlag.TEMPLATE_LOCKED,
+                payload={"role": "grid_line", "orientation": "vertical", "row": r, "col": c},
+            )
+
+    prose_raw = (
+        req.prose_text.strip()
+        if req.prose_text and req.prose_text.strip()
+        else "日照香炉生紫烟，遥看瀑布挂前川。飞流直下三千尺，疑是银河落九天。\n床前明月光，疑是地上霜。举头望明月，低头思故乡。"
+    )
+    paragraphs = [p.strip() for p in prose_raw.splitlines() if p.strip()]
+    grid_region = builder.add_node(
+        NodeType.REGION,
+        [x0, y_top, x1, y_top + rows * (cell_mm + row_gap_mm)],
+        parent_id=page_id,
+        content="grid_body",
+        constraints=ConstraintFlag.NONE,
+        payload={"role": "grid_region"},
+    )
+
+    cur_row = 0
+    all_glyph_ids: list[int] = []
+    for para in paragraphs:
+        chars = [ch for ch in para if not ch.isspace()]
+        if not chars:
+            continue
+        # Classic 2-grid Chinese paragraph indent when paragraph fits cleanly
+        col = 2 if len(chars) > 6 else 0
+        row_glyphs: list[tuple[int, str]] = []
+        idx = 0
+        while idx < len(chars) and cur_row < rows:
+            ry0 = y_top + cur_row * (cell_mm + row_gap_mm)
+            ry1 = ry0 + cell_mm
+            line_id = builder.add_node(
+                NodeType.LINE,
+                [x0, ry0, x1, ry1],
+                parent_id=grid_region,
+                content="",
+                constraints=ConstraintFlag.NONE,
+                payload={"role": "grid_line_text", "row": cur_row},
+            )
+            prev_gid: int | None = None
+            while col < cols and idx < len(chars):
+                ch = chars[idx]
+                cx0 = x0 + col * cell_mm
+                gy0 = ry0 + 1.85
+                gy1 = ry1 - 1.85
+                baseline_y = ry1 - 1.95
+                gx0, gy0_b, gx1, gy1_b = compute_glyph_box_mm(
+                    ch,
+                    cx0 + 1.7,
+                    cell_mm - 3.4,
+                    gy0,
+                    gy1,
+                    baseline_y,
+                )
+                gid = builder.add_node(
+                    NodeType.GLYPH,
+                    [gx0, gy0_b, gx1, gy1_b],
+                    parent_id=line_id,
+                    content=ch,
+                    constraints=(
+                        ConstraintFlag.MANDATORY
+                        | ConstraintFlag.HANDWRITTEN
+                        | ConstraintFlag.LOCK_BOX
+                    ),
+                    payload={"role": "grid_glyph", "row": cur_row, "col": col},
+                )
+                if prev_gid is not None:
+                    builder.add_edge(prev_gid, gid, EdgeType.NEXT)
+                prev_gid = gid
+                all_glyph_ids.append(gid)
+                row_glyphs.append((gid, ch))
+                col += 1
+                idx += 1
+            cur_row += 1
+            col = 0
+
+    if include_corr and all_glyph_ids:
+        step = max(1, len(all_glyph_ids) // max(1, corr_count + 1))
+        for i in range(min(corr_count, len(all_glyph_ids))):
+            target = all_glyph_ids[min(len(all_glyph_ids) - 1, (i + 1) * step)]
+            add_correction_annotation(builder, target, spec=spec)
+
+    return builder.build()

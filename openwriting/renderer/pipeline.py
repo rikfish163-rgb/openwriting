@@ -20,6 +20,7 @@ from torch import Tensor
 
 from openwriting.renderer.camera import CameraConfig, apply_camera_pipeline, linear_to_srgb
 from openwriting.renderer.compositor import CompositedPage, composite_page_tiled
+from openwriting.renderer.ink_refiner import refine_r1_tile
 from openwriting.renderer.pdf_export import export_print_pdf
 from openwriting.renderer.r1_deposition import render_r1_tile
 from openwriting.renderer.r2_kubelka_munk import apply_r2_tile
@@ -105,6 +106,7 @@ def render(
     samples_per_segment: int | None = None,
     use_kubelka_munk: bool | None = None,
     camera_config: CameraConfig | None = None,
+    refiner: Any = None,
     return_intermediates: bool = False,
     pdf_compression: str = "flate",
     dtype: torch.dtype = torch.float32,
@@ -155,6 +157,7 @@ def render(
             enable_relief=False,
             relief_strength=0.0,
             specular_strength=0.0,
+            refiner=refiner,
             return_intermediates=return_intermediates,
             dtype=dtype,
             device=device,
@@ -198,6 +201,7 @@ def render(
             specular_strength=1.0,
             light_dir=(lx, ly, 0.72),
             view_dir=(0.04, 0.10, 0.99),
+            refiner=refiner,
             return_intermediates=return_intermediates,
             dtype=dtype,
             device=device,
@@ -221,6 +225,7 @@ def render(
         "tiles_skipped": comp.tiles_skipped,
         "total_optical_density": total_od,
         "ink_coverage_ratio": ink_cov_ratio,
+        "used_refiner": refiner is not None,
     }
 
     result = RenderResult(
@@ -255,6 +260,7 @@ def render_counterfactual(
     page_size_mm: tuple[float, float] | None = None,
     tile_size_px: int = 128,
     use_kubelka_munk: bool = True,
+    refiner: Any = None,
     return_intermediates: bool = False,
 ) -> list[RenderResult]:
     """Counterfactual re-rendering helper for E05 writer/material disentanglement.
@@ -300,6 +306,7 @@ def render_counterfactual(
                 page_size_mm=page_size_mm,
                 tile_size_px=tile_size_px,
                 use_kubelka_munk=use_kubelka_munk,
+                refiner=refiner,
                 return_intermediates=return_intermediates,
             )
         )
@@ -318,6 +325,7 @@ def render_counterfactual_tiles(
     use_r2: bool = True,
     apply_camera: bool = True,
     apply_jpeg: bool = False,
+    refiner: Any = None,
     samples_per_segment: int | None = 20,
     dtype: torch.dtype = torch.float32,
     device: torch.device | str | None = None,
@@ -371,7 +379,10 @@ def render_counterfactual_tiles(
             pixel_size_mm=px_mm,
             paper_rgb_linear=bg_t,
             seed=sd,
+            return_kinematic_maps=(refiner is not None),
         )
+        if refiner is not None:
+            r1 = refine_r1_tile(refiner, r1, mat, bg_t)
         if use_r2:
             r2 = apply_r2_tile(
                 r1,

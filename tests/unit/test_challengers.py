@@ -619,6 +619,10 @@ def test_colab_training_scripts_smoke_mode() -> None:
     assert mf_default_cfg.cycle_style_weight == 0.50
     assert mf_default_cfg.human_loss_weight == 0.80
     assert mf_default_cfg.human_critic_warmup_steps == 150
+    assert mf_default_cfg.jerk_weight == 0.15
+    assert mf_default_cfg.tier_s_weight == 3.0
+    assert mf_default_cfg.tier_a_weight == 1.0
+    assert mf_default_cfg.tier_b_weight == 0.15
     mf_cfg = mf_mod.parse_args(["--smoke"])
     mf_sum = mf_mod.run_motorflow_colab(mf_cfg)
     assert mf_sum["route"] == "motorflow"
@@ -626,6 +630,8 @@ def test_colab_training_scripts_smoke_mode() -> None:
     assert mf_sum["init_from_status"].startswith("loaded:")
     assert mf_sum["enrollment_status"].startswith("loaded_frozen:")
     assert mf_sum["enrollment_frozen_verified"] is True
+    assert mf_sum["aesthetic_tiers"]["enabled"] is True
+    assert mf_sum["aesthetic_tiers"]["matched_examples"] == 4
     assert "vae" in mf_sum["stages"] and "flow" in mf_sum["stages"]
     assert "final_loss_content_reg" in mf_sum["stages"]["vae"]
     assert "final_loss_style_reg" in mf_sum["stages"]["vae"]
@@ -634,6 +640,7 @@ def test_colab_training_scripts_smoke_mode() -> None:
     assert mf_sum["stages"]["flow"]["val_full_report_passed"] == 1.0
     assert mf_sum["stages"]["flow"]["val_max_anchor_err_ticks"] <= 0.05
     assert mf_sum["stages"]["flow"]["final_loss_cycle_style"] > 0.0
+    assert mf_sum["stages"]["flow"]["final_loss_jerk"] > 0.0
     if mf_sum.get("human_critic_status", "").startswith("loaded:"):
         assert mf_sum["stages"]["flow"]["final_loss_human"] > 0.0
     assert mf_sum["peak_vram_mb"] <= mf_sum["vram_limit_gb"] * 1024.0
@@ -762,7 +769,7 @@ def test_u3_motorcode_kv_cache_equivalence_and_speedup() -> None:
                     f"max_diff={(vc - vu).abs().max().item()}"
                 )
 
-    # 2. Speedup check on a realistic multi-glyph rollout (min_glyphs=32, ~150+ steps)
+    # 2. Speedup check on a realistic multi-glyph rollout (min_glyphs=48, ~220+ steps)
     graph_enc = model.graph_encoder(graph)
     writer_vec = model._encode_writer_vec(writer)[:1]
     _ = model.program_lm.decode_free_running(
@@ -772,34 +779,29 @@ def test_u3_motorcode_kv_cache_equivalence_and_speedup() -> None:
         graph_enc.node_embeddings, writer_vec, min_glyphs=4, max_glyphs=8, max_steps=32, seed=1, use_cache=False
     )
 
-    t0 = time.perf_counter()
-    res_c = model.program_lm.decode_free_running(
-        graph_enc.node_embeddings,
-        writer_vec,
-        min_glyphs=32,
-        max_glyphs=40,
-        max_steps=192,
-        temperature=0.85,
-        seed=9,
-        use_cache=True,
-    )
-    t_cached = time.perf_counter() - t0
+    def _best_time(use_cache: bool) -> Tuple[float, Dict[str, Any]]:
+        best = float("inf")
+        last_res: Dict[str, Any] = {}
+        for _ in range(2):
+            t_s = time.perf_counter()
+            last_res = model.program_lm.decode_free_running(
+                graph_enc.node_embeddings,
+                writer_vec,
+                min_glyphs=48,
+                max_glyphs=56,
+                max_steps=256,
+                temperature=0.85,
+                seed=9,
+                use_cache=use_cache,
+            )
+            best = min(best, time.perf_counter() - t_s)
+        return best, last_res
 
-    t1 = time.perf_counter()
-    res_u = model.program_lm.decode_free_running(
-        graph_enc.node_embeddings,
-        writer_vec,
-        min_glyphs=32,
-        max_glyphs=40,
-        max_steps=192,
-        temperature=0.85,
-        seed=9,
-        use_cache=False,
-    )
-    t_uncached = time.perf_counter() - t1
+    t_cached, res_c = _best_time(True)
+    t_uncached, res_u = _best_time(False)
 
     assert res_c["ops"] == res_u["ops"]
-    assert len(res_c["ops"]) >= 120
+    assert len(res_c["ops"]) >= 160
     assert t_cached < t_uncached, (
         f"Expected KV-cache to beat uncached decoding: cached={t_cached*1000:.1f}ms vs "
         f"uncached={t_uncached*1000:.1f}ms"
@@ -1064,3 +1066,153 @@ def test_phase3_motorflow_biometric_bridge_casualness_and_cycle_style_grads() ->
         assert torch.equal(p_before, p_after), "Frozen EnrollmentPipeline weights mutated!"
     if critic is not None:
         assert all(p.grad is None for p in critic.parameters())
+
+
+# ---------------------------------------------------------------------------
+# 8. Phase 4: Aesthetic-Tiered SFT, Corner-Preserving Jerk Reg, & Flow-GRPO
+# ---------------------------------------------------------------------------
+
+
+def test_phase4_aesthetic_tier_sampler_jerk_reg_and_flow_grpo(tmp_path: Path) -> None:
+    """Phase 4: Tier-S/A/B sampling weights, corner-preserving jerk loss & grads, and Flow-GRPO/DPO."""
+    import importlib.util
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    from openwriting.contracts.motor_ir import Operation
+    from openwriting.models.motorflow import AestheticTierSampler, compute_stroke_jerk_loss
+
+    # 1. AestheticTierSampler exact 3.0x / 1.0x / 0.15x probability ratios on curate_aesthetic_tier.py schema
+    examples = [
+        SimpleNamespace(sample_id="s0", writer_id="w_s"),
+        SimpleNamespace(sample_id="s1", writer_id="w_a"),
+        SimpleNamespace(sample_id="s2", writer_id="w_b"),
+    ]
+    manifest_p = tmp_path / "aesthetic_tiers_manifest.json"
+    manifest_p.write_text(
+        json.dumps(
+            {
+                "schema_version": "openwriting.aesthetic_tiers.v1",
+                "writer_tiers": {"w_s": "Tier-S", "w_a": "Tier-A", "w_b": "Tier-B"},
+                "writer_weights": {"w_s": 3.0, "w_a": 1.0, "w_b": 0.15},
+            }
+        ),
+        encoding="utf-8",
+    )
+    sampler = AestheticTierSampler(examples, manifest_p)
+    stats = sampler.summary()
+    assert stats["enabled"] is True
+    assert stats["matched_examples"] == 3
+    assert stats["tier_counts"]["Tier-S"] == 1
+    assert stats["tier_counts"]["Tier-A"] == 1
+    assert stats["tier_counts"]["Tier-B"] == 1
+    assert np.isclose(sampler.probs[0] / sampler.probs[1], 3.0, rtol=1e-5)
+    assert np.isclose(sampler.probs[0] / sampler.probs[2], 20.0, rtol=1e-5)
+
+    # Empirical draw proportions match tier weights
+    rng = np.random.default_rng(7)
+    draws = [sampler.sample_index(rng) for _ in range(3000)]
+    c_s, c_a, c_b = draws.count(0), draws.count(1), draws.count(2)
+    assert c_s > 2.4 * c_a and c_a > 3.5 * c_b
+
+    # 2. Corner-preserving stroke jerk loss: smooth arc << jagged tremor; 90-deg corner unpenalized
+    op_draw = torch.tensor([int(Operation.DRAW)], dtype=torch.long)
+    sid_0 = torch.tensor([0], dtype=torch.long)
+    # Clean smooth quadratic-equivalent cubic arc (d3 == 0 identically!)
+    p0 = torch.tensor([0.0, 0.0])
+    q1 = torch.tensor([5.0, -2.0])
+    p3 = torch.tensor([10.0, 0.0])
+    c1 = p0 + (2.0 / 3.0) * (q1 - p0)
+    c2 = p3 + (2.0 / 3.0) * (q1 - p3)
+    smooth_arc = torch.stack([p0, c1, c2, p3], dim=0).unsqueeze(0)
+    jagged_seg = torch.tensor(
+        [[[0.0, 0.0], [2.0, 4.5], [8.0, -4.5], [10.0, 0.0]]], dtype=torch.float32
+    )
+    l_smooth = compute_stroke_jerk_loss(smooth_arc, sid_0, op_draw)
+    l_jagged = compute_stroke_jerk_loss(jagged_seg, sid_0, op_draw)
+    assert float(l_smooth.item()) < 0.02, f"Smooth arc jerk too large: {l_smooth.item()}"
+    assert float(l_jagged.item()) > 0.30, f"Jagged segment jerk too small: {l_jagged.item()}"
+
+    # Two-segment 90-deg sharp corner (横折) vs shallow 25-deg unintended wobble
+    op_two = torch.tensor([int(Operation.DRAW), int(Operation.DRAW)], dtype=torch.long)
+    sid_two = torch.tensor([0, 0], dtype=torch.long)
+    corner_90 = torch.tensor(
+        [
+            [[0.0, 0.0], [3.33, 0.0], [6.67, 0.0], [10.0, 0.0]],
+            [[10.0, 0.0], [10.0, 3.33], [10.0, 6.67], [10.0, 10.0]],
+        ],
+        dtype=torch.float32,
+    )
+    wobble_25 = torch.tensor(
+        [
+            [[0.0, 0.0], [3.33, 0.0], [6.67, 0.0], [10.0, 0.0]],
+            [[10.0, 0.0], [13.02, 1.41], [16.04, 2.82], [19.06, 4.23]],
+        ],
+        dtype=torch.float32,
+    )
+    l_corner = compute_stroke_jerk_loss(corner_90, sid_two, op_two)
+    l_wobble = compute_stroke_jerk_loss(wobble_25, sid_two, op_two)
+    assert float(l_corner.item()) < 1e-4, f"Sharp 90-deg corner must stay unpenalized: {l_corner.item()}"
+    assert float(l_wobble.item()) > 0.02, f"Shallow 25-deg wobble should be penalized: {l_wobble.item()}"
+
+    # 3. Live jerk gradients into FlowDiT via MotorFlowModel.rollout_differentiable
+    torch.manual_seed(42)
+    s_graph, s_ir, s_writer = _make_fixed_batch_fn()
+    mf = MotorFlowModel.from_preset("tiny")
+    with torch.no_grad():
+        torch.nn.init.normal_(mf.flow_dit.x_out.weight, mean=0.0, std=0.05)
+    mf.train()
+    mf.motor_vae.eval()
+    for p in mf.motor_vae.parameters():
+        p.requires_grad_(False)
+    mf.zero_grad(set_to_none=True)
+    ro = mf.rollout_differentiable(s_graph, s_ir, s_writer, ode_steps=2, seed=42)
+    l_j = compute_stroke_jerk_loss(ro["bezier_mm"], ro["stroke_id"], ro["operation"], ro["node_id"])
+    assert torch.isfinite(l_j) and float(l_j.item()) > 0.0
+    l_j.backward()
+    assert any(
+        p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum().item() > 0
+        for p in mf.flow_dit.parameters()
+    ), "Jerk smoothness loss must backpropagate non-zero gradients into FlowDiT!"
+
+    # 4. Single-A100 Online Flow-GRPO & Flow-DPO trainer --smoke (Route A MotorFlow)
+    repo_root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "train_flow_grpo_colab_test", repo_root / "scripts" / "train_flow_grpo_colab.py"
+    )
+    assert spec is not None and spec.loader is not None
+    grpo_mod = importlib.util.module_from_spec(spec)
+    sys.modules["train_flow_grpo_colab_test"] = grpo_mod
+    spec.loader.exec_module(grpo_mod)
+
+    default_cfg = grpo_mod.parse_args([])
+    assert default_cfg.w_human == 0.65
+    assert default_cfg.w_style == 0.35
+    assert default_cfg.kl_beta == 0.04
+
+    res_grpo = grpo_mod.run_flow_grpo_colab(grpo_mod.parse_args(["--smoke", "--route", "motorflow"]))
+    assert res_grpo["route"] == "motorflow"
+    assert res_grpo["mode"] == "grpo"
+    assert res_grpo["w_human"] == 0.65 and res_grpo["w_style"] == 0.35
+    assert res_grpo["sft_status"].startswith("loaded:")
+    assert res_grpo["enrollment_status"].startswith("loaded_frozen:")
+    assert res_grpo["preference_rm_status"].startswith("loaded_frozen:")
+    assert res_grpo["final_9of9_pass_rate"] == 1.0
+    assert res_grpo["validation"]["val_9of9_pass_rate"] == 1.0
+    assert res_grpo["validation"]["val_full_report_passed"] == 1.0
+    assert res_grpo["validation"]["val_max_anchor_err_ticks"] <= 0.05
+    assert 0.0 <= res_grpo["final_kl_to_sft"] <= 2.5
+    assert res_grpo["best_online_reward"] >= res_grpo["initial_online_reward"] - 1e-6
+    assert res_grpo["ref_frozen_verified"] is True
+    assert res_grpo["enrollment_frozen_verified"] is True
+    assert res_grpo["ckpt_reload_verified"] is True
+
+    res_dpo = grpo_mod.run_flow_grpo_colab(
+        grpo_mod.parse_args(["--smoke", "--route", "motorflow", "--mode", "dpo"])
+    )
+    assert res_dpo["mode"] == "dpo"
+    assert res_dpo["final_9of9_pass_rate"] == 1.0
+    assert res_dpo["validation"]["val_full_report_passed"] == 1.0
+    assert res_dpo["ref_frozen_verified"] is True
+    assert res_dpo["enrollment_frozen_verified"] is True

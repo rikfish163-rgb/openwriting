@@ -52,6 +52,7 @@ class StrokePrototype:
     is_mm_space: bool = False
     anchor_indices: List[Tuple[int, int, Tuple[float, float]]] = field(default_factory=list)
     cursiveness_score: float = 0.0
+    aesthetic_quality: float = 1.0
 
 
 def _line_to_bezier(p0: Tuple[float, float], p1: Tuple[float, float]) -> np.ndarray:
@@ -71,11 +72,91 @@ def _quad_to_cubic(
     return np.stack([a, c1, c2, c], axis=0)
 
 
-def _polyline_to_beziers(pts: Sequence[Tuple[float, float]]) -> List[np.ndarray]:
-    """Convert a 2D polyline into smooth, corner-preserving cubic Bézier segments.
+def _centripetal_catmull_rom_beziers(
+    pts: np.ndarray,
+    *,
+    closed: bool = False,
+    tighten_endpoints: bool = False,
+) -> List[np.ndarray]:
+    """Fit smooth cusp-free centripetal Catmull-Rom (alpha=0.5) cubic Bézier segments through `pts`.
 
-    Splits at sharp interior corners (turn angle > ~56 deg, e.g. 横折, 2, 4, 7, Δ)
-    and clamps Catmull-Rom handle lengths so curves NEVER overshoot into loops.
+    Centripetal parameterization eliminates overshoots and artificial loops on uneven knot spacing
+    while achieving exact C1 tangent continuity across every interior knot.
+    """
+    arr = np.asarray(pts, dtype=np.float32)
+    m = len(arr)
+    if m < 2:
+        p = arr[0] if m == 1 else np.array([0.5, 0.5], dtype=np.float32)
+        return [_line_to_bezier((float(p[0]), float(p[1])), (float(p[0]) + 0.03, float(p[1]) + 0.015))]
+    if m == 2:
+        return [_line_to_bezier(tuple(arr[0]), tuple(arr[1]))]
+    if m == 3 and not closed:
+        return [_quad_to_cubic(tuple(arr[0]), tuple(arr[1]), tuple(arr[2]))]
+
+    segs: List[np.ndarray] = []
+    n_segs = (m - 1) if not closed else m
+    for i in range(n_segs):
+        if closed:
+            p0 = arr[(i - 1) % m]
+            p1 = arr[i % m]
+            p2 = arr[(i + 1) % m]
+            p3 = arr[(i + 2) % m]
+        else:
+            p1 = arr[i]
+            p2 = arr[i + 1]
+            # Extrapolate smooth natural virtual endpoints (phantom reflection) at open stroke ends
+            p0 = arr[i - 1] if i > 0 else (2.0 * p1 - p2)
+            p3 = arr[i + 2] if (i + 2) < m else (2.0 * p2 - p1)
+
+        d01 = max(float(np.linalg.norm(p1 - p0)), 1e-4)
+        d12 = max(float(np.linalg.norm(p2 - p1)), 1e-4)
+        d23 = max(float(np.linalg.norm(p3 - p2)), 1e-4)
+
+        # Centripetal chord-root knot intervals (alpha = 0.5)
+        t01 = math.sqrt(d01)
+        t12 = math.sqrt(d12)
+        t23 = math.sqrt(d23)
+
+        # Exact C1 Catmull-Rom derivatives at p1 and p2 converted to cubic Bézier handles
+        m1 = (
+            (p1 - p0) / t01 - (p2 - p0) / (t01 + t12) + (p2 - p1) / t12
+        ) * t12
+        m2 = (
+            (p2 - p1) / t12 - (p3 - p1) / (t12 + t23) + (p3 - p2) / t23
+        ) * t12
+
+        h1 = m1 / 3.0
+        h2 = m2 / 3.0
+        if tighten_endpoints and not closed:
+            if i == 0:
+                h1 = h1 * 0.85
+            if i == n_segs - 1:
+                h2 = h2 * 0.85
+
+        max_handle = max(0.44 * d12, 1e-4)
+        h1_norm = float(np.linalg.norm(h1))
+        if h1_norm > max_handle:
+            h1 = h1 * (max_handle / h1_norm)
+        h2_norm = float(np.linalg.norm(h2))
+        if h2_norm > max_handle:
+            h2 = h2 * (max_handle / h2_norm)
+
+        c1 = p1 + h1
+        c2 = p2 - h2
+        segs.append(np.stack([p1, c1, c2, p2], axis=0).astype(np.float32))
+    return segs
+
+
+def _polyline_to_beziers(
+    pts: Sequence[Tuple[float, float]],
+    *,
+    corner_angle_deg: float = 48.0,
+) -> List[np.ndarray]:
+    """Convert a 2D polyline into smooth, corner-preserving centripetal Catmull-Rom cubic Béziers.
+
+    Detects genuine calligraphic corners (turning angle > `corner_angle_deg`, default 48 deg,
+    e.g. 横折, 竖提, 竖勾, 撇点, 2, 4, 7, Δ) and preserves them crisply while fitting smooth C1
+    curves across all interior arcs and closed loops (never diamond/polygonal ovals!).
     """
     arr = np.asarray(pts, dtype=np.float32)
     if len(arr) < 2:
@@ -84,9 +165,29 @@ def _polyline_to_beziers(pts: Sequence[Tuple[float, float]]) -> List[np.ndarray]
     if len(arr) == 2:
         return [_line_to_bezier(tuple(arr[0]), tuple(arr[1]))]
 
-    # Detect sharp interior corners where incoming and outgoing directions turn sharply
-    corner_indices: List[int] = [0]
+    # Check if this polyline represents a smooth closed oval/loop (start ~= end with consistent winding)
     n = len(arr)
+    if n >= 5 and float(np.linalg.norm(arr[-1] - arr[0])) <= 0.12:
+        ring = arr[:-1] if float(np.linalg.norm(arr[-1] - arr[0])) < 1e-3 else arr
+        if len(ring) >= 4:
+            cross_signs = []
+            max_turn = 0.0
+            for i in range(len(ring)):
+                v1 = ring[i] - ring[(i - 1) % len(ring)]
+                v2 = ring[(i + 1) % len(ring)] - ring[i]
+                l1, l2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+                if l1 > 1e-4 and l2 > 1e-4:
+                    cross_z = float(v1[0] * v2[1] - v1[1] * v2[0])
+                    if abs(cross_z) > 1e-5:
+                        cross_signs.append(1 if cross_z > 0 else -1)
+                    cos_a = float(np.clip(np.dot(v1, v2) / (l1 * l2), -1.0, 1.0))
+                    max_turn = max(max_turn, math.degrees(math.acos(cos_a)))
+            if len(cross_signs) >= 4 and abs(sum(cross_signs)) == len(cross_signs) and max_turn < 115.0:
+                return _centripetal_catmull_rom_beziers(ring, closed=True)
+
+    # Detect genuine calligraphic corners where turn angle exceeds corner_angle_deg (~48 deg)
+    cos_thresh = math.cos(math.radians(float(corner_angle_deg)))
+    corner_indices: List[int] = [0]
     for i in range(1, n - 1):
         v1 = arr[i] - arr[i - 1]
         v2 = arr[i + 1] - arr[i]
@@ -94,8 +195,8 @@ def _polyline_to_beziers(pts: Sequence[Tuple[float, float]]) -> List[np.ndarray]
         l2 = float(np.linalg.norm(v2))
         if l1 < 1e-5 or l2 < 1e-5:
             continue
-        cos_ang = float(np.dot(v1, v2)) / (l1 * l2)
-        if cos_ang < 0.55:
+        cos_ang = float(np.clip(np.dot(v1, v2) / (l1 * l2), -1.0, 1.0))
+        if cos_ang < cos_thresh:
             corner_indices.append(i)
     corner_indices.append(n - 1)
 
@@ -105,32 +206,295 @@ def _polyline_to_beziers(pts: Sequence[Tuple[float, float]]) -> List[np.ndarray]
         m = len(sub)
         if m < 2:
             continue
-        if m == 2:
-            segs.append(_line_to_bezier(tuple(sub[0]), tuple(sub[1])))
-            continue
-        if m == 3:
-            segs.append(_quad_to_cubic(tuple(sub[0]), tuple(sub[1]), tuple(sub[2])))
-            continue
-        # Smooth corner-free sub-chain: Catmull-Rom with clamped handle lengths
-        for i in range(m - 1):
-            p0 = sub[max(i - 1, 0)]
-            p1 = sub[i]
-            p2 = sub[i + 1]
-            p3 = sub[min(i + 2, m - 1)]
-            seg_len = float(np.linalg.norm(p2 - p1))
-            max_handle = max(0.42 * seg_len, 1e-4)
-            h1 = (p2 - p0) / 6.0
-            h1_norm = float(np.linalg.norm(h1))
-            if h1_norm > max_handle:
-                h1 = h1 * (max_handle / h1_norm)
-            h2 = (p3 - p1) / 6.0
-            h2_norm = float(np.linalg.norm(h2))
-            if h2_norm > max_handle:
-                h2 = h2 * (max_handle / h2_norm)
-            c1 = p1 + h1
-            c2 = p2 - h2
-            segs.append(np.stack([p1, c1, c2, p2], axis=0).astype(np.float32))
+        has_corner = (c_idx > 0) or (c_idx + 1 < len(corner_indices) - 1)
+        segs.extend(
+            _centripetal_catmull_rom_beziers(sub, closed=False, tighten_endpoints=has_corner)
+        )
     return segs if segs else [_line_to_bezier(tuple(arr[0]), tuple(arr[-1]))]
+
+
+def _refit_stroke_chain_bspline(
+    stroke_beziers: np.ndarray,
+    *,
+    corner_angle_deg: float = 48.0,
+) -> List[np.ndarray]:
+    """Corner-preserving smooth cubic B-spline / Catmull-Rom refitter for a single stroke `[M, 4, 2]`.
+
+    Eliminates piecewise-linear polygonal kinks (MakeMeAHanzi chords, coarse MathWriting loops)
+    and high-frequency Wacom digitizer tremor while preserving genuine calligraphic corners
+    (`> 48°`, e.g. 横折, 竖提, 竖勾, 撇点) crisply.
+    """
+    bez = np.asarray(stroke_beziers, dtype=np.float32)
+    m_seg = len(bez)
+    if m_seg == 0:
+        return []
+
+    # Sample dense points along existing cubic Bézier segments (preserving exact endpoints)
+    t = np.linspace(0.0, 1.0, 5, dtype=np.float32)
+    u = 1.0 - t
+    basis = np.stack([u**3, 3.0 * u**2 * t, 3.0 * u * t**2, t**3], axis=-1)  # [5, 4]
+    sampled = np.einsum("tc,scd->std", basis, bez)  # [M, 5, 2]
+    pts_list = [sampled[0]]
+    for i in range(1, m_seg):
+        if float(np.linalg.norm(sampled[i, 0] - sampled[i - 1, -1])) < 0.02:
+            pts_list.append(sampled[i, 1:])
+        else:
+            pts_list.append(sampled[i])
+    dense = np.concatenate(pts_list, axis=0)  # [K, 2]
+
+    # Deduplicate micro-steps (< 0.004)
+    dedup = [dense[0]]
+    for pt in dense[1:]:
+        if float(np.linalg.norm(pt - dedup[-1])) > 0.004:
+            dedup.append(pt)
+    if float(np.linalg.norm(dense[-1] - dedup[-1])) > 1e-5:
+        dedup.append(dense[-1])
+    xy = np.stack(dedup, axis=0)
+    if len(xy) < 2:
+        return [bez[0].copy()]
+
+    span = xy.max(axis=0) - xy.min(axis=0)
+    if float(max(span[0], span[1])) < 0.08:
+        return [s.copy() for s in bez]
+
+    # Check if this stroke is a smooth closed loop (e.g. coarse 4–6 chord `0`, `o`, `6` bowl;
+    # real handwritten loops often leave a ~20-25% closure gap at the top!)
+    closed_gap = float(np.linalg.norm(xy[-1] - xy[0]))
+    total_arc = float(np.sum(np.linalg.norm(np.diff(xy, axis=0), axis=-1)))
+    if m_seg >= 3 and total_arc >= 0.45 and closed_gap <= 0.28 * max(float(span.max()), 0.35):
+        coarse_ring = np.array([bez[i, 0] for i in range(m_seg)], dtype=np.float32)
+        if len(coarse_ring) >= 3:
+            signs = []
+            for i in range(len(coarse_ring)):
+                v1 = coarse_ring[i] - coarse_ring[(i - 1) % len(coarse_ring)]
+                v2 = coarse_ring[(i + 1) % len(coarse_ring)] - coarse_ring[i]
+                cz = float(v1[0] * v2[1] - v1[1] * v2[0])
+                if abs(cz) > 1e-4:
+                    signs.append(1 if cz > 0 else -1)
+            if len(signs) >= 3 and abs(sum(signs)) == len(signs):
+                n_ring = max(6, min(8, len(coarse_ring) * 2))
+                ring_dense = xy[:-1] if closed_gap < 0.02 else xy
+                if len(ring_dense) >= 6:
+                    sm_ring = (
+                        0.25 * np.roll(ring_dense, 1, axis=0)
+                        + 0.50 * ring_dense
+                        + 0.25 * np.roll(ring_dense, -1, axis=0)
+                    )
+                    sm_ring = (
+                        0.22 * np.roll(sm_ring, 1, axis=0)
+                        + 0.56 * sm_ring
+                        + 0.22 * np.roll(sm_ring, -1, axis=0)
+                    )
+                    idx = np.linspace(0, len(sm_ring), n_ring, endpoint=False).astype(np.int64)
+                    knots = np.clip(sm_ring[idx], 0.03, 0.97)
+                    return _centripetal_catmull_rom_beziers(knots, closed=True)
+
+    # Detect genuine calligraphic corners (> corner_angle_deg) using scale-adaptive local chords
+    arc_cum = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=-1))])
+    win = max(0.055, min(0.11, 0.14 * total_arc))
+    cos_thresh = math.cos(math.radians(float(corner_angle_deg)))
+    raw_corners: List[Tuple[int, float]] = []
+    for i in range(1, len(xy) - 1):
+        j_back = int(np.searchsorted(arc_cum, max(0.0, arc_cum[i] - win), side="left"))
+        j_back = min(j_back, i - 1)
+        j_fwd = int(np.searchsorted(arc_cum, min(total_arc, arc_cum[i] + win), side="right")) - 1
+        j_fwd = max(min(j_fwd, len(xy) - 1), i + 1)
+        v1 = xy[i] - xy[j_back]
+        v2 = xy[j_fwd] - xy[i]
+        l1, l2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+        if l1 < 0.025 or l2 < 0.025:
+            continue
+        cos_a = float(np.clip(np.dot(v1, v2) / (l1 * l2), -1.0, 1.0))
+        if cos_a < cos_thresh:
+            raw_corners.append((i, cos_a))
+
+    # Non-maximum suppression on nearby corner candidates (keep sharpest turn within ~win arc)
+    corner_indices: List[int] = [0]
+    if raw_corners:
+        cluster: List[Tuple[int, float]] = [raw_corners[0]]
+        for item in raw_corners[1:]:
+            if arc_cum[item[0]] - arc_cum[cluster[-1][0]] <= max(0.075, win):
+                cluster.append(item)
+            else:
+                best_i = min(cluster, key=lambda c: c[1])[0]
+                if best_i > corner_indices[-1] and best_i < len(xy) - 1:
+                    corner_indices.append(best_i)
+                cluster = [item]
+        best_i = min(cluster, key=lambda c: c[1])[0]
+        if best_i > corner_indices[-1] and best_i < len(xy) - 1:
+            corner_indices.append(best_i)
+    corner_indices.append(len(xy) - 1)
+
+    # Smooth each corner-free sub-chain and refit centripetal Catmull-Rom cubic Béziers
+    out_segs: List[np.ndarray] = []
+    for c_idx in range(len(corner_indices) - 1):
+        sub = xy[corner_indices[c_idx] : corner_indices[c_idx + 1] + 1].copy()
+        if len(sub) < 2:
+            continue
+        if len(sub) >= 5:
+            for _ in range(2):
+                sm = sub.copy()
+                sm[1:-1] = 0.22 * sub[:-2] + 0.56 * sub[1:-1] + 0.22 * sub[2:]
+                sub = sm
+        knots_list = _simplify_polyline_dp(sub, eps=0.015, max_knots=5)
+        knots_arr = np.clip(np.asarray(knots_list, dtype=np.float32), 0.03, 0.97)
+        has_corner = (c_idx > 0) or (c_idx + 1 < len(corner_indices) - 1)
+        out_segs.extend(
+            _centripetal_catmull_rom_beziers(knots_arr, closed=False, tighten_endpoints=has_corner)
+        )
+    return out_segs if out_segs else [s.copy() for s in bez]
+
+
+def _apply_chinese_calligraphic_aesthetics(proto: StrokePrototype, char: str) -> StrokePrototype:
+    """Add subtle, natural Chinese calligraphic rhythm to canonical k=0 CJK skeletons.
+
+    Replaces ruler-straight font geometry with:
+    - Natural `扛肩` (~3.2° upward-right horizontal tilt)
+    - Gentle organic `拱形` arch on long horizontals/verticals/diagonals
+    - Subtle radical cohesion pulling outlier floating components gently toward center
+    """
+    if not char or len(char) != 1 or not ("\u4e00" <= char <= "\u9fff"):
+        return proto
+    if proto.is_mm_space or len(proto.bezier) == 0:
+        return proto
+
+    bez = proto.bezier.copy()
+    sid = proto.stroke_id
+    uniq_sids = np.unique(sid)
+
+    # 1. Gentle radical cohesion: pull strokes whose centroids sit far apart subtly toward center
+    pts_all = bez.reshape(-1, 2)
+    g_cx = float(pts_all[:, 0].mean())
+    g_cy = float(pts_all[:, 1].mean())
+    for s_val in uniq_sids.tolist():
+        s_idx = np.flatnonzero(sid == s_val)
+        if len(s_idx) == 0:
+            continue
+        s_pts = bez[s_idx].reshape(-1, 2)
+        scx = float(s_pts[:, 0].mean())
+        scy = float(s_pts[:, 1].mean())
+        dist_c = math.hypot(scx - g_cx, scy - g_cy)
+        if dist_c > 0.24:
+            pull = 0.055 * (dist_c - 0.24) / max(dist_c, 1e-4)
+            bez[s_idx, :, 0] -= pull * (scx - g_cx)
+            bez[s_idx, :, 1] -= pull * (scy - g_cy)
+
+    # 2. Natural Chinese `扛肩` (3.2° upward-right lift) + subtle `拱形` calligraphic arc bow
+    kangjian_slope = math.tan(math.radians(3.2))
+    for s_val in uniq_sids.tolist():
+        s_idx = np.flatnonzero(sid == s_val)
+        if len(s_idx) == 0:
+            continue
+        p_start = bez[s_idx[0], 0]
+        p_end = bez[s_idx[-1], 3]
+        chord = p_end - p_start
+        dx, dy = float(chord[0]), float(chord[1])
+        chord_len = math.hypot(dx, dy)
+        if chord_len < 0.14:
+            continue
+
+        # Horizontal-dominant stroke (横 / 提): gentle upward-right 扛肩 + slight arch
+        if abs(dx) > 2.2 * abs(dy) and dx > 0.0:
+            cx_st = 0.5 * (float(p_start[0]) + float(p_end[0]))
+            bez[s_idx, :, 1] -= kangjian_slope * (bez[s_idx, :, 0] - cx_st)
+            if len(s_idx) == 1 and chord_len >= 0.22:
+                arch = min(0.016, 0.022 * chord_len)
+                bez[s_idx[0], 1, 1] -= arch
+                bez[s_idx[0], 2, 1] -= arch * 0.85
+        # Vertical-dominant stroke (竖): very subtle natural organic slight bow (never ruler-stiff)
+        elif abs(dy) > 2.6 * abs(dx) and dy > 0.0 and len(s_idx) == 1 and chord_len >= 0.28:
+            mid_x = 0.5 * (float(p_start[0]) + float(p_end[0]))
+            bow_sign = -1.0 if mid_x < 0.45 else 1.0
+            bow = bow_sign * min(0.012, 0.016 * chord_len)
+            bez[s_idx[0], 1, 0] += bow * 0.7
+            bez[s_idx[0], 2, 0] += bow
+        # Sweeping left/right diagonal (撇 / 捺): gentle outward calligraphic sweep
+        elif len(s_idx) == 1 and chord_len >= 0.24 and dy > 0.10 and abs(dx) > 0.08:
+            unit = chord / max(chord_len, 1e-4)
+            perp = np.array([-unit[1], unit[0]], dtype=np.float32)
+            bow_dir = -1.0 if dx < 0.0 else 1.0
+            bow = bow_dir * min(0.024, 0.045 * chord_len)
+            bez[s_idx[0], 1] += (0.55 * bow) * perp
+            bez[s_idx[0], 2] += (0.85 * bow) * perp
+
+    bez = np.clip(bez, 0.03, 0.97).astype(np.float32)
+    gf = np.array([classify_gesture_family(bez[i]) for i in range(len(bez))], dtype=np.int32)
+    return StrokePrototype(
+        bezier=bez,
+        operation=proto.operation.copy(),
+        stroke_id=proto.stroke_id.copy(),
+        component_id=proto.component_id.copy(),
+        gesture_family=gf,
+        variant_id=proto.variant_id,
+        is_mm_space=False,
+        anchor_indices=list(proto.anchor_indices),
+        cursiveness_score=proto.cursiveness_score,
+        aesthetic_quality=proto.aesthetic_quality,
+    )
+
+
+def refit_prototype_smooth_calligraphic(
+    proto: StrokePrototype,
+    *,
+    char: Optional[str] = None,
+    corner_angle_deg: float = 48.0,
+) -> StrokePrototype:
+    """Apply corner-preserving B-spline/Catmull-Rom smoothing to every stroke in a StrokePrototype.
+
+    Compatible with existing `stroke_bank_real.npz` caches on-the-fly (no `.npz` rebuild required).
+    """
+    if proto.is_mm_space or len(proto.bezier) == 0:
+        return proto
+    if char is not None and char in _CURATED_ONLY_SYMBOLS:
+        return proto
+
+    bez = proto.bezier
+    sid = proto.stroke_id
+    op = proto.operation
+    cid = proto.component_id
+    uniq_sids = np.unique(sid)
+
+    new_bez: List[np.ndarray] = []
+    new_op: List[int] = []
+    new_sid: List[int] = []
+    new_cid: List[int] = []
+    new_gf: List[int] = []
+
+    out_s = 0
+    for s_val in uniq_sids.tolist():
+        s_idx = np.flatnonzero(sid == s_val)
+        if len(s_idx) == 0:
+            continue
+        s_bez = bez[s_idx]
+        s_op0 = int(op[s_idx[0]])
+        s_cid0 = int(cid[s_idx[0]])
+        if s_op0 == OP_DOT or (len(s_idx) == 1 and float(np.linalg.norm(s_bez[0, 3] - s_bez[0, 0])) < 0.09):
+            refit_segs = [s.copy() for s in s_bez]
+        else:
+            refit_segs = _refit_stroke_chain_bspline(s_bez, corner_angle_deg=corner_angle_deg)
+        for seg in refit_segs:
+            seg_c = np.clip(seg, 0.03, 0.97).astype(np.float32)
+            new_bez.append(seg_c)
+            new_op.append(s_op0)
+            new_sid.append(out_s)
+            new_cid.append(s_cid0)
+            new_gf.append(classify_gesture_family(seg_c))
+        out_s += 1
+
+    if not new_bez:
+        return proto
+    return StrokePrototype(
+        bezier=np.stack(new_bez, axis=0).astype(np.float32),
+        operation=np.asarray(new_op, dtype=np.uint8),
+        stroke_id=np.asarray(new_sid, dtype=np.int32),
+        component_id=np.asarray(new_cid, dtype=np.int32),
+        gesture_family=np.asarray(new_gf, dtype=np.int32),
+        variant_id=proto.variant_id,
+        is_mm_space=False,
+        anchor_indices=list(proto.anchor_indices),
+        cursiveness_score=proto.cursiveness_score,
+        aesthetic_quality=proto.aesthetic_quality,
+    )
 
 
 def _simplify_polyline_dp(
@@ -898,6 +1262,135 @@ _CURATED_PRIORITY_SYMBOLS: frozenset[str] = frozenset(
 )
 
 
+_SMOOTH_CURATED_GLYPHS: frozenset[str] = frozenset("0235689OacdegosμπΩ")
+
+
+def _transform_bezier_variant(
+    segs: Sequence[np.ndarray],
+    variant_id: int,
+) -> List[np.ndarray]:
+    """Apply subtle natural hand-drawn variation (slant/width/tilt) to smooth cubic Bézier segments."""
+    v = int(variant_id) % 4
+    out: List[np.ndarray] = []
+    for s in segs:
+        b = np.asarray(s, dtype=np.float32).copy()
+        dx = b[:, 0] - 0.5
+        dy = b[:, 1] - 0.5
+        if v == 1:
+            b[:, 0] = 0.5 + 0.98 * dx - 0.055 * dy
+            b[:, 1] = 0.5 + 1.00 * dy
+        elif v == 2:
+            b[:, 0] = 0.5 + 0.92 * dx
+            b[:, 1] = 0.5 + 0.97 * dy
+        elif v == 3:
+            b[:, 0] = 0.5 + 1.05 * dx + 0.025 * dy
+            b[:, 1] = 0.5 + 0.98 * dy - 0.015 * dx
+        out.append(np.clip(b, 0.04, 0.96).astype(np.float32))
+    return out
+
+
+def _build_smooth_curated_glyph(
+    char: str,
+    variant_id: int,
+) -> Optional[List[Tuple[List[np.ndarray], int, int]]]:
+    """Build silky-smooth multi-arc cubic Béziers for curved digits, Latin, & Greek glyphs.
+
+    Eliminates polygonal/diamond `0`, `6`, `8`, `9` and angular `2/3/5/a/d/e/g/s/μ/π/Ω` completely.
+    """
+    v = int(variant_id) % 4
+    strokes: Optional[List[Tuple[List[np.ndarray], int, int]]] = None
+
+    if char in ("0", "O"):
+        segs = _arc_beziers(0.50, 0.50, 0.27, 0.36, -95.0, 265.0, n_segs=6)
+        strokes = [(segs, OP_DRAW, 0)]
+    elif char == "2":
+        top_arc = _arc_beziers(0.49, 0.31, 0.25, 0.17, -162.0, 22.0, n_segs=3)
+        p_arch_end = top_arc[-1][3]
+        diag = np.array(
+            [p_arch_end, [0.68, 0.52], [0.42, 0.68], [0.22, 0.86]],
+            dtype=np.float32,
+        )
+        base = np.array([[0.22, 0.86], [0.42, 0.85], [0.62, 0.86], [0.80, 0.85]], dtype=np.float32)
+        strokes = [(top_arc + [diag, base], OP_DRAW, 0)]
+    elif char == "3":
+        upper = _arc_beziers(0.46, 0.31, 0.25, 0.17, -148.0, 88.0, n_segs=3)
+        lower = _arc_beziers(0.47, 0.68, 0.28, 0.20, -90.0, 152.0, n_segs=3)
+        lower[0][0] = upper[-1][3]
+        strokes = [(upper + lower, OP_DRAW, 0)]
+    elif char == "5":
+        stem = np.array([[0.30, 0.16], [0.29, 0.26], [0.27, 0.36], [0.26, 0.46]], dtype=np.float32)
+        belly = _arc_beziers(0.47, 0.66, 0.27, 0.21, -125.0, 150.0, n_segs=4)
+        belly[0][0] = stem[3]
+        bar = np.array([[0.30, 0.16], [0.46, 0.155], [0.62, 0.155], [0.76, 0.15]], dtype=np.float32)
+        strokes = [([stem] + belly, OP_DRAW, 0), ([bar], OP_DRAW, 1)]
+    elif char == "6":
+        spine = np.array([[0.68, 0.14], [0.40, 0.18], [0.22, 0.42], [0.23, 0.66]], dtype=np.float32)
+        bowl = _arc_beziers(0.49, 0.67, 0.26, 0.20, 180.0, -180.0, n_segs=4)
+        bowl[0][0] = spine[3]
+        strokes = [([spine] + bowl, OP_DRAW, 0)]
+    elif char == "8":
+        c_mid = np.array([0.50, 0.48], dtype=np.float32)
+        top_left = np.array([c_mid, [0.26, 0.40], [0.24, 0.15], [0.50, 0.14]], dtype=np.float32)
+        top_right = np.array([[0.50, 0.14], [0.76, 0.15], [0.74, 0.40], c_mid], dtype=np.float32)
+        bot_left = np.array([c_mid, [0.22, 0.56], [0.20, 0.87], [0.50, 0.88]], dtype=np.float32)
+        bot_right = np.array([[0.50, 0.88], [0.80, 0.87], [0.78, 0.56], c_mid], dtype=np.float32)
+        strokes = [([top_left, top_right, bot_left, bot_right], OP_DRAW, 0)]
+    elif char == "9":
+        loop = _arc_beziers(0.49, 0.33, 0.24, 0.19, 5.0, -355.0, n_segs=4)
+        p_join = loop[-1][3]
+        tail = np.array([p_join, [0.74, 0.54], [0.64, 0.76], [0.44, 0.88]], dtype=np.float32)
+        strokes = [(loop + [tail], OP_DRAW, 0)]
+    elif char == "o":
+        segs = _arc_beziers(0.50, 0.63, 0.26, 0.25, -95.0, 265.0, n_segs=6)
+        strokes = [(segs, OP_DRAW, 0)]
+    elif char == "c":
+        segs = _arc_beziers(0.52, 0.63, 0.26, 0.25, -40.0, -315.0, n_segs=4)
+        strokes = [(segs, OP_DRAW, 0)]
+    elif char == "a":
+        bowl = _arc_beziers(0.48, 0.64, 0.24, 0.24, -35.0, -325.0, n_segs=4)
+        stem = np.array([[0.72, 0.42], [0.71, 0.58], [0.71, 0.76], [0.76, 0.87]], dtype=np.float32)
+        strokes = [(bowl, OP_DRAW, 0), ([stem], OP_DRAW, 1)]
+    elif char == "d":
+        bowl = _arc_beziers(0.48, 0.64, 0.24, 0.24, -30.0, -330.0, n_segs=4)
+        stem = np.array([[0.72, 0.14], [0.72, 0.40], [0.72, 0.70], [0.75, 0.88]], dtype=np.float32)
+        strokes = [(bowl, OP_DRAW, 0), ([stem], OP_DRAW, 1)]
+    elif char == "e":
+        bar = np.array([[0.24, 0.61], [0.42, 0.61], [0.60, 0.60], [0.75, 0.58]], dtype=np.float32)
+        arch = _arc_beziers(0.50, 0.63, 0.25, 0.25, -10.0, -320.0, n_segs=4)
+        arch[0][0] = bar[3]
+        strokes = [([bar] + arch, OP_DRAW, 0)]
+    elif char == "g":
+        bowl = _arc_beziers(0.48, 0.58, 0.24, 0.21, -30.0, -330.0, n_segs=4)
+        hook = np.array([[0.72, 0.40], [0.73, 0.72], [0.70, 0.96], [0.46, 0.95]], dtype=np.float32)
+        tail = np.array([[0.46, 0.95], [0.36, 0.95], [0.28, 0.93], [0.24, 0.88]], dtype=np.float32)
+        strokes = [(bowl, OP_DRAW, 0), ([hook, tail], OP_DRAW, 1)]
+    elif char == "s":
+        s_top = np.array([[0.72, 0.44], [0.56, 0.34], [0.24, 0.38], [0.28, 0.54]], dtype=np.float32)
+        s_mid = np.array([[0.28, 0.54], [0.32, 0.64], [0.72, 0.62], [0.72, 0.76]], dtype=np.float32)
+        s_bot = np.array([[0.72, 0.76], [0.72, 0.89], [0.40, 0.91], [0.24, 0.82]], dtype=np.float32)
+        strokes = [([s_top, s_mid, s_bot], OP_DRAW, 0)]
+    elif char == "μ":
+        st0 = np.array([[0.28, 0.38], [0.26, 0.58], [0.23, 0.78], [0.18, 0.95]], dtype=np.float32)
+        st1 = np.array([[0.26, 0.54], [0.28, 0.82], [0.56, 0.84], [0.69, 0.58]], dtype=np.float32)
+        st2 = np.array([[0.70, 0.38], [0.68, 0.62], [0.68, 0.80], [0.83, 0.81]], dtype=np.float32)
+        strokes = [([st0], OP_DRAW, 0), ([st1], OP_DRAW, 1), ([st2], OP_DRAW, 2)]
+    elif char == "π":
+        top = np.array([[0.18, 0.40], [0.38, 0.35], [0.62, 0.35], [0.82, 0.38]], dtype=np.float32)
+        leg_l = np.array([[0.36, 0.38], [0.36, 0.58], [0.34, 0.76], [0.29, 0.87]], dtype=np.float32)
+        leg_r = np.array([[0.64, 0.38], [0.63, 0.62], [0.64, 0.84], [0.78, 0.85]], dtype=np.float32)
+        strokes = [([top], OP_DRAW, 0), ([leg_l], OP_DRAW, 1), ([leg_r], OP_DRAW, 2)]
+    elif char == "Ω":
+        foot_l = np.array([[0.14, 0.86], [0.22, 0.86], [0.29, 0.86], [0.36, 0.85]], dtype=np.float32)
+        arch = _arc_beziers(0.50, 0.48, 0.28, 0.33, 128.0, 412.0, n_segs=6)
+        arch[0][0] = foot_l[3]
+        foot_r = np.array([arch[-1][3], [0.71, 0.86], [0.78, 0.86], [0.86, 0.86]], dtype=np.float32)
+        strokes = [([foot_l], OP_DRAW, 0), (arch, OP_DRAW, 1), ([foot_r], OP_DRAW, 2)]
+
+    if strokes is None:
+        return None
+    return [(_transform_bezier_variant(segs, v), op, cid) for segs, op, cid in strokes]
+
+
 def _apply_structural_variant(
     base_polylines: Sequence[Sequence[Tuple[float, float]]],
     variant_id: int,
@@ -926,6 +1419,12 @@ def _apply_structural_variant(
         segs = _arc_beziers(cx, cy, rx, ry, s_deg, e_deg, n_segs=8)
         segs = [np.clip(s, 0.03, 0.97).astype(np.float32) for s in segs]
         return [(segs, OP_DRAW, 2)]
+
+    # Smooth multi-arc cubic Bézier prototypes for curved digits, Latin, and Greek symbols
+    if char is not None and char in _SMOOTH_CURATED_GLYPHS:
+        smooth_curated = _build_smooth_curated_glyph(char, variant_id)
+        if smooth_curated is not None:
+            return smooth_curated
 
     # Compute overall centroid for tiny punctuation so scaling/jitter stays anchored in place
     if is_tiny_punct and base_polylines:
@@ -1553,6 +2052,155 @@ def compute_prototype_cursiveness(
     return float(np.clip(0.35 * chain_abs + 0.30 * turn_abs + 0.20 * tort_abs + 0.15 * ov_abs, 0.0, 1.0))
 
 
+def compute_prototype_aesthetic_quality(
+    proto: StrokePrototype,
+    canon_proto: Optional[StrokePrototype] = None,
+    *,
+    char: Optional[str] = None,
+) -> float:
+    """Compute deterministic per-variant aesthetic quality score in `[0.0, 1.0]` (`1.0` = fluent & balanced).
+
+    Combines four geometric penmanship cues:
+    1. **Stroke smoothness**: low medium-angle polygonal kinkiness (`14°–48°`) & low jerk/curvature oscillation
+       (preserving genuine calligraphic corners `> 48°` without penalty!).
+    2. **Radical & structural cohesion**: penalizes fragmented/disconnected floating strokes, extreme
+       bounding-box tangle, or collapsed stroke count vs canonical `k=0`.
+    3. **Non-degenerate aspect & proportion**: penalizes squashed/slivered or tiny degenerate boxes
+       relative to expected character aspect (respecting naturally narrow chars & tiny punctuation).
+    4. **Recognizable canonical fidelity**: bounded Chamfer deviation from canonical skeleton.
+    """
+    if proto.is_mm_space or len(proto.bezier) == 0:
+        return 1.0
+    if char is not None and char in _CURATED_ONLY_SYMBOLS:
+        return 0.98
+
+    bez = proto.bezier
+    sid = proto.stroke_id
+    n_seg = len(bez)
+    if not np.all(np.isfinite(bez)):
+        return 0.0
+
+    # 1. Stroke smoothness: measure interior polygonal kinks (14°..48°), excess sharp corners
+    # (penalizing diamond/polygon closed loops & angular curved digits like `0`/`6`/`8`/`9` while
+    # preserving 1-2 genuine calligraphic corners >48° on open strokes like 横折/竖勾!), & jerk.
+    kink_penalties: List[float] = []
+    jerk_penalties: List[float] = []
+    sharp_corners_per_stroke: Dict[int, int] = {}
+    closed_loop_strokes: set[int] = set()
+    is_curved_symbol = char is not None and char in _SMOOTH_CURATED_GLYPHS
+    for s_val in np.unique(sid).tolist():
+        s_idx = np.flatnonzero(sid == s_val)
+        if len(s_idx) >= 3:
+            s_pts = bez[s_idx].reshape(-1, 2)
+            s_span = float((s_pts.max(axis=0) - s_pts.min(axis=0)).max())
+            if s_span > 0.15 and float(np.linalg.norm(bez[s_idx[-1], 3] - bez[s_idx[0], 0])) <= 0.28 * s_span:
+                closed_loop_strokes.add(int(s_val))
+
+    for i in range(n_seg):
+        p0, p1, p2, p3 = bez[i]
+        chord = p3 - p0
+        c_len = float(np.linalg.norm(chord))
+        if c_len > 0.05:
+            d2_a = p2 - 2.0 * p1 + p0
+            d2_b = p3 - 2.0 * p2 + p1
+            d3 = d2_b - d2_a
+            jerk_ratio = float(np.linalg.norm(d3)) / max(c_len, 0.08)
+            jerk_penalties.append(float(np.clip((jerk_ratio - 0.85) / 1.8, 0.0, 1.0)))
+        s_cur = int(sid[i])
+        if i + 1 < n_seg and s_cur == int(sid[i + 1]):
+            t_out = bez[i, 3] - bez[i, 2]
+            t_in = bez[i + 1, 1] - bez[i + 1, 0]
+            l_out = float(np.linalg.norm(t_out))
+            l_in = float(np.linalg.norm(t_in))
+            if l_out > 1e-4 and l_in > 1e-4:
+                cos_a = float(np.clip(np.dot(t_out, t_in) / (l_out * l_in), -1.0, 1.0))
+                ang_deg = math.degrees(math.acos(cos_a))
+                if s_cur in closed_loop_strokes or (is_curved_symbol and char not in ("2", "3", "5")):
+                    # Curved digits & closed loops (`0`, `6`, `8`, `9`, `o`, `s`, `Ω`) must flow smoothly!
+                    if ang_deg > 20.0:
+                        kink_penalties.append(float(np.clip((ang_deg - 20.0) / 48.0, 0.0, 1.0)))
+                    else:
+                        kink_penalties.append(0.0)
+                elif 14.0 < ang_deg <= 48.0:
+                    kink_penalties.append(float(np.clip((ang_deg - 14.0) / 34.0, 0.0, 1.0)))
+                elif ang_deg > 48.0:
+                    sharp_corners_per_stroke[s_cur] = sharp_corners_per_stroke.get(s_cur, 0) + 1
+                    kink_penalties.append(0.0)
+                else:
+                    kink_penalties.append(0.0)
+    excess_corners = sum(max(0, cnt - 2) for cnt in sharp_corners_per_stroke.values())
+    corner_bad = float(np.clip(0.22 * float(excess_corners), 0.0, 0.70))
+    kink_bad = float(np.mean(kink_penalties)) if kink_penalties else 0.0
+    jerk_bad = float(np.mean(jerk_penalties)) if jerk_penalties else 0.0
+    smoothness = float(np.clip(1.0 - 0.62 * kink_bad - 0.30 * jerk_bad - 0.35 * corner_bad, 0.0, 1.0))
+
+    # 2. Structural & radical cohesion: stroke-count integrity, nearest-stroke distance, & tangle
+    n_st, _, _, _, ov = _prototype_geom_complexity(proto)
+    uniq_sids = np.unique(sid)
+    stroke_centroids = []
+    for s_val in uniq_sids.tolist():
+        s_pts = bez[sid == s_val].reshape(-1, 2)
+        stroke_centroids.append(s_pts.mean(axis=0))
+    frag_bad = 0.0
+    if len(stroke_centroids) >= 2:
+        sc_arr = np.stack(stroke_centroids, axis=0)
+        dmat = np.linalg.norm(sc_arr[:, None, :] - sc_arr[None, :, :], axis=-1)
+        np.fill_diagonal(dmat, 1e6)
+        max_nn = float(dmat.min(axis=-1).max())
+        frag_bad = float(np.clip((max_nn - 0.48) / 0.30, 0.0, 1.0))
+
+    collapse_bad = 0.0
+    tangle_bad = float(np.clip((ov - 0.38) / 0.45, 0.0, 1.0))
+    if canon_proto is not None and len(canon_proto.bezier) > 0:
+        c_st = max(len(np.unique(canon_proto.stroke_id)), 1)
+        if c_st >= 3:
+            ratio = float(n_st) / float(c_st)
+            if ratio < 0.65:
+                collapse_bad = float(np.clip((0.65 - ratio) / 0.45, 0.0, 1.0))
+            elif ratio > 1.55:
+                collapse_bad = float(np.clip((ratio - 1.55) / 0.85, 0.0, 1.0))
+        elif c_st == 1 and n_st >= 2 and char is not None and char in _SMOOTH_CURATED_GLYPHS:
+            collapse_bad = 0.85
+    cohesion = float(np.clip(1.0 - 0.45 * collapse_bad - 0.30 * tangle_bad - 0.25 * frag_bad, 0.0, 1.0))
+
+    # 3. Non-degenerate aspect & balanced footprint utilization
+    pts = _sample_prototype_points_np(proto, samples_per_seg=4)
+    span = pts.max(axis=0) - pts.min(axis=0)
+    w = max(float(span[0]), 1e-4)
+    h = max(float(span[1]), 1e-4)
+    ar = w / h
+    aspect_bad = 0.0
+    if char is not None and char in _TINY_PUNCT_CHARS:
+        aspect_bad = 0.0
+    elif canon_proto is not None and len(canon_proto.bezier) > 0:
+        c_pts = _sample_prototype_points_np(canon_proto, samples_per_seg=4)
+        c_span = c_pts.max(axis=0) - c_pts.min(axis=0)
+        c_ar = max(float(c_span[0]), 0.05) / max(float(c_span[1]), 0.05)
+        log_ar_err = abs(math.log(max(ar, 0.08) / max(c_ar, 0.08)))
+        aspect_bad = float(np.clip((log_ar_err - 0.24) / 0.65, 0.0, 1.0))
+    else:
+        if char is None or char not in _NARROW_CHARS:
+            if ar < 0.35 or ar > 2.6:
+                aspect_bad = 0.70
+    size_bad = 0.0
+    if char is None or (char not in _TINY_PUNCT_CHARS and char not in _NARROW_CHARS):
+        if max(w, h) < 0.42:
+            size_bad = float(np.clip((0.42 - max(w, h)) / 0.30, 0.0, 1.0))
+    proportion = float(np.clip(1.0 - 0.68 * aspect_bad - 0.32 * size_bad, 0.0, 1.0))
+
+    # 4. Canonical structural fidelity
+    fidelity = 0.92
+    if canon_proto is not None and len(canon_proto.bezier) > 0:
+        if bez.shape == canon_proto.bezier.shape and np.allclose(bez, canon_proto.bezier, atol=1e-4):
+            fidelity = 1.0
+        else:
+            chamfer = _prototype_chamfer_np(proto, canon_proto)
+            fidelity = float(np.clip(1.0 - max(0.0, chamfer - 0.04) / 0.16, 0.0, 1.0))
+
+    score = 0.38 * smoothness + 0.24 * cohesion + 0.18 * proportion + 0.20 * fidelity
+    return float(np.clip(score, 0.0, 1.0))
+
+
 class StrokeBank:
     """Population of valid structural variants V_c = {G_{c,1}, ..., G_{c,K}}.
 
@@ -1573,9 +2221,10 @@ class StrokeBank:
         self._mathwriting_symbols: set[str] = set()
         self._canonical_proto_cache: Dict[str, StrokePrototype] = {}
         self._cursiveness_cache: Dict[str, List[float]] = {}
+        self._aesthetic_cache: Dict[str, List[float]] = {}
 
     def _get_canonical_prototype(self, char: str) -> Optional[StrokePrototype]:
-        """Build/cache canonical variant-0 prototype from MakeMeAHanzi or built-in polylines."""
+        """Build/cache smooth calligraphic canonical variant-0 prototype from MakeMeAHanzi or built-in."""
         if char in self._canonical_proto_cache:
             return self._canonical_proto_cache[char]
         poly = self._builtin_polylines.get(char)
@@ -1583,6 +2232,11 @@ class StrokeBank:
             return None
         packed = _apply_structural_variant(poly, 0, char=char)
         proto = _pack_strokes(packed, variant_id=0, is_mm_space=False)
+        if char not in _CURATED_ONLY_SYMBOLS and char not in _SMOOTH_CURATED_GLYPHS:
+            proto = refit_prototype_smooth_calligraphic(proto, char=char)
+            proto = _apply_chinese_calligraphic_aesthetics(proto, char)
+        proto.cursiveness_score = 0.0
+        proto.aesthetic_quality = compute_prototype_aesthetic_quality(proto, proto, char=char)
         self._canonical_proto_cache[char] = proto
         return proto
 
@@ -1678,6 +2332,7 @@ class StrokeBank:
             self._real_clusters[char] = reindexed
             self._cache.pop(char, None)
             self._cursiveness_cache.pop(char, None)
+            self._aesthetic_cache.pop(char, None)
             if source == "casia":
                 self._casia_chars.add(char)
             elif source == "mathwriting":
@@ -1735,6 +2390,7 @@ class StrokeBank:
                     self._cache.pop(ch, None)
                     self._canonical_proto_cache.pop(ch, None)
                     self._cursiveness_cache.pop(ch, None)
+                    self._aesthetic_cache.pop(ch, None)
                     loaded += 1
                     if max_chars is not None and loaded >= max_chars:
                         break
@@ -2006,6 +2662,7 @@ class StrokeBank:
                 self._cache.pop(ch, None)
                 self._canonical_proto_cache.pop(ch, None)
                 self._cursiveness_cache.pop(ch, None)
+                self._aesthetic_cache.pop(ch, None)
 
         casia_set = set(meta.get("casia_chars", []))
         mw_set = set(meta.get("mathwriting_symbols", []))
@@ -2102,41 +2759,67 @@ class StrokeBank:
             # Punctuation & math operators ALWAYS come from crisp curated prototypes
             pass
         elif key in _CURATED_PRIORITY_SYMBOLS:
-            # Digits, Latin, Greek: guarantee crisp curated canonical prototype in variant 0,
-            # and only admit real MathWriting/CASIA variants that pass strict geometric fidelity!
-            packed0 = _apply_structural_variant(base_poly, 0, char=key)
-            variants.append(_pack_strokes(packed0, variant_id=0, is_mm_space=False))
+            # Digits, Latin, Greek: guarantee silky-smooth curated canonical prototype in variant 0,
+            # refit MathWriting clusters with corner-preserving B-splines, and admit ONLY high-aesthetic
+            # variants (rejecting diamond/polygon/broken 2-piece digits like `0`/`6`/`8`!).
+            canon_proto = self._get_canonical_prototype(key)
+            if canon_proto is None:
+                packed0 = _apply_structural_variant(base_poly, 0, char=key)
+                canon_proto = _pack_strokes(packed0, variant_id=0, is_mm_space=False)
+            variants.append(
+                StrokePrototype(
+                    bezier=canon_proto.bezier.copy(),
+                    operation=canon_proto.operation.copy(),
+                    stroke_id=canon_proto.stroke_id.copy(),
+                    component_id=canon_proto.component_id.copy(),
+                    gesture_family=canon_proto.gesture_family.copy(),
+                    variant_id=0,
+                    is_mm_space=False,
+                    cursiveness_score=0.0,
+                    aesthetic_quality=float(canon_proto.aesthetic_quality),
+                )
+            )
+            min_priority_aes = 0.88 if key in _SMOOTH_CURATED_GLYPHS else 0.56
             if key in self._real_clusters:
                 for proto in self._real_clusters[key]:
                     if len(variants) >= self.num_variants:
                         break
                     if self._is_clean_real_prototype(key, proto, strict_chamfer=True):
-                        variants.append(
-                            StrokePrototype(
-                                bezier=proto.bezier.copy(),
-                                operation=proto.operation.copy(),
-                                stroke_id=proto.stroke_id.copy(),
-                                component_id=proto.component_id.copy(),
-                                gesture_family=proto.gesture_family.copy(),
-                                variant_id=len(variants),
-                                is_mm_space=False,
-                            )
-                        )
+                        smooth_p = refit_prototype_smooth_calligraphic(proto, char=key)
+                        aes_p = compute_prototype_aesthetic_quality(smooth_p, canon_proto, char=key)
+                        # Curved digits/Greek (`0/6/8/9/o/s/Ω`) must also preserve canonical stroke count
+                        st_ok = True
+                        if key in _SMOOTH_CURATED_GLYPHS:
+                            c_st_n = max(len(np.unique(canon_proto.stroke_id)), 1)
+                            p_st_n = max(len(np.unique(smooth_p.stroke_id)), 1)
+                            st_ok = (p_st_n == c_st_n)
+                        if st_ok and aes_p >= min_priority_aes:
+                            smooth_p.variant_id = len(variants)
+                            smooth_p.aesthetic_quality = float(aes_p)
+                            variants.append(smooth_p)
         elif key in self._real_clusters:
-            # Chinese & general characters: vet real CASIA clusters, compute geometric cursiveness
-            # scores (compatible with existing stroke_bank_real.npz!), and sort neat -> cursive.
+            # Chinese & general characters: vet real CASIA clusters, apply on-the-fly corner-preserving
+            # cubic B-spline refitting (100% compatible with existing stroke_bank_real.npz!), compute
+            # both geometric cursiveness_score & aesthetic_quality, and sort neat -> cursive.
             use_strict = key in self._makemeahanzi_chars
             canon_proto = self._get_canonical_prototype(key)
-            vetted_real: List[Tuple[float, StrokePrototype]] = []
+            vetted_real: List[Tuple[float, float, StrokePrototype]] = []
             for proto in self._real_clusters[key]:
                 if self._is_clean_real_prototype(key, proto, strict_chamfer=use_strict):
-                    c_score = compute_prototype_cursiveness(proto, canon_proto)
-                    vetted_real.append((c_score, proto))
-            vetted_real.sort(key=lambda item: item[0])
+                    smooth_p = refit_prototype_smooth_calligraphic(proto, char=key)
+                    c_score = compute_prototype_cursiveness(smooth_p, canon_proto)
+                    aes_score = compute_prototype_aesthetic_quality(smooth_p, canon_proto, char=key)
+                    # Reject severely broken/squashed/disconnected CASIA clusters when canonical exists
+                    if use_strict and canon_proto is not None and aes_score < 0.30:
+                        continue
+                    smooth_p.cursiveness_score = float(c_score)
+                    smooth_p.aesthetic_quality = float(aes_score)
+                    vetted_real.append((c_score, aes_score, smooth_p))
+            vetted_real.sort(key=lambda item: (round(item[0], 3), -item[1]))
 
             # Guarantee neat writers NEVER fall into an all-cursive CASIA cluster trap:
             # if MakeMeAHanzi canonical skeleton is present and even the cleanest CASIA cluster
-            # is moderately cursive (> 0.20), preserve canonical k=0 (cursiveness=0.0) first!
+            # is moderately cursive (> 0.20), preserve aesthetic canonical k=0 (cursiveness=0.0) first!
             if use_strict and canon_proto is not None and (not vetted_real or vetted_real[0][0] > 0.20):
                 variants.append(
                     StrokePrototype(
@@ -2148,10 +2831,11 @@ class StrokeBank:
                         variant_id=0,
                         is_mm_space=False,
                         cursiveness_score=0.0,
+                        aesthetic_quality=float(canon_proto.aesthetic_quality),
                     )
                 )
 
-            for c_score, proto in vetted_real:
+            for c_score, aes_score, proto in vetted_real:
                 if len(variants) >= self.num_variants:
                     break
                 variants.append(
@@ -2164,6 +2848,7 @@ class StrokeBank:
                         variant_id=len(variants),
                         is_mm_space=False,
                         cursiveness_score=float(c_score),
+                        aesthetic_quality=float(aes_score),
                     )
                 )
 
@@ -2171,14 +2856,19 @@ class StrokeBank:
         while len(variants) < self.num_variants:
             v_id = len(variants)
             packed = _apply_structural_variant(base_poly, next_struct_id % 4, char=key)
-            variants.append(_pack_strokes(packed, variant_id=v_id, is_mm_space=False))
+            vp_new = _pack_strokes(packed, variant_id=v_id, is_mm_space=False)
+            if key not in _CURATED_ONLY_SYMBOLS and key not in _SMOOTH_CURATED_GLYPHS:
+                vp_new = refit_prototype_smooth_calligraphic(vp_new, char=key)
+                if next_struct_id == 0:
+                    vp_new = _apply_chinese_calligraphic_aesthetics(vp_new, key)
+            variants.append(vp_new)
             next_struct_id += 1
 
-        # Compute & cache deterministic geometric cursiveness_score in [0, 1] for every variant
+        # Compute & cache deterministic geometric cursiveness_score & aesthetic_quality in [0, 1]
         canon_ref = self._get_canonical_prototype(key)
         if canon_ref is None and variants:
             canon_ref = variants[0]
-        scored: List[Tuple[float, int, StrokePrototype]] = []
+        scored: List[Tuple[float, float, int, StrokePrototype]] = []
         for idx, vp in enumerate(variants):
             if (
                 canon_ref is not None
@@ -2188,27 +2878,31 @@ class StrokeBank:
                 sc = 0.0
             else:
                 sc = compute_prototype_cursiveness(vp, canon_ref)
-                # Ensure synthetic structural variants 1..3 carry a gentle monotonic cursiveness ramp
-                # when geometric difference alone is tiny (e.g. 1-stroke chars), while preserving 0.0 at k=0
                 if idx > 0 and key not in self._real_clusters and key not in _CURATED_ONLY_SYMBOLS:
                     sc = max(sc, min(0.85, 0.14 * float(idx)))
+            aes = compute_prototype_aesthetic_quality(vp, canon_ref, char=key)
             vp.cursiveness_score = float(sc)
-            scored.append((float(sc), idx, vp))
+            vp.aesthetic_quality = float(aes)
+            scored.append((float(sc), float(aes), idx, vp))
 
-        # Keep every character's variant list ordered neat -> cursive (k=0 cleanest)
+        # Keep every character's variant list ordered neat -> cursive (k=0 cleanest; ties prefer higher aesthetic)
         if key not in _CURATED_ONLY_SYMBOLS:
-            scored.sort(key=lambda item: (item[0], item[1]))
+            scored.sort(key=lambda item: (round(item[0], 4), -item[1], item[2]))
             variants = []
             curs_vec: List[float] = []
-            for new_idx, (sc, _, vp) in enumerate(scored):
+            aes_vec: List[float] = []
+            for new_idx, (sc, aes, _, vp) in enumerate(scored):
                 vp.variant_id = new_idx
                 variants.append(vp)
                 curs_vec.append(float(sc))
+                aes_vec.append(float(aes))
         else:
             curs_vec = [item[0] for item in scored]
+            aes_vec = [item[1] for item in scored]
 
         self._cache[key] = variants
         self._cursiveness_cache[key] = curs_vec
+        self._aesthetic_cache[key] = aes_vec
         return variants
 
     def get_cursiveness_vector(self, ch: str, k: Optional[int] = None) -> List[float]:
@@ -2236,6 +2930,34 @@ class StrokeBank:
         vec = self.get_cursiveness_vector(ch)
         if not vec:
             return 0.0
+        idx = max(0, min(int(k), len(vec) - 1))
+        return float(vec[idx])
+
+    def get_aesthetic_vector(self, ch: str, k: Optional[int] = None) -> List[float]:
+        """Return cached per-variant geometric aesthetic quality scores in `[0.0, 1.0]` for `ch`."""
+        key = ch.strip() or "-"
+        if key not in self._aesthetic_cache:
+            variants = self.get_variants(key)
+            if key not in self._aesthetic_cache:
+                canon_ref = variants[0] if variants else None
+                self._aesthetic_cache[key] = [
+                    compute_prototype_aesthetic_quality(v, canon_ref, char=key)
+                    for v in variants
+                ]
+        vec = list(self._aesthetic_cache[key])
+        if k is not None:
+            k_int = max(0, int(k))
+            if len(vec) >= k_int:
+                return vec[:k_int]
+            pad_val = vec[-1] if vec else 1.0
+            vec.extend([pad_val] * (k_int - len(vec)))
+        return vec
+
+    def get_variant_aesthetic(self, ch: str, k: int) -> float:
+        """Return geometric aesthetic quality score in `[0.0, 1.0]` for variant `k` of `ch`."""
+        vec = self.get_aesthetic_vector(ch)
+        if not vec:
+            return 1.0
         idx = max(0, min(int(k), len(vec) - 1))
         return float(vec[idx])
 

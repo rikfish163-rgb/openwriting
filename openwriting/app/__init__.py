@@ -18,6 +18,7 @@ from openwriting.app.server import (
     build_studio_html,
     create_http_server,
     launch_gradio_if_available,
+    render_sufficiency_card_html,
     serve_web_app,
 )
 
@@ -35,5 +36,6 @@ __all__ = [
     "build_studio_html",
     "create_http_server",
     "launch_gradio_if_available",
+    "render_sufficiency_card_html",
     "serve_web_app",
 ]

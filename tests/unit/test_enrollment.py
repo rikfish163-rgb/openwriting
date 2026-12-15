@@ -1362,7 +1362,14 @@ def test_phase3_closed_loop_tta_real_photo_and_owprofile_roundtrip(tmp_path: Pat
     from openwriting.models.motorflow import MotorFlowModel
 
     torch.manual_seed(123)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_cuda = False
+    if torch.cuda.is_available():
+        try:
+            free_b, _ = torch.cuda.mem_get_info()
+            use_cuda = free_b > 1_500_000_000
+        except Exception:
+            use_cuda = False
+    device = torch.device("cuda" if use_cuda else "cpu")
 
     # Use user's real smartphone handwriting photo when available on disk; clean fallback otherwise.
     real_photo = Path(
@@ -1524,6 +1531,147 @@ def test_phase3_closed_loop_tta_real_photo_and_owprofile_roundtrip(tmp_path: Pat
     w_only, m_none = load_profile(prof_path2, device=device)
     assert m_none is None
     assert w_mf.equals(w_only, atol=0.0)
+
+
+def test_phase4_upload_sufficiency_forecaster_monotonic_and_calibration(tmp_path: Path) -> None:
+    """Verify Phase 4 upload-sufficiency forecaster: zero-prior, strict monotonicity, blur, multi-photo & calibration."""
+    import json
+    from PIL import Image, ImageFilter
+
+    from openwriting.enrollment import (
+        PENMANSHIP_CATEGORIES,
+        UploadSufficiencyReport,
+        evaluate_upload_sufficiency,
+        fit_sufficiency_calibration,
+    )
+
+    torch.manual_seed(77)
+    pipe = EnrollmentPipeline(preset="tiny", segmentation_mode="classical")
+    pipe.eval()
+
+    # 1. Zero-evidence ReferenceBatch returns exact zero coverage, zero ΔH, and grade D.
+    ref_zero = _make_clean_colored_reference_batch(batch_size=1, num_patches=0, seed=77)
+    with torch.no_grad():
+        w_zero, _ = pipe.encode(ref_zero, seed=42)
+    rep_zero = evaluate_upload_sufficiency(ref_zero, w_zero, motor_dictionary=pipe.motor_dictionary)
+    assert rep_zero.n_valid_chars == 0
+    assert rep_zero.n_lines == 0
+    assert rep_zero.primitive_coverage_pct == 0.0
+    assert rep_zero.entropy_reduction_bits == 0.0
+    assert rep_zero.image_quality_score == 0.0
+    assert rep_zero.confidence_grade == "D"
+    assert set(rep_zero.category_coverage.keys()) == set(PENMANSHIP_CATEGORIES)
+    assert all(v == 0.0 for v in rep_zero.category_coverage.values())
+    assert len(rep_zero.missing_categories) == 6
+    assert len(rep_zero.recommendations_zh) >= 1
+
+    # 2. Real-photo (or messy-photo fallback) N = 5 < 10 < 20 < 32 strict monotonicity sweep.
+    real_photo = Path(
+        "/home/dianrobot/.gemini/antigravity/brain/f5dfdac0-cbda-4617-acf2-e619d0d48ec4/"
+        ".user_uploaded/media_1797225641189_5732341a.jpg"
+    )
+    if real_photo.exists():
+        img = Image.open(real_photo).convert("RGB")
+    else:
+        img, _ = _make_messy_photo(num_chars=32, ink_rgb=(20, 24, 30), seed=77)
+
+    ref_full = pipe.preprocess(img)
+    valid_idx = torch.nonzero(ref_full.valid[0], as_tuple=False).squeeze(-1)
+    assert int(valid_idx.numel()) >= 24
+
+    budgets = [5, 10, 20, min(32, int(valid_idx.numel()))]
+    reports = []
+    for n_sub in budgets:
+        sub_valid = torch.zeros_like(ref_full.valid)
+        sub_valid[0, valid_idx[:n_sub]] = True
+        sub_ref = ReferenceBatch(
+            rgb=ref_full.rgb,
+            handwriting=ref_full.handwriting,
+            occlusion=ref_full.occlusion,
+            valid=sub_valid,
+            box_xyxy=ref_full.box_xyxy,
+            line_id=ref_full.line_id,
+            content_id=ref_full.content_id,
+            content_conf=ref_full.content_conf,
+            skeleton=ref_full.skeleton,
+            line_features=ref_full.line_features,
+            line_valid=ref_full.line_valid,
+        )
+        rep = pipe.assess_sufficiency(sub_ref)
+        reports.append(rep)
+        assert rep.n_valid_chars == n_sub
+        assert 0.0 <= rep.primitive_coverage_pct <= 100.0
+        assert 0.0 <= rep.image_quality_score <= 100.0
+        assert rep.expected_similarity_low_pct < rep.expected_similarity_high_pct
+        assert rep.confidence_grade in ("A", "B+", "B", "C", "D")
+        assert set(rep.category_coverage.keys()) == set(PENMANSHIP_CATEGORIES)
+        assert all(0.0 <= v <= 1.0 for v in rep.category_coverage.values())
+        assert len(rep.recommendations_zh) >= 1
+
+    # Strict monotonicity across N = 5 < 10 < 20 < 32:
+    for r_lo, r_hi in zip(reports[:-1], reports[1:]):
+        assert r_hi.primitive_coverage_pct > r_lo.primitive_coverage_pct, (
+            f"primitive_coverage did not strictly rise: {r_lo.primitive_coverage_pct} -> {r_hi.primitive_coverage_pct}"
+        )
+        assert r_hi.expected_similarity_low_pct > r_lo.expected_similarity_low_pct
+        assert r_hi.expected_similarity_high_pct > r_lo.expected_similarity_high_pct
+        assert r_hi.entropy_reduction_bits >= r_lo.entropy_reduction_bits
+
+    # JSON serialization round-trip preserves exact fields & Chinese recommendations.
+    rep_last = reports[-1]
+    rt_json = UploadSufficiencyReport.from_dict(json.loads(rep_last.to_json()))
+    assert rt_json == rep_last
+
+    # 3. Optical image quality sensitivity: heavily blurred photo scores strictly lower than crisp photo.
+    rep_sharp = pipe.assess_sufficiency(img)
+    rep_blur = pipe.assess_sufficiency(img.filter(ImageFilter.GaussianBlur(radius=3.5)))
+    assert rep_blur.image_quality_score < rep_sharp.image_quality_score - 10.0
+
+    # 4. Multi-photo sequence upload merges valid chars & raises expected similarity over single half-crop.
+    w_img, h_img = img.size
+    crop_left = img.crop((0, 0, w_img // 2, h_img))
+    crop_right = img.crop((w_img // 2, 0, w_img, h_img))
+    rep_one = pipe.assess_sufficiency(crop_left)
+    rep_two = pipe.assess_sufficiency([crop_left, crop_right])
+    assert rep_two.n_valid_chars > rep_one.n_valid_chars
+    assert rep_two.expected_similarity_low_pct > rep_one.expected_similarity_low_pct
+
+    # 5. Monotonic calibration fitting + JSON reload (`fit_sufficiency_calibration`).
+    calib_samples = [
+        {"n_valid_chars": 5, "primitive_coverage_pct": 25.0, "image_quality_score": 78.0, "entropy_reduction_bits": 10.0, "similarity_pct": 58.0},
+        {"n_valid_chars": 10, "primitive_coverage_pct": 42.0, "image_quality_score": 80.0, "entropy_reduction_bits": 30.0, "similarity_pct": 68.5},
+        {"n_valid_chars": 20, "primitive_coverage_pct": 60.0, "image_quality_score": 82.0, "entropy_reduction_bits": 80.0, "similarity_pct": 78.0},
+        {"n_valid_chars": 32, "primitive_coverage_pct": 72.0, "image_quality_score": 84.0, "entropy_reduction_bits": 140.0, "similarity_pct": 84.0},
+        {"n_valid_chars": 50, "primitive_coverage_pct": 86.0, "image_quality_score": 88.0, "entropy_reduction_bits": 280.0, "similarity_pct": 90.5},
+        {"n_valid_chars": 64, "primitive_coverage_pct": 93.0, "image_quality_score": 90.0, "entropy_reduction_bits": 420.0, "similarity_pct": 93.5},
+    ]
+    calib_file = tmp_path / "sufficiency_calib.json"
+    fitted = fit_sufficiency_calibration(calib_samples, calib_file)
+    assert calib_file.exists()
+    assert all(float(v) >= 0.0 for v in fitted["weights"].values())
+    assert fitted["fit_metrics"]["spearman_rho"] >= 0.95
+
+    rep_cal_5 = pipe.assess_sufficiency(
+        ReferenceBatch(
+            rgb=ref_full.rgb,
+            handwriting=ref_full.handwriting,
+            occlusion=ref_full.occlusion,
+            valid=torch.nn.functional.one_hot(valid_idx[:5], num_classes=ref_full.valid.shape[1]).any(dim=0, keepdim=True),
+            box_xyxy=ref_full.box_xyxy,
+            line_id=ref_full.line_id,
+            content_id=ref_full.content_id,
+            content_conf=ref_full.content_conf,
+            skeleton=ref_full.skeleton,
+            line_features=ref_full.line_features,
+            line_valid=ref_full.line_valid,
+        ),
+        calibration_path=calib_file,
+    )
+    rep_cal_full = pipe.assess_sufficiency(ref_full, calibration_path=calib_file)
+    assert rep_cal_full.calibration_source == "fitted_6_samples"
+    assert rep_cal_full.expected_similarity_low_pct > rep_cal_5.expected_similarity_low_pct
+    assert rep_cal_full.expected_similarity_high_pct > rep_cal_5.expected_similarity_high_pct
+
 
 
 

@@ -24,6 +24,7 @@ from openwriting.app import (
     parse_hex_or_rgb_to_linear,
     parse_plot_points_text,
     parse_table_csv,
+    render_sufficiency_card_html,
 )
 from openwriting.contracts import HAS_TORCH
 from scripts import demo_web
@@ -586,3 +587,167 @@ def test_casualness_dial_engine_ui_api_and_cli(tmp_path: Path) -> None:
         rep = json.loads((out_dir / f"{route}_gel_photo_validation.json").read_text(encoding="utf-8"))
         assert rep["validation_passed"] is True
         assert rep["metadata"]["casualness"] == pytest.approx(float(cas_str))
+
+
+def test_phase4_upload_sufficiency_engine_api_ui_templates_and_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    expected_cats = {
+        "横竖基础",
+        "撇捺舒展",
+        "折钩转角",
+        "复杂左右偏旁",
+        "上下包围结构",
+        "数字标点与连笔",
+    }
+
+    # 1. Verify Studio HTML5 UI markup (sufficiency card + /api/assess + built-in/custom templates)
+    html = build_studio_html()
+    assert "字迹充分度与预期相似度" in html
+    assert 'id="sufficiencyCard"' in html
+    assert "/api/assess" in html
+    assert "assessUploads()" in html
+    for tmpl_opt in ("full_lab_report", "vertical_slice", "lined_essay", "grid_notebook", "custom"):
+        assert f'value="{tmpl_opt}"' in html
+
+    real_photo = Path(
+        "/home/dianrobot/.gemini/antigravity/brain/f5dfdac0-cbda-4617-acf2-e619d0d48ec4/"
+        ".user_uploaded/media_1797225641189_5732341a.jpg"
+    )
+    using_real_photo = real_photo.is_file()
+    if using_real_photo:
+        photo_path = real_photo
+        photo_bytes = real_photo.read_bytes()
+    else:
+        photo_path = tmp_path / "sample_ref.png"
+        Image.fromarray(build_sample_reference_photo(seed=42)).save(photo_path, format="PNG")
+        photo_bytes = photo_path.read_bytes()
+
+    sample_buf = io.BytesIO()
+    Image.fromarray(build_sample_reference_photo(seed=7)).save(sample_buf, format="PNG")
+    sample_bytes = sample_buf.getvalue()
+
+    svc = OpenWritingEngine(preset="tiny", device="cpu")
+
+    # 2. Direct engine assess_reference_photos (single real photo + multi-photo)
+    report = svc.assess_reference_photos(photo_path, seed=42)
+    assert set(report["category_coverage"].keys()) == expected_cats
+    assert 0.0 <= report["expected_similarity_low_pct"] < report["expected_similarity_high_pct"] <= 100.0
+    assert report["confidence_grade"] in {"A", "B+", "B", "C", "D"}
+    assert len(report["recommendations_zh"]) >= 1
+    if HAS_TORCH:
+        from openwriting.enrollment import UploadSufficiencyReport
+
+        rt = UploadSufficiencyReport.from_dict(report)
+        assert rt.n_valid_chars == report["n_valid_chars"]
+        if using_real_photo:
+            assert report["n_valid_chars"] == 32
+            assert report["n_lines"] == 2
+
+    # Multi-photo upload assessment
+    report_multi = svc.assess_reference_photos([photo_bytes, sample_bytes], seed=42)
+    assert set(report_multi["category_coverage"].keys()) == expected_cats
+    if HAS_TORCH:
+        assert report_multi["n_valid_chars"] >= report["n_valid_chars"]
+
+    # Gradio HTML card renderer verification
+    card_html = render_sufficiency_card_html(report)
+    assert "字迹充分度与预期相似度" in card_html
+    assert f"评级 {report['confidence_grade']}" in card_html
+    for cat in expected_cats:
+        assert cat in card_html
+
+    # 3. Built-in lined_essay & grid_notebook presets + automatic upload_sufficiency in metadata
+    for tmpl_kind in ("lined_essay", "grid_notebook"):
+        res = svc.generate(
+            GenerationRequest(
+                template_kind=tmpl_kind,
+                reference_image_bytes=photo_bytes,
+                route="motorfield",
+                pen_type="gel",
+                ink_color="#141928",
+                output_mode="photo",
+                dpi=72,
+                seed=42,
+            )
+        )
+        assert res.validation["passed"] is True, f"{tmpl_kind}: {res.validation}"
+        assert res.png_bytes.startswith(b"\x89PNG")
+        assert res.metadata["reference_source"] == "user_upload"
+        assert res.metadata["reference_photo_count"] == 1
+        suff = res.metadata["upload_sufficiency"]
+        assert isinstance(suff, dict)
+        assert set(suff["category_coverage"].keys()) == expected_cats
+        if HAS_TORCH and using_real_photo:
+            assert suff["n_valid_chars"] == 32
+
+    # 4. Live HTTP POST /api/assess + POST /api/generate with uploaded photo + /api/presets
+    server = create_http_server(svc, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base_url}/api/presets", timeout=5) as resp:
+            presets = json.loads(resp.read().decode("utf-8"))
+            for tmpl_opt in ("full_lab_report", "vertical_slice", "lined_essay", "grid_notebook", "custom"):
+                assert tmpl_opt in presets["template_kinds"]
+
+        b64_photo = base64.b64encode(photo_bytes).decode("ascii")
+        for body_obj in ({"images_base64": [b64_photo], "seed": 42}, {"reference_base64": b64_photo}):
+            req_assess = urllib.request.Request(
+                f"{base_url}/api/assess",
+                data=json.dumps(body_obj).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_assess, timeout=30) as resp:
+                assert resp.status == 200
+                assessed = json.loads(resp.read().decode("utf-8"))
+                assert set(assessed["category_coverage"].keys()) == expected_cats
+                assert assessed["confidence_grade"] in {"A", "B+", "B", "C", "D"}
+                if HAS_TORCH and using_real_photo:
+                    assert assessed["n_valid_chars"] == 32
+
+        req_gen = urllib.request.Request(
+            f"{base_url}/api/generate",
+            data=json.dumps(
+                {
+                    "template_kind": "lined_essay",
+                    "reference_base64": b64_photo,
+                    "route": "motorfield",
+                    "output_mode": "photo",
+                    "dpi": 72,
+                    "seed": 42,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_gen, timeout=30) as resp:
+            assert resp.status == 200
+            gen_data = json.loads(resp.read().decode("utf-8"))
+            assert gen_data["validation"]["passed"] is True
+            assert gen_data["metadata"]["upload_sufficiency"]["confidence_grade"] in {"A", "B+", "B", "C", "D"}
+            if HAS_TORCH and using_real_photo:
+                assert gen_data["metadata"]["upload_sufficiency"]["n_valid_chars"] == 32
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    # 5. CLI --assess-only on the real user photo
+    capsys.readouterr()  # flush prior stdout
+    rc = demo_web.main(["--assess-only", "--reference", str(photo_path)])
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "字迹充分度与预期相似度评估摘要" in stdout
+    assert "预期相似度：" in stdout
+    assert "六大运笔类别：" in stdout
+    json_part = stdout.split("\n\n=== ")[0]
+    cli_report = json.loads(json_part)
+    assert set(cli_report["category_coverage"].keys()) == expected_cats
+    if HAS_TORCH and using_real_photo:
+        assert cli_report["n_valid_chars"] == 32
+        assert cli_report["n_lines"] == 2

@@ -53,10 +53,12 @@ from openwriting.contracts.validation import validate
 from openwriting.contracts.writer_posterior import WriterPosterior
 from openwriting.enrollment.pipeline import EnrollmentPipeline
 from openwriting.models.motorflow import (
+    AestheticTierSampler,
     MotorFlowConfig,
     MotorFlowModel,
     MotorFlowTrainConfig,
     VRAMProfiler,
+    compute_stroke_jerk_loss,
 )
 from openwriting.models.motorflow.colab_data import (
     ManifestTrainingCorpus,
@@ -95,7 +97,13 @@ class MotorFlowColabArgs:
     human_critic_ckpt: Optional[str] = None
     human_loss_weight: float = 0.80
     human_critic_warmup_steps: int = 150
+    jerk_weight: float = 0.15
+    aesthetic_manifest: Optional[str] = None
+    tier_s_weight: float = 3.0
+    tier_a_weight: float = 1.0
+    tier_b_weight: float = 0.15
     rollout_ode_steps: int = 2
+    device: str = "auto"
     stage1_steps: int = 2000
     stage2_steps: int = 6000
     warmup_steps: int = 200
@@ -648,6 +656,7 @@ def _run_stage(
     val_provider: Optional[FrozenEnrollmentRefProvider] = None,
     enrollment: Optional[EnrollmentPipeline] = None,
     human_critic: Optional[Any] = None,
+    tier_sampler: Optional[AestheticTierSampler] = None,
 ) -> Dict[str, Any]:
     trainable = _set_stage_trainability(model, stage)
     model.train()
@@ -712,13 +721,16 @@ def _run_stage(
         accum_human = 0.0
         accum_p_human = 0.0
         human_micros = 0
+        accum_jerk = 0.0
+        jerk_micros = 0
 
-        # Cycle-style & Human-vs-AI critic run during FlowDiT / joint stages (not pure VAE stage)
+        # Cycle-style, Human-vs-AI critic & stroke jerk smoothness run during FlowDiT / joint stages
         w_cycle = (
             float(cfg.cycle_style_weight)
             if (stage in ("flow", "joint") and enrollment is not None and cfg.cycle_style_weight > 0.0)
             else 0.0
         )
+        w_jerk = float(cfg.jerk_weight) if (stage in ("flow", "joint") and cfg.jerk_weight > 0.0) else 0.0
         w_human = 0.0
         if stage in ("flow", "joint") and human_critic is not None and cfg.human_loss_weight > 0.0:
             if cfg.human_critic_warmup_steps <= 0:
@@ -727,7 +739,6 @@ def _run_stage(
                 w_human = float(cfg.human_loss_weight) * min(
                     1.0, float(step + 1) / float(cfg.human_critic_warmup_steps)
                 )
-        need_rollout = (w_cycle > 0.0 or w_human > 0.0)
 
         for micro in range(grad_accum):
             sample_idx = (global_step_offset + step) * grad_accum + micro
@@ -736,9 +747,20 @@ def _run_stage(
                 cfg.mixed_doc_ratio > 0.0 and float(rng.random()) < cfg.mixed_doc_ratio
             )
             if use_mixed or train_provider is None:
-                graph, motor_ir, writer = corpus.sample_train(sample_idx, device=device)
+                if (not use_mixed) and corpus.train_examples and tier_sampler is not None:
+                    ex_idx = tier_sampler.sample_index(rng)
+                    ex = corpus.train_examples[ex_idx]
+                    graph = ex.graph
+                    motor_ir = ex.motor_ir
+                    writer = ex.writer.to_torch(device=device)
+                else:
+                    graph, motor_ir, writer = corpus.sample_train(sample_idx, device=device)
             else:
-                ex_idx = int(rng.integers(0, len(corpus.train_examples)))
+                ex_idx = (
+                    tier_sampler.sample_index(rng)
+                    if tier_sampler is not None
+                    else int(rng.integers(0, len(corpus.train_examples)))
+                )
                 ex = corpus.train_examples[ex_idx]
                 graph = ex.graph
                 motor_ir = ex.motor_ir
@@ -756,7 +778,7 @@ def _run_stage(
 
             step_loss = losses["loss"]
 
-            # Phase 3 differentiable 2-step rollout -> Frozen Enrollment cycle-style + HumanCritic
+            # Phase 3/4 differentiable 2-step rollout -> Frozen Enrollment cycle-style + HumanCritic + Jerk reg
             do_cycle = (
                 w_cycle > 0.0
                 and enrollment is not None
@@ -764,7 +786,8 @@ def _run_stage(
                 and train_provider is not None
             )
             do_human = (w_human > 0.0 and human_critic is not None)
-            if (do_cycle or do_human) and motor_ir.num_segments > 0:
+            do_jerk = (w_jerk > 0.0)
+            if (do_cycle or do_human or do_jerk) and motor_ir.num_segments > 0:
                 if use_bf16:
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                         rollout = model.rollout_differentiable(
@@ -783,6 +806,16 @@ def _run_stage(
                         seed=cfg.seed + sample_idx,
                     )
                 with torch.amp.autocast("cuda", enabled=False):
+                    if do_jerk:
+                        l_jerk = compute_stroke_jerk_loss(
+                            rollout["bezier_mm"],
+                            rollout["stroke_id"],
+                            rollout["operation"],
+                            rollout["node_id"],
+                        )
+                        step_loss = step_loss + w_jerk * l_jerk.float()
+                        accum_jerk += float(l_jerk.detach().item())
+                        jerk_micros += 1
                     if do_cycle:
                         pred_ref = render_differentiable_reference_batch(
                             graph,
@@ -854,6 +887,7 @@ def _run_stage(
             "cycle_style_cos": accum_cycle_cos / float(max(cycle_micros, 1)),
             "loss_human": accum_human / float(max(human_micros, 1)),
             "p_human_train": accum_p_human / float(max(human_micros, 1)),
+            "loss_jerk": accum_jerk / float(max(jerk_micros, 1)),
             "w_human": w_human,
             "lr": float(scheduler.get_last_lr()[0]),
             "grad_norm": grad_norm,
@@ -897,6 +931,7 @@ def _run_stage(
                 f"loss={accum_loss:.4f} flow={accum_flow:.4f} vae={accum_vae:.4f} "
                 f"cyc={rec['loss_cycle_style']:.4f}(cos={rec['cycle_style_cos']:.3f}) "
                 f"l_hum={rec['loss_human']:.4f}(p={rec['p_human_train']:.3f}) "
+                f"jerk={rec['loss_jerk']:.4f} "
                 f"lr={rec['lr']:.2e} vram={vram['peak_allocated_mb']:.0f}MB "
                 f"sps={steps_per_sec:.2f}{val_str}",
                 flush=True,
@@ -969,6 +1004,7 @@ def _run_stage(
         "final_loss_style_reg": history[-1]["loss_style_reg"] if history else 0.0,
         "final_loss_cycle_style": history[-1]["loss_cycle_style"] if history else 0.0,
         "final_loss_human": history[-1]["loss_human"] if history else 0.0,
+        "final_loss_jerk": history[-1]["loss_jerk"] if history else 0.0,
         "best_loss": best_loss,
         "steps_per_sec": steps_done / elapsed_sec,
         "samples_per_sec": samples_seen / elapsed_sec,
@@ -1022,10 +1058,28 @@ def _run_stage(
     return stage_summary
 
 
+def _resolve_train_device(requested: str, *, smoke: bool = False) -> torch.device:
+    req = str(requested or "auto").strip().lower()
+    if req == "cpu":
+        return torch.device("cpu")
+    if req == "cuda":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        if smoke:
+            try:
+                free_b, _ = torch.cuda.mem_get_info()
+                if free_b < 1_000_000_000:
+                    return torch.device("cpu")
+            except Exception:
+                pass
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
 def run_motorflow_colab(cfg: MotorFlowColabArgs) -> Dict[str, Any]:
     """Execute full or smoke MotorFlow training with resumable checkpointing."""
     seed_everything(cfg.seed)
-    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    device = _resolve_train_device(cfg.device, smoke=cfg.smoke)
 
     tmp_ctx = None
     if cfg.smoke:
@@ -1067,6 +1121,29 @@ def run_motorflow_colab(cfg: MotorFlowColabArgs) -> Dict[str, Any]:
                 cfg.human_critic_ckpt = str(hc_p)
             except Exception:
                 pass
+        if cfg.aesthetic_manifest is None and corpus.train_examples:
+            tiers_cycle = ("Tier-S", "Tier-A", "Tier-A", "Tier-B")
+            w_tiers: Dict[str, str] = {}
+            w_weights: Dict[str, float] = {}
+            w_map = {"Tier-S": cfg.tier_s_weight, "Tier-A": cfg.tier_a_weight, "Tier-B": cfg.tier_b_weight}
+            for idx_e, ex in enumerate(corpus.train_examples):
+                wid = str(ex.writer_id or f"smoke_w_{idx_e}")
+                t_lbl = tiers_cycle[idx_e % len(tiers_cycle)]
+                w_tiers[wid] = t_lbl
+                w_weights[wid] = float(w_map[t_lbl])
+            aes_p = smoke_root / "aesthetic_tiers_smoke.json"
+            aes_p.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "openwriting.aesthetic_tiers.v1",
+                        "writer_tiers": w_tiers,
+                        "writer_weights": w_weights,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            cfg.aesthetic_manifest = str(aes_p)
     else:
         output_dir = Path(cfg.output_dir)
         corpus = ManifestTrainingCorpus.from_manifests_or_raw(
@@ -1150,11 +1227,20 @@ def run_motorflow_colab(cfg: MotorFlowColabArgs) -> Dict[str, Any]:
             else None
         )
 
+        tier_sampler = AestheticTierSampler(
+            corpus.train_examples,
+            cfg.aesthetic_manifest,
+            tier_s_weight=cfg.tier_s_weight,
+            tier_a_weight=cfg.tier_a_weight,
+            tier_b_weight=cfg.tier_b_weight,
+        )
+
         print(
-            f"[MotorFlow P3] preset={cfg.preset} stage={cfg.stage} device={device} "
+            f"[MotorFlow P4] preset={cfg.preset} stage={cfg.stage} device={device} "
             f"init_from={init_from_status} stroke_bank_entries={stroke_bank_entries} "
             f"enrollment={enrollment_status} human_critic={human_critic_status} "
-            f"corpus={corpus.summary()}",
+            f"aesthetic_tiers={tier_sampler.summary()['tier_counts']} "
+            f"jerk_weight={cfg.jerk_weight:.3f} corpus={corpus.summary()}",
             flush=True,
         )
 
@@ -1212,6 +1298,7 @@ def run_motorflow_colab(cfg: MotorFlowColabArgs) -> Dict[str, Any]:
                 val_provider=val_provider,
                 enrollment=enrollment,
                 human_critic=human_critic,
+                tier_sampler=tier_sampler,
             )
             stage_results[st_name] = res
             global_step_offset += st_steps
@@ -1244,6 +1331,8 @@ def run_motorflow_colab(cfg: MotorFlowColabArgs) -> Dict[str, Any]:
             "enrollment_status": enrollment_status,
             "enrollment_frozen_verified": enrollment_frozen_verified,
             "human_critic_status": human_critic_status,
+            "aesthetic_tiers": tier_sampler.summary(),
+            "jerk_weight": float(cfg.jerk_weight),
             "corpus": corpus.summary(),
             "stages": stage_results,
             "total_gpu_hours": gpu_hours,
@@ -1273,7 +1362,7 @@ def parse_args(argv: Optional[List[str]] = None) -> MotorFlowColabArgs:
     p.add_argument("--manifest-dir", type=str, default=None)
     p.add_argument("--train-manifest", type=str, default=None)
     p.add_argument("--val-manifest", type=str, default=None)
-    p.add_argument("--output-dir", type=str, default=str(DEFAULT_OUTPUT_DIR))
+    p.add_argument("--output-dir", "--out-dir", dest="output_dir", type=str, default=str(DEFAULT_OUTPUT_DIR))
     p.add_argument("--init-from", type=str, default=None)
     p.add_argument("--stroke-bank", type=str, default=None)
     p.add_argument("--enrollment-ckpt", type=str, default=None)
@@ -1283,7 +1372,13 @@ def parse_args(argv: Optional[List[str]] = None) -> MotorFlowColabArgs:
     p.add_argument("--human-critic-ckpt", type=str, default=None)
     p.add_argument("--human-loss-weight", type=float, default=0.80)
     p.add_argument("--human-critic-warmup-steps", type=int, default=150)
+    p.add_argument("--jerk-weight", type=float, default=0.15)
+    p.add_argument("--aesthetic-manifest", type=str, default=None)
+    p.add_argument("--tier-s-weight", type=float, default=3.0)
+    p.add_argument("--tier-a-weight", type=float, default=1.0)
+    p.add_argument("--tier-b-weight", type=float, default=0.15)
     p.add_argument("--rollout-ode-steps", type=int, default=2)
+    p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p.add_argument("--stage1-steps", type=int, default=2000)
     p.add_argument("--stage2-steps", type=int, default=6000)
     p.add_argument("--warmup-steps", type=int, default=200)

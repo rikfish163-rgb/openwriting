@@ -53,6 +53,17 @@ try:
         normalize_image_to_ink_strip,
     )
 
+    from openwriting.verification.preference_rm import (
+        AESTHETIC_CUE_NAMES,
+        DEFAULT_W_HUMAN,
+        DEFAULT_W_STYLE,
+        DualAxisPreferenceRM,
+        PreferenceRMConfig,
+        bradley_terry_dual_axis_loss,
+        extract_aesthetic_ink_cues,
+        load_preference_rm,
+    )
+
     __all__ += [
         "VerifierConfig",
         "SubCenterArcFace",
@@ -76,6 +87,14 @@ try:
         "make_causal_neat_counterfactual",
         "load_human_critic",
         "load_eval_human_detector",
+        "DEFAULT_W_HUMAN",
+        "DEFAULT_W_STYLE",
+        "AESTHETIC_CUE_NAMES",
+        "PreferenceRMConfig",
+        "DualAxisPreferenceRM",
+        "extract_aesthetic_ink_cues",
+        "load_preference_rm",
+        "bradley_terry_dual_axis_loss",
     ]
 except ImportError:  # pragma: no cover - PyTorch not installed in lightweight env
     pass

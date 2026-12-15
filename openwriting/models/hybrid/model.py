@@ -689,6 +689,7 @@ class MotorHybridModel(nn.Module):
                 "duration_ms": base_dur,
                 "operation": tgt["operation"].long(),
                 "node_id": tgt["node_id"].long(),
+                "stroke_id": tgt["stroke_id"].long(),
                 "raw_residual": torch.zeros((0, RESIDUAL_DIM), device=device, dtype=torch.float32),
             }
 
@@ -797,6 +798,7 @@ class MotorHybridModel(nn.Module):
             "duration_ms": new_dur,
             "operation": op_full,
             "node_id": nid_full,
+            "stroke_id": tgt["stroke_id"].long(),
             "raw_residual": raw_res,
         }
 

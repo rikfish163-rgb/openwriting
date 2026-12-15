@@ -41,9 +41,12 @@ from openwriting.contracts import (
 )
 from openwriting.renderer import (
     CameraConfig,
+    InkRefinerConfig,
+    NeuralInkRefiner,
     apply_camera_pipeline,
     apply_r2_tile,
     beer_lambert_composite,
+    build_refiner_input,
     composite_page_tiled,
     compute_surface_normal_map,
     derive_physical_velocity,
@@ -57,6 +60,7 @@ from openwriting.renderer import (
     read_pdf_all_page_sizes_mm,
     read_pdf_page_count,
     read_pdf_page_size_mm,
+    refine_r1_tile,
     render,
     render_counterfactual,
     render_counterfactual_tiles,
@@ -1105,11 +1109,11 @@ def test_u6_multipage_pdf_export(tmp_path: Path):
 
 
 def test_u6_gel_stroke_width_calibrated_slender_chinese_ratio():
-    """Verify #122 slender everyday Chinese student stroke-width calibration at 300 DPI:
-      - Gel pen:      0.24 - 0.30 mm visual core FWHM (~1/25 of 7mm Chinese glyph height)
-      - Ballpoint:    0.20 - 0.26 mm visual width
-      - Fountain pen: 0.34 - 0.44 mm broad-axis visual width
-      - Pencil:       0.32 - 0.40 mm upright visual width
+    """Verify #231 Phase 4 R1.5 authentic 0.5mm gel-pen & 4-instrument stroke widths at 300 DPI:
+      - Gel pen:      0.34 - 0.38 mm visual core FWHM (silky 0.5mm black gel pen)
+      - Ballpoint:    0.25 - 0.31 mm visual width (~0.28 mm)
+      - Fountain pen: 0.38 - 0.46 mm broad-axis visual width (~0.42 mm)
+      - Pencil:       0.32 - 0.40 mm upright visual width (~0.36 mm)
     """
     horiz = _make_motor_ir_from_segments(
         [np.array([[2.0, 5.0], [5.0, 5.0], [8.0, 5.0], [11.0, 5.0]], dtype=np.float32)],
@@ -1151,9 +1155,152 @@ def test_u6_gel_stroke_width_calibrated_slender_chinese_ratio():
     w_fp = _measure_visual_fwhm_mm(PenType.FOUNTAIN, (0.03, 0.07, 0.22))
     w_pen = _measure_visual_fwhm_mm(PenType.PENCIL, (0.05, 0.05, 0.055))
 
-    assert 0.24 <= w_gel <= 0.30, f"Gel FWHM {w_gel:.3f} mm outside 0.24-0.30 mm"
-    assert 0.20 <= w_bp <= 0.26, f"Ballpoint FWHM {w_bp:.3f} mm outside 0.20-0.26 mm"
-    assert 0.34 <= w_fp <= 0.44, f"Fountain broad FWHM {w_fp:.3f} mm outside 0.34-0.44 mm"
+    assert 0.34 <= w_gel <= 0.38, f"Gel FWHM {w_gel:.3f} mm outside 0.34-0.38 mm"
+    assert 0.25 <= w_bp <= 0.31, f"Ballpoint FWHM {w_bp:.3f} mm outside 0.25-0.31 mm"
+    assert 0.38 <= w_fp <= 0.46, f"Fountain broad FWHM {w_fp:.3f} mm outside 0.38-0.46 mm"
     assert 0.32 <= w_pen <= 0.40, f"Pencil upright FWHM {w_pen:.3f} mm outside 0.32-0.40 mm"
+
+
+# ---------------------------------------------------------------------------
+# 10. Phase 4 R1.5 Gel Kinematics (顿笔 / Corner Pooling / 收笔出锋) & NeuralInkRefiner
+# ---------------------------------------------------------------------------
+
+def test_r15_gel_entry_press_corner_pooling_and_exit_taper():
+    """Verify #231 R1.5 fluent gel-pen stroke profile:
+      1. Subtle entry press (起笔顿笔): wider (~1.08-1.25x) & richer ink over first 8% vs mid-stroke.
+      2. Curvature-coupled corner pooling on 2-segment 横折 corner (darker corner than straight mid-segments).
+      3. Graceful velocity-tapered exit flick (收笔出锋): narrows smoothly toward ~0.55x over last 14%
+         with crisp high-contrast jet-black ink.
+    """
+    mat = _make_material(PenType.GEL, ink_rgb_linear=(0.025, 0.025, 0.030))
+    dpi = 508.0
+    px_mm = 25.4 / dpi  # 0.05 mm/px
+
+    # (a) Entry press (顿笔) & exit flick (收笔出锋) along a 20 mm horizontal stroke
+    stroke = _make_motor_ir_from_segments(
+        [np.array([[4.0, 8.0], [10.0, 8.0], [17.0, 8.0], [24.0, 8.0]], dtype=np.float32)],
+        stroke_ids=[0],
+        durations_ms=[200.0],
+        pressures=[np.array([0.65, 0.60, 0.58, 0.35], dtype=np.float32)],
+        tilts=[np.zeros((4, 2), dtype=np.float32)],
+    )
+    out = render_r1_motor_ir_tile(
+        stroke, mat, tile_origin_mm=(0.0, 4.0), tile_size_px=(160, 560), dpi=dpi, seed=42
+    )
+
+    def _eff_width_mm(col: int) -> float:
+        luma = out.rgb_linear[:, :, col].mean(dim=0)
+        paper = float(luma[:12].mean().item())
+        ab = torch.clamp(paper - luma, min=0.0)
+        peak = float(ab.max().item())
+        above = (ab >= 0.5 * peak).nonzero(as_tuple=False).squeeze(-1)
+        i0, i1 = int(above[0].item()), int(above[-1].item())
+        half = 0.5 * peak
+        left = i0 - (float(ab[i0].item()) - half) / max(float(ab[i0].item() - ab[max(i0 - 1, 0)].item()), 1e-6)
+        right = i1 + (float(ab[i1].item()) - half) / max(float(ab[i1].item() - ab[min(i1 + 1, len(ab) - 1)].item()), 1e-6)
+        return (right - left) * px_mm
+
+    # x=4.6mm (~3% arc length -> entry press), x=14.0mm (50% mid), x=23.5mm (~97.5% exit flick)
+    col_entry = int(round(4.6 / px_mm))
+    col_mid = int(round(14.0 / px_mm))
+    col_exit = int(round(23.5 / px_mm))
+
+    w_entry = _eff_width_mm(col_entry)
+    w_mid = _eff_width_mm(col_mid)
+    w_exit = _eff_width_mm(col_exit)
+
+    assert w_entry > w_mid * 1.06, f"Expected entry press 顿笔 wider than mid ({w_entry:.3f} vs {w_mid:.3f} mm)"
+    assert w_entry < w_mid * 1.32, f"Entry press 顿笔 too bloated ({w_entry:.3f} vs {w_mid:.3f} mm)"
+    assert 0.42 * w_mid <= w_exit <= 0.68 * w_mid, (
+        f"Expected exit flick 收笔出锋 ~0.55x mid ({w_exit:.3f} vs {w_mid:.3f} mm, ratio={w_exit/w_mid:.2f})"
+    )
+    # Crisp high-contrast dark core at both mid-stroke and tapered exit
+    cy = int(out.density[:, col_mid].argmax().item())
+    assert float(out.rgb_linear[:, cy, col_mid].mean().item()) <= 0.08
+    assert float(out.rgb_linear[:, cy, col_exit].mean().item()) <= 0.12
+
+    # (b) 2-segment 横折 corner pooling: sharp 90-deg join deposits richer ink than straight mid-arm
+    corner_ir = _make_motor_ir_from_segments(
+        [
+            np.array([[4.0, 6.0], [7.0, 6.0], [10.0, 6.0], [13.0, 6.0]], dtype=np.float32),
+            np.array([[13.0, 6.0], [13.0, 9.0], [13.0, 12.0], [13.0, 15.0]], dtype=np.float32),
+        ],
+        stroke_ids=[0, 0],
+        durations_ms=[110.0, 110.0],
+        pressures=[np.full((4,), 0.60, dtype=np.float32)] * 2,
+    )
+    out_c = render_r1_motor_ir_tile(
+        corner_ir, mat, tile_origin_mm=(0.0, 0.0), tile_size_px=(200, 200), dpi=254.0, seed=42
+    )
+    # Corner at (13.0, 6.0) -> (row=60, col=130); straight arm mid at (8.5, 6.0) -> (row=60, col=85)
+    d_corner = float(out_c.density[58:63, 128:133].max().item())
+    d_straight = float(out_c.density[58:63, 82:88].max().item())
+    assert d_corner > d_straight * 1.18, f"Expected corner pooling > straight mid ({d_corner:.3f} vs {d_straight:.3f})"
+
+
+def test_neural_ink_refiner_budget_exact_identity_and_pipeline_hook():
+    """Verify #231 NeuralInkRefiner parameter budget (~4-6M full), exact zero-init identity
+    on arbitrary (H, W) shapes, pipeline hook `render(..., refiner=...)`, and autograd flow.
+    """
+    # 1. Parameter budget check: full in [4M, 6M], smoke compact (< 300K)
+    ref_full = NeuralInkRefiner(preset="full")
+    n_full = ref_full.num_parameters()
+    assert 4_000_000 <= n_full <= 6_000_000, f"NeuralInkRefiner full params {n_full:,} outside 4-6M"
+
+    ref_smoke = NeuralInkRefiner(preset="smoke")
+    n_smoke = ref_smoke.num_parameters()
+    assert 50_000 <= n_smoke <= 300_000, f"NeuralInkRefiner smoke params {n_smoke:,} unexpected"
+
+    # 2. Exact bit-for-bit identity at initialization (both even & odd non-multiple-of-4 shapes!)
+    ref_smoke.eval()
+    for shape in ((2, 4, 32, 48), (1, 4, 37, 53)):
+        x = torch.rand(shape, dtype=torch.float32)
+        with torch.no_grad():
+            y = ref_smoke(x)
+        assert y.shape == (shape[0], 1, shape[2], shape[3])
+        max_diff = float((y - x[:, 0:1]).abs().max().item())
+        assert max_diff == 0.0, f"Expected exact zero-init identity on {shape}, got max diff {max_diff}"
+
+    # 3. Pipeline hook `render(..., refiner=...)`: exact identity at init in print mode
+    seg = _make_motor_ir_from_segments(
+        [np.array([[4.0, 8.0], [10.0, 6.0], [16.0, 12.0], [22.0, 10.0]], dtype=np.float32)],
+        page_size_mm=(30.0, 20.0),
+    )
+    mat = _make_material(PenType.GEL, ink_rgb_linear=(0.025, 0.025, 0.030))
+    res_base = render(seg, mat, mode="print", dpi=100, seed=42, page_size_mm=(30.0, 20.0))
+    res_ref = render(seg, mat, mode="print", dpi=100, seed=42, page_size_mm=(30.0, 20.0), refiner=ref_smoke)
+    assert res_base.metadata["used_refiner"] is False
+    assert res_ref.metadata["used_refiner"] is True
+    assert float((res_base.rgb_linear - res_ref.rgb_linear).abs().max().item()) == 0.0
+    assert np.array_equal(res_base.image_uint8, res_ref.image_uint8)
+
+    # 4. Kinematic input packing & differentiable gradient flow through `render_counterfactual_tiles`
+    r1_tile = render_r1_motor_ir_tile(
+        seg, mat, tile_origin_mm=(0.0, 0.0), tile_size_px=(48, 64), dpi=72.0, return_kinematic_maps=True
+    )
+    assert r1_tile.pressure_map is not None and r1_tile.speed_map is not None
+    ref_in = build_refiner_input(r1_tile)
+    assert ref_in.shape == (1, 4, 48, 64)
+    assert float(r1_tile.pressure_map.max().item()) > 0.3
+    assert float(r1_tile.speed_map.max().item()) > 0.3
+
+    # Perturb final conv slightly to verify clean gradients into both out_conv & deep ConvNeXt blocks
+    ref_train = NeuralInkRefiner(preset="smoke")
+    with torch.no_grad():
+        ref_train.out_conv.weight.fill_(0.02)
+    tiles = render_counterfactual_tiles(
+        seg,
+        [mat],
+        tile_origin_mm=(0.0, 0.0),
+        tile_size_px=(48, 64),
+        dpi=72.0,
+        apply_camera=False,
+        refiner=ref_train,
+    )
+    loss = tiles.mean()
+    loss.backward()
+    assert ref_train.out_conv.weight.grad is not None and float(ref_train.out_conv.weight.grad.abs().sum().item()) > 0.0
+    assert ref_train.stem.weight.grad is not None and float(ref_train.stem.weight.grad.abs().sum().item()) > 0.0
+
 
 

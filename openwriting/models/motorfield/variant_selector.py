@@ -241,6 +241,7 @@ class VariantSelector(nn.Module):
         force_canonical: bool = False,
         neatness: Optional[float] = None,
         cursiveness_scores: Optional[Sequence[Sequence[float]]] = None,
+        aesthetic_scores: Optional[Sequence[Sequence[float]]] = None,
     ) -> Tuple[List[int], torch.Tensor]:
         """Select one variant index per node for a single document (B=1).
 
@@ -254,6 +255,7 @@ class VariantSelector(nn.Module):
             force_canonical: if True (E04 ablation), forces k=0 for all nodes
             neatness: optional writer regularity index in [0, 1] matching variant cursiveness
             cursiveness_scores: optional per-node per-variant geometric cursiveness in [0, 1]
+            aesthetic_scores: optional per-node per-variant aesthetic quality in [0, 1]
 
         Returns:
             (selected_indices: list[int], logits: Tensor[1, M, K])
@@ -265,9 +267,11 @@ class VariantSelector(nn.Module):
         k_max = max(len(v) for v in candidate_variants)
         feats_np = np.zeros((1, m_nodes, k_max, VARIANT_GEOM_FEAT_DIM), dtype=np.float32)
         curs_np = np.zeros((m_nodes, k_max), dtype=np.float32)
+        aes_np = np.ones((m_nodes, k_max), dtype=np.float32)
         valid_mask = torch.zeros((1, m_nodes, k_max), dtype=torch.bool, device=node_emb.device)
         for i, v_list in enumerate(candidate_variants):
             c_row = cursiveness_scores[i] if (cursiveness_scores is not None and i < len(cursiveness_scores)) else None
+            a_row = aesthetic_scores[i] if (aesthetic_scores is not None and i < len(aesthetic_scores)) else None
             for k, proto in enumerate(v_list):
                 feats_np[0, i, k] = extract_variant_geometry_features(proto)
                 valid_mask[0, i, k] = True
@@ -275,6 +279,10 @@ class VariantSelector(nn.Module):
                     curs_np[i, k] = float(c_row[k])
                 else:
                     curs_np[i, k] = float(getattr(proto, "cursiveness_score", 0.0))
+                if a_row is not None and k < len(a_row):
+                    aes_np[i, k] = float(a_row[k])
+                else:
+                    aes_np[i, k] = float(getattr(proto, "aesthetic_quality", 1.0))
 
         variant_feats = torch.from_numpy(feats_np).to(device=node_emb.device, dtype=node_emb.dtype)
         logits = self.score_variants(node_emb, state_emb, writer_cond, variant_feats)
@@ -285,6 +293,14 @@ class VariantSelector(nn.Module):
 
         eff_temp = float(temperature)
         sample_logits = logits[0]
+
+        # Phase 4: Explicit aesthetic quality bonus + low-quality suppression (suppresses broken/jagged
+        # CASIA/MathWriting clusters while preserving writer-matched fluent human variants!)
+        if k_max > 1:
+            aes_t = torch.from_numpy(aes_np).to(device=sample_logits.device, dtype=sample_logits.dtype)
+            aes_bonus = 3.2 * (aes_t - 0.5) - 3.5 * (0.45 - aes_t).clamp_min(0.0)
+            sample_logits = sample_logits + torch.where(valid_mask[0], aes_bonus, torch.zeros_like(aes_bonus))
+
         if neatness is not None:
             n_val = max(0.0, min(1.0, float(neatness)))
             if k_max > 1:

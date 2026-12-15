@@ -1,5 +1,15 @@
 """Route A — MotorFlow: Structure-anchored MotorVAE + Rectified Flow DiT."""
 
+from openwriting.models.motorflow.aesthetic import (
+    DEFAULT_TIER_A_WEIGHT,
+    DEFAULT_TIER_B_WEIGHT,
+    DEFAULT_TIER_S_WEIGHT,
+    AestheticTierSampler,
+    AestheticTierStats,
+    compute_stroke_jerk_loss,
+    compute_stroke_jerk_numpy,
+    normalize_tier_label,
+)
 from openwriting.models.motorflow.colab_data import (
     ManifestTrainingCorpus,
     TrainingExample,
@@ -35,6 +45,11 @@ from openwriting.models.motorflow.train import (
 )
 
 __all__ = [
+    "AestheticTierSampler",
+    "AestheticTierStats",
+    "DEFAULT_TIER_A_WEIGHT",
+    "DEFAULT_TIER_B_WEIGHT",
+    "DEFAULT_TIER_S_WEIGHT",
     "FlowDiT",
     "FlowDiTConfig",
     "ManifestTrainingCorpus",
@@ -50,8 +65,11 @@ __all__ = [
     "build_graph_for_motor_ir",
     "build_smoke_manifest_corpus",
     "build_time_schedule",
+    "compute_stroke_jerk_loss",
+    "compute_stroke_jerk_numpy",
     "enforce_physical_dynamics",
     "load_checkpoint",
+    "normalize_tier_label",
     "pack_segment_features",
     "project_curve_to_anchors",
     "project_motor_ir_constraints",

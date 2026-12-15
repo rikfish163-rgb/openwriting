@@ -67,6 +67,15 @@ from openwriting.enrollment.reference_encoder import (
     ReferenceEncoderConfig,
     apply_drop_segment,
 )
+from openwriting.enrollment.sufficiency import (
+    DEFAULT_SUFFICIENCY_CALIBRATION,
+    PENMANSHIP_CATEGORIES,
+    UploadSufficiencyReport,
+    evaluate_upload_sufficiency,
+    fit_sufficiency_calibration,
+    load_sufficiency_calibration,
+    merge_reference_batches,
+)
 
 __all__ = [
     # Primary public API
@@ -131,4 +140,12 @@ __all__ = [
     "adapt_writer_posterior",
     "save_profile",
     "load_profile",
+    # Phase 4 Upload-Sufficiency & Expected-Similarity Forecaster
+    "PENMANSHIP_CATEGORIES",
+    "DEFAULT_SUFFICIENCY_CALIBRATION",
+    "UploadSufficiencyReport",
+    "load_sufficiency_calibration",
+    "fit_sufficiency_calibration",
+    "merge_reference_batches",
+    "evaluate_upload_sufficiency",
 ]

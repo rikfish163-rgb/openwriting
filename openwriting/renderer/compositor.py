@@ -26,6 +26,7 @@ from torch import Tensor
 
 from openwriting.renderer.camera import linear_to_srgb, srgb_to_linear
 from openwriting.renderer.graphite import paper_heightmap_mm
+from openwriting.renderer.ink_refiner import refine_r1_tile
 from openwriting.renderer.r1_deposition import (
     PEN_PENCIL,
     R1TileOutput,
@@ -284,6 +285,7 @@ def composite_page_tiled(
     specular_strength: float = 1.0,
     light_dir: tuple[float, float, float] = (-0.42, -0.35, 0.84),
     view_dir: tuple[float, float, float] = (0.05, 0.14, 0.99),
+    refiner: Any = None,
     return_intermediates: bool = False,
     dtype: torch.dtype = torch.float32,
     device: torch.device | str | None = None,
@@ -414,7 +416,10 @@ def composite_page_tiled(
                 paper_rgb_linear=bg_tile,
                 seed=seed,
                 cull_margin_mm=cull_margin_mm,
+                return_kinematic_maps=(refiner is not None),
             )
+            if refiner is not None:
+                r1_tile = refine_r1_tile(refiner, r1_tile, material, bg_tile)
 
             if tier == "r2":
                 r2_tile: R2TileOutput = apply_r2_tile(

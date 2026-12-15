@@ -501,6 +501,7 @@ class MotorFlowModel(nn.Module):
         w0 = writer_vec[0]
         target_curs = float(np.clip(1.0 - 1.15 * float(neatness), 0.0, 0.95))
         has_curs_vec = hasattr(self.stroke_bank, "get_cursiveness_vector")
+        has_aes_vec = hasattr(self.stroke_bank, "get_aesthetic_vector")
 
         for nid in mandatory:
             nt = int(graph.node_type[nid])
@@ -528,6 +529,13 @@ class MotorFlowModel(nn.Module):
                     elif neatness >= 0.50:
                         # Clean canonical preference when stroke_bank has no cursiveness API
                         v_logits[0] = v_logits[0] + 2.0 * (float(neatness) - 0.45)
+                    if has_aes_vec and ch:
+                        a_vec = np.asarray(
+                            self.stroke_bank.get_aesthetic_vector(ch, v_logits.shape[-1]),
+                            dtype=np.float32,
+                        )
+                        a_t = torch.from_numpy(a_vec).to(device=v_logits.device)
+                        v_logits = v_logits + 2.8 * (a_t - 0.5) - 3.0 * torch.clamp(0.45 - a_t, min=0.0)
                 v_probs = torch.softmax(v_logits, dim=-1).cpu().numpy()
             variant_idx = int(rng.choice(len(v_probs), p=v_probs))
 
@@ -931,6 +939,7 @@ class MotorFlowModel(nn.Module):
                 "pressure": torch.zeros((0, 4), device=device, dtype=torch.float32),
                 "operation": torch.zeros((0,), device=device, dtype=torch.long),
                 "node_id": torch.zeros((0,), device=device, dtype=torch.long),
+                "stroke_id": torch.zeros((0,), device=device, dtype=torch.long),
             }
 
         graph_enc = self.graph_encoder(graph)
@@ -1005,11 +1014,13 @@ class MotorFlowModel(nn.Module):
         pred_press = torch.where(
             is_air.unsqueeze(-1), torch.zeros_like(press_pred), press_pred.clamp(0.05, 1.0)
         )
+        sid_t = torch.from_numpy(target_motor_ir.stroke_id.astype(np.int64)).to(device=device)
         return {
             "bezier_mm": pred_bez,
             "pressure": pred_press,
             "operation": op_t,
             "node_id": nid_t,
+            "stroke_id": sid_t,
         }
 
     def compute_training_loss(

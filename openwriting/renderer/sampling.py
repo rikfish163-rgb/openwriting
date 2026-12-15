@@ -670,6 +670,35 @@ def sample_motor_ir(
             per_seg_prog[local_i] = (offsets[gi] + cum_i) / (stroke_total + eps_len)
             per_seg_slen[local_i] = stroke_total.expand_as(aw_i)
 
+        # Detect genuine multi-segment calligraphic corners (e.g. 横折 / 竖勾) sharing a stroke_id.
+        # On smooth C1 de Casteljau splits, t_end == t_start -> turn == 0 -> exact zero perturbation!
+        # On sharp bends (> ~28 deg) with touching endpoints (< 0.8 mm), inject a resampling-invariant
+        # physical-arc-length corner curvature pulse so R1 deposits authentic 转折顿笔 corner ink.
+        if len(seg_indices) >= 2:
+            corner_sigma_mm = 0.42
+            for gi in range(len(seg_indices) - 1):
+                ia = seg_indices[gi]
+                ib = seg_indices[gi + 1]
+                gap_sq = ((per_seg_pos[ib][0] - per_seg_pos[ia][-1]) ** 2).sum()
+                if float(gap_sq.detach().item()) < 0.64:  # < 0.8 mm touching joint
+                    t_end = per_seg_tan[ia][-1]
+                    t_start = per_seg_tan[ib][0]
+                    turn = torch.clamp(1.0 - (t_end * t_start).sum(), min=0.0, max=2.0)
+                    excess = torch.clamp(turn - 0.12, min=0.0)
+                    if float(excess.detach().item()) > 0.0:
+                        corner_amp = 4.2 * (excess * excess) / (excess + 0.15)
+                        aw_a = per_seg_arc[ia]
+                        cum_a = torch.cumsum(aw_a, dim=0) - 0.5 * aw_a
+                        dist_a = torch.clamp(seg_lengths[ia] - cum_a, min=0.0)
+                        per_seg_curv[ia] = per_seg_curv[ia] + corner_amp * torch.exp(
+                            -((dist_a / corner_sigma_mm) ** 2)
+                        )
+                        aw_b = per_seg_arc[ib]
+                        dist_b = torch.clamp(torch.cumsum(aw_b, dim=0) - 0.5 * aw_b, min=0.0)
+                        per_seg_curv[ib] = per_seg_curv[ib] + corner_amp * torch.exp(
+                            -((dist_b / corner_sigma_mm) ** 2)
+                        )
+
     m_counts = torch.tensor(m_list, dtype=torch.long, device=device)
     seg_idx_flat = torch.repeat_interleave(active_indices, m_counts)
     sid_flat = torch.repeat_interleave(sid_a, m_counts)

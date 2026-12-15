@@ -33,6 +33,12 @@ from openwriting.enrollment.material_estimator import MaterialEstimator
 from openwriting.enrollment.motor_dictionary import MotorDictionary
 from openwriting.enrollment.preprocess import ImageLike, ReferencePreprocessor
 from openwriting.enrollment.reference_encoder import ReferenceEncoder, ReferenceEncoderConfig
+from openwriting.enrollment.sufficiency import (
+    UploadSufficiencyReport,
+    evaluate_upload_sufficiency,
+    fit_sufficiency_calibration,
+    merge_reference_batches,
+)
 
 
 @contextmanager
@@ -200,6 +206,40 @@ class EnrollmentPipeline(nn.Module):
         target_dev = device if device is not None else next(self.parameters()).device
         return load_profile(path, device=target_dev)
 
+    def assess_sufficiency(
+        self,
+        images: Union[ReferenceBatch, ImageLike, Sequence[ImageLike]],
+        *,
+        posterior: Optional[WriterPosterior] = None,
+        calibration_path: Optional[Union[str, Path]] = None,
+        seed: Optional[int] = 42,
+    ) -> UploadSufficiencyReport:
+        """Assess upload sufficiency & forecast expected similarity for one or more user photos."""
+        with _deterministic_seed(seed):
+            if isinstance(images, ReferenceBatch):
+                ref_batch = images
+            elif isinstance(images, (list, tuple)):
+                if not images:
+                    raise ValueError("assess_sufficiency received an empty sequence of images.")
+                per_photo = [self.preprocess(img) for img in images]
+                ref_batch = merge_reference_batches(per_photo)
+            else:
+                ref_batch = self.preprocess(images)
+
+            if posterior is None:
+                with torch.no_grad():
+                    writer_post = self.reference_encoder(ref_batch)
+                assert isinstance(writer_post, WriterPosterior)
+            else:
+                writer_post = posterior
+
+        return evaluate_upload_sufficiency(
+            ref_batch,
+            writer_post,
+            calibration_path=calibration_path,
+            motor_dictionary=self.motor_dictionary,
+        )
+
     def forward(
         self,
         reference: Union[ReferenceBatch, ImageLike],
@@ -307,4 +347,7 @@ __all__ = [
     "adapt_writer_posterior",
     "save_profile",
     "load_profile",
+    "UploadSufficiencyReport",
+    "evaluate_upload_sufficiency",
+    "fit_sufficiency_calibration",
 ]

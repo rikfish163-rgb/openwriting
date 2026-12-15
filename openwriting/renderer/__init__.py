@@ -31,6 +31,12 @@ from openwriting.renderer.graphite import (
     paper_heightmap_mm,
     render_graphite_tile,
 )
+from openwriting.renderer.ink_refiner import (
+    InkRefinerConfig,
+    NeuralInkRefiner,
+    build_refiner_input,
+    refine_r1_tile,
+)
 from openwriting.renderer.pdf_export import (
     export_multipage_pdf,
     export_print_pdf,
@@ -132,6 +138,11 @@ __all__ = [
     "GraphiteOutput",
     "paper_heightmap_mm",
     "render_graphite_tile",
+    # Optional R1.5 neural ink refiner
+    "InkRefinerConfig",
+    "NeuralInkRefiner",
+    "build_refiner_input",
+    "refine_r1_tile",
     # Tier R2 + Camera
     "R2TileOutput",
     "kubelka_munk_ks_from_color",
