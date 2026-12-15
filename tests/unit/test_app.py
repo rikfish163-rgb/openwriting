@@ -775,3 +775,16 @@ def test_checkpoint_registry_prefers_phase4_grpo(tmp_path: Path) -> None:
 
     assert reg.find_checkpoint("motorflow") == mf_grpo
     assert reg.find_checkpoint("motorhybrid") == hyb_grpo
+
+
+def test_studio_html_bilingual_zh_en_toggle() -> None:
+    html = build_studio_html()
+    assert 'id="langToggle"' in html
+    assert "setLang('zh')" in html
+    assert "setLang('en')" in html
+    assert "开启笔迹临时微调（Latent TTA）" in html
+    assert "Enable Latent TTA" in html
+    assert "1. 笔迹录入（建议 20–50 字）" in html
+    assert "1. Writer Enrollment (20–50 chars)" in html
+    assert "生成手写文档" in html
+    assert "Synthesize Handwritten Document" in html

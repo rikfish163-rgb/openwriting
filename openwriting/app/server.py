@@ -167,10 +167,24 @@ def build_studio_html() -> str:
   }}
   header {{
     background: var(--ink); color: #f8fafc; padding: 14px 22px;
-    display: flex; justify-content: space-between; align-items: center;
+    display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap;
   }}
   header h1 {{ margin: 0; font-size: 18px; letter-spacing: 0.3px; }}
   header .tag {{ font-size: 12px; color: #93c5fd; }}
+  .header-right {{ display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }}
+  .lang-switch {{
+    display: inline-flex; border: 1px solid #334155; border-radius: 999px;
+    background: #0f172a; padding: 2px; gap: 2px;
+  }}
+  .lang-btn {{
+    border: none; background: transparent; color: #cbd5e1; font-size: 12px; font-weight: 600;
+    padding: 4px 10px; border-radius: 999px; cursor: pointer; transition: all 0.15s ease;
+  }}
+  .lang-btn.active {{ background: #2563eb; color: #ffffff; }}
+  .lang-btn:hover:not(.active) {{ color: #ffffff; }}
+  .field-hint {{
+    font-size: 11.5px; color: var(--muted); line-height: 1.45; margin-top: 4px;
+  }}
   .layout {{
     display: grid; grid-template-columns: 430px 1fr; gap: 18px;
     max-width: 1440px; margin: 18px auto; padding: 0 18px 28px;
@@ -261,145 +275,362 @@ def build_studio_html() -> str:
 <body>
 <header>
   <h1>OpenWriting Studio</h1>
-  <span class="tag">Frozen Contract v1.0 · MotorField / MotorHybrid / MotorFlow / MotorCode · R1/R2 Physics</span>
+  <div class="header-right">
+    <span class="tag" data-i18n="headerTag">物理约束个性化中文手写合成 · Phase 4 RLHF · R1.5/R2 纸墨仿真</span>
+    <div id="langToggle" class="lang-switch" role="group" aria-label="Language Switcher">
+      <button type="button" class="lang-btn active" data-lang="zh" onclick="setLang('zh')">中文</button>
+      <button type="button" class="lang-btn" data-lang="en" onclick="setLang('en')">EN</button>
+    </div>
+  </div>
 </header>
 <div class="layout">
   <div class="card">
-    <div class="section-title">1. Writer Enrollment (20–50 chars)</div>
-    <label>Casual Handwriting Photo(s) (支持多张上传 — 留空则使用内置 24 字示例)</label>
+    <div class="section-title" data-i18n="sec1">1. 笔迹录入（建议 20–50 字）</div>
+    <label data-i18n="lblRefPhotos">日常手写照片（支持多张上传，留空则使用内置 24 字示例）</label>
     <div style="display:flex; gap:6px; align-items:center;">
       <input id="refFile" type="file" accept="image/*" multiple onchange="assessUploads()" style="flex:1;" />
-      <button type="button" class="btn-secondary" onclick="assessUploads()">评估字迹</button>
+      <button type="button" class="btn-secondary" onclick="assessUploads()" data-i18n="btnAssess">评估字迹</button>
     </div>
     <div id="sufficiencyCard" class="suff-card">
       <div class="suff-head">
-        <span class="suff-title">字迹充分度与预期相似度</span>
-        <span id="suffGrade" class="grade-badge" style="background:#e2e8f0;color:#475569;">待上传</span>
+        <span class="suff-title" data-i18n="suffTitle">字迹充分度与预期相似度</span>
+        <span id="suffGrade" class="grade-badge" style="background:#e2e8f0;color:#475569;" data-i18n="suffPending">待上传</span>
       </div>
-      <div id="suffBody" style="color:var(--muted); line-height:1.45;">
-        上传 1 张或多张清晰手写照片后，将立即计算识别字数、96 运笔基元覆盖率、6 大类别进度条、预期相似度区间与中文补传建议。
+      <div id="suffBody" style="color:var(--muted); line-height:1.45;" data-i18n="suffIdleBody">
+        上传 1 张或多张清晰手写照片后，将立即计算识别字数、96 运笔基元覆盖率、6 大类别进度条、预期相似度区间与补传建议。
       </div>
     </div>
-    <div class="row2" style="margin-top:6px; align-items:center;">
-      <label style="display:flex; gap:6px; align-items:center; margin:0;">
-        <input id="enableAdapt" type="checkbox" /> Enable 15s Latent TTA
+    <div class="row2" style="margin-top:8px; align-items:center;">
+      <label style="display:flex; gap:6px; align-items:center; margin:0; cursor:pointer;" data-i18n-title="ttaTooltip">
+        <input id="enableAdapt" type="checkbox" /> <span data-i18n="lblEnableTta">开启笔迹临时微调（Latent TTA）</span>
       </label>
       <div>
-        <label style="margin:0 0 2px;">TTA Budget (s)</label>
+        <label style="margin:0 0 2px;" data-i18n="lblTtaBudget">微调耗时上限（秒）</label>
         <input id="adaptBudget" type="number" min="0.5" max="30" step="0.5" value="15" />
       </div>
     </div>
+    <div class="field-hint" data-i18n="ttaHint">
+      提示：勾选后会在生成前花几秒针对你上传的照片精调笔迹特征，字迹更像本人但耗时稍长；不勾选则直接零样本秒出。
+    </div>
 
-    <div class="section-title">2. Document & Template</div>
+    <div class="section-title" data-i18n="sec2">2. 文档内容与模板</div>
     <div class="row2">
       <div>
-        <label>Template Preset</label>
+        <label data-i18n="lblTemplatePreset">模板预设</label>
         <select id="templateKind">
-          <option value="full_lab_report">Full University Physics Lab (大学物理实验报告 200+字)</option>
-          <option value="vertical_slice">Compact Vertical Slice (精简物理实验单页)</option>
-          <option value="lined_essay">Lined Essay / Notebook (横线作文纸 / 笔记本)</option>
-          <option value="grid_notebook">Grid Manuscript Paper (方格稿纸 / 作文纸)</option>
-          <option value="custom">Custom Uploaded PDF / PNG (上传自定义空白模板)</option>
+          <option value="full_lab_report" data-i18n="optTmplFull">大学物理实验报告（整页 200+ 字）</option>
+          <option value="vertical_slice" data-i18n="optTmplSlice">精简物理实验单页</option>
+          <option value="lined_essay" data-i18n="optTmplLined">横线作文纸 / 笔记本</option>
+          <option value="grid_notebook" data-i18n="optTmplGrid">方格稿纸 / 作文纸</option>
+          <option value="custom" data-i18n="optTmplCustom">上传自定义空白模板（PDF / PNG）</option>
         </select>
       </div>
       <div>
-        <label>Upload Blank PDF / PNG (optional)</label>
+        <label data-i18n="lblTemplateUpload">上传空白模板 PDF / PNG（可选）</label>
         <input id="templateFile" type="file" accept=".pdf,image/*" onchange="if(this.files && this.files.length) document.getElementById('templateKind').value='custom';" />
       </div>
     </div>
-    <label>Title</label>
+    <label data-i18n="lblTitle">文档标题</label>
     <input id="title" type="text" />
-    <label>Chinese Lab Prose (1 paragraph per line)</label>
+    <label data-i18n="lblProse">手写正文（每行一段）</label>
     <textarea id="proseText" rows="5"></textarea>
-    <label>Display LaTeX Formula(s)</label>
+    <label data-i18n="lblFormulas">独立数学公式（LaTeX）</label>
     <textarea id="formulasText" rows="2"></textarea>
-    <label>Measurement Table (CSV)</label>
+    <label data-i18n="lblTableCsv">实验数据表格（CSV 格式）</label>
     <textarea id="tableCsv" rows="4"></textarea>
-    <label>Scientific Plot Points (x, y[, y_err])</label>
+    <label data-i18n="lblPlotPoints">坐标散点图数据（x, y[, 误差]）</label>
     <textarea id="plotPoints" rows="4"></textarea>
 
-    <div class="section-title">3. Generator, Pen Material & Imperfections</div>
+    <div class="section-title" data-i18n="sec3">3. 生成模型、笔具材质与真人细节</div>
     <div class="row3">
       <div>
-        <label>Route</label>
+        <label data-i18n="lblRoute">生成路线</label>
         <select id="route">
-          <option value="motorfield">MotorField (Route C)</option>
-          <option value="motorhybrid">MotorHybrid (Route C+A)</option>
-          <option value="motorflow">MotorFlow (Route A)</option>
-          <option value="motorcode">MotorCode (Route B)</option>
+          <option value="motorhybrid" data-i18n="optRouteHybrid">MotorHybrid（推荐 · 笔画清秀）</option>
+          <option value="motorflow" data-i18n="optRouteFlow">MotorFlow（推荐 · 最像本人）</option>
+          <option value="motorfield" data-i18n="optRouteField">MotorField（基础底座）</option>
+          <option value="motorcode" data-i18n="optRouteCode">MotorCode（程序轨迹）</option>
         </select>
       </div>
       <div>
-        <label>Pen Type</label>
+        <label data-i18n="lblPenType">笔具类型</label>
         <select id="penType">
-          <option value="gel">Gel</option>
-          <option value="ballpoint">Ballpoint</option>
-          <option value="fountain">Fountain</option>
-          <option value="pencil">Pencil</option>
+          <option value="gel" data-i18n="optPenGel">中性笔</option>
+          <option value="ballpoint" data-i18n="optPenBallpoint">圆珠笔</option>
+          <option value="fountain" data-i18n="optPenFountain">钢笔</option>
+          <option value="pencil" data-i18n="optPenPencil">铅笔</option>
         </select>
       </div>
       <div>
-        <label>Ink Color</label>
+        <label data-i18n="lblInkColor">墨水颜色</label>
         <input id="inkColor" type="color" value="#141928" style="height:33px; padding:2px;" />
       </div>
     </div>
     <div class="row3">
       <div>
-        <label>Baseline Wobble</label>
+        <label data-i18n="lblWobble">行基线微颤</label>
         <input id="wobble" type="number" min="0" max="1" step="0.05" value="0.25" />
       </div>
       <div>
-        <label>Cell Squeeze</label>
+        <label data-i18n="lblSqueeze">表格边界挤压</label>
         <input id="squeeze" type="number" min="0" max="1" step="0.05" value="0.20" />
       </div>
       <div>
-        <label>Cross-out Prob</label>
+        <label data-i18n="lblCrossOut">自然涂改概率</label>
         <input id="crossOut" type="number" min="0" max="0.5" step="0.05" value="0.0" />
       </div>
     </div>
     <div>
       <label style="display:flex; justify-content:space-between; align-items:center;">
-        <span>Human Casualness (MotorField / MotorHybrid)</span>
+        <span data-i18n="lblCasualness">手写随意度（越小越工整，越大越随性）</span>
         <span id="casualnessVal" style="font-variant-numeric:tabular-nums; color:var(--accent);">1.00</span>
       </label>
       <input id="casualness" type="range" min="0" max="1.8" step="0.05" value="1.0" style="width:100%;" oninput="document.getElementById('casualnessVal').textContent = parseFloat(this.value).toFixed(2)" />
     </div>
     <div class="row3">
       <div>
-        <label>Output Mode</label>
+        <label data-i18n="lblOutputMode">输出模式</label>
         <select id="outputMode">
-          <option value="print">Print (PDF + PNG)</option>
-          <option value="photo">Photo (Camera PNG)</option>
+          <option value="print" data-i18n="optModePrint">高清打印版（PDF + PNG）</option>
+          <option value="photo" data-i18n="optModePhoto">手机实拍风（PNG）</option>
         </select>
       </div>
       <div>
-        <label>DPI</label>
+        <label data-i18n="lblDpi">分辨率（DPI）</label>
         <input id="dpi" type="number" min="72" max="600" step="10" value="150" />
       </div>
       <div>
-        <label>Seed</label>
+        <label data-i18n="lblSeed">随机种子</label>
         <input id="seed" type="number" step="1" value="42" />
       </div>
     </div>
-    <button id="runBtn" class="btn" onclick="runGenerate()">Synthesize Handwritten Document</button>
+    <button id="runBtn" class="btn" onclick="runGenerate()" data-i18n="btnGenerate">生成手写文档</button>
   </div>
 
   <div class="card">
     <div class="preview-bar">
-      <div id="statusPills"><span class="pill">Ready</span></div>
+      <div id="statusPills"><span class="pill" data-i18n="statusReady">就绪</span></div>
       <div style="display:flex; gap:8px;">
-        <a id="dlPng" class="btn-secondary" style="display:none;" download="openwriting_output.png">Download PNG</a>
-        <a id="dlPdf" class="btn-secondary" style="display:none;" download="openwriting_output.pdf">Download PDF</a>
+        <a id="dlPng" class="btn-secondary" style="display:none;" download="openwriting_output.png" data-i18n="btnDlPng">下载 PNG</a>
+        <a id="dlPdf" class="btn-secondary" style="display:none;" download="openwriting_output.pdf" data-i18n="btnDlPdf">下载 PDF</a>
       </div>
     </div>
     <div class="preview-frame" id="previewFrame">
-      <span style="color:#64748b; font-size:14px;">Click "Synthesize Handwritten Document" to render.</span>
+      <span id="previewPlaceholder" style="color:#64748b; font-size:14px;" data-i18n="previewPlaceholder">点击左侧「生成手写文档」开始合成预览。</span>
     </div>
-    <pre class="metrics" id="metricsBox">Waiting for generation...</pre>
+    <pre class="metrics" id="metricsBox" data-i18n="metricsWaiting">等待生成结果...</pre>
   </div>
 </div>
 <script>
 const BOOTSTRAP = {presets_json};
+const I18N = {{
+  zh: {{
+    pageTitle: 'OpenWriting Studio — 物理约束个性化手写合成',
+    headerTag: '物理约束个性化中文手写合成 · Phase 4 RLHF · R1.5/R2 纸墨仿真',
+    sec1: '1. 笔迹录入（建议 20–50 字）',
+    lblRefPhotos: '日常手写照片（支持多张上传，留空则使用内置 24 字示例）',
+    btnAssess: '评估字迹',
+    suffTitle: '字迹充分度与预期相似度',
+    suffPending: '待上传',
+    suffAssessing: '评估中...',
+    suffFailed: '评估失败',
+    suffIdleBody: '上传 1 张或多张清晰手写照片后，将立即计算识别字数、96 运笔基元覆盖率、6 大类别进度条、预期相似度区间与补传建议。',
+    suffGradePrefix: '评级 ',
+    suffExpected: '预期相似度',
+    suffWeak: '（偏弱）',
+    suffChars: (c, l) => '识别 ' + c + ' 字 · ' + l + ' 行',
+    suffPrims: p => '96基元 ' + p + '%',
+    suffQual: q => '质量 ' + q + '/100',
+    lblEnableTta: '开启笔迹临时微调（Latent TTA）',
+    ttaTooltip: 'Test-Time Adaptation：生成前短暂微调个人笔迹特征向量，不改动模型主体参数',
+    lblTtaBudget: '微调耗时上限（秒）',
+    ttaHint: '提示：勾选后会在生成前花几秒针对你上传的照片精调笔迹特征，字迹更像本人但耗时稍长；不勾选则直接零样本秒出。',
+    sec2: '2. 文档内容与模板',
+    lblTemplatePreset: '模板预设',
+    optTmplFull: '大学物理实验报告（整页 200+ 字）',
+    optTmplSlice: '精简物理实验单页',
+    optTmplLined: '横线作文纸 / 笔记本',
+    optTmplGrid: '方格稿纸 / 作文纸',
+    optTmplCustom: '上传自定义空白模板（PDF / PNG）',
+    lblTemplateUpload: '上传空白模板 PDF / PNG（可选）',
+    lblTitle: '文档标题',
+    lblProse: '手写正文（每行一段）',
+    lblFormulas: '独立数学公式（LaTeX）',
+    lblTableCsv: '实验数据表格（CSV 格式）',
+    lblPlotPoints: '坐标散点图数据（x, y[, 误差]）',
+    sec3: '3. 生成模型、笔具材质与真人细节',
+    lblRoute: '生成路线',
+    optRouteHybrid: 'MotorHybrid（推荐 · 笔画清秀）',
+    optRouteFlow: 'MotorFlow（推荐 · 最像本人）',
+    optRouteField: 'MotorField（基础底座）',
+    optRouteCode: 'MotorCode（程序轨迹）',
+    lblPenType: '笔具类型',
+    optPenGel: '中性笔',
+    optPenBallpoint: '圆珠笔',
+    optPenFountain: '钢笔',
+    optPenPencil: '铅笔',
+    lblInkColor: '墨水颜色',
+    lblWobble: '行基线微颤',
+    lblSqueeze: '表格边界挤压',
+    lblCrossOut: '自然涂改概率',
+    lblCasualness: '手写随意度（越小越工整，越大越随性）',
+    lblOutputMode: '输出模式',
+    optModePrint: '高清打印版（PDF + PNG）',
+    optModePhoto: '手机实拍风（PNG）',
+    lblDpi: '分辨率（DPI）',
+    lblSeed: '随机种子',
+    btnGenerate: '生成手写文档',
+    btnDlPng: '下载 PNG',
+    btnDlPdf: '下载 PDF',
+    statusReady: '就绪',
+    statusRunning: '正在合成中...',
+    statusError: '生成失败',
+    contractPass: '物理与版面校验：9/9 通过',
+    contractFail: '物理与版面校验：未通过',
+    previewPlaceholder: '点击左侧「生成手写文档」开始合成预览。',
+    metricsWaiting: '等待生成结果...',
+    catMap: {{
+      '横竖基础': '横竖基础',
+      '撇捺舒展': '撇捺舒展',
+      '折钩转角': '折钩转角',
+      '复杂左右偏旁': '复杂左右偏旁',
+      '上下包围结构': '上下包围结构',
+      '数字标点与连笔': '数字标点与连笔',
+    }},
+  }},
+  en: {{
+    pageTitle: 'OpenWriting Studio — Physics-Grounded Handwriting Synthesis',
+    headerTag: 'Frozen Contract v1.0 · Phase 4 RLHF · R1.5/R2 Ink & Paper Physics',
+    sec1: '1. Writer Enrollment (20–50 chars)',
+    lblRefPhotos: 'Casual Handwriting Photo(s) (multi-upload supported; leave empty for 24-char sample)',
+    btnAssess: 'Assess Photos',
+    suffTitle: 'Upload Sufficiency & Expected Similarity',
+    suffPending: 'Pending',
+    suffAssessing: 'Assessing...',
+    suffFailed: 'Failed',
+    suffIdleBody: 'Upload 1 or more clear handwriting photos to inspect detected char count, 96-primitive coverage, 6 stroke-family bars, expected similarity range, and suggestions.',
+    suffGradePrefix: 'Grade ',
+    suffExpected: 'Expected Similarity',
+    suffWeak: ' (Weak)',
+    suffChars: (c, l) => c + ' chars · ' + l + ' lines',
+    suffPrims: p => '96-Prim ' + p + '%',
+    suffQual: q => 'Quality ' + q + '/100',
+    lblEnableTta: 'Enable Latent TTA',
+    ttaTooltip: 'Test-Time Adaptation: briefly optimizes your personal style latent before generation without modifying model weights',
+    lblTtaBudget: 'TTA Budget (s)',
+    ttaHint: 'Tip: Refines your style latent on the uploaded photo before synthesis for closer likeness (adds a few seconds); leave unchecked for instant zero-shot synthesis.',
+    sec2: '2. Document & Template',
+    lblTemplatePreset: 'Template Preset',
+    optTmplFull: 'Full University Physics Lab (200+ chars)',
+    optTmplSlice: 'Compact Vertical Slice (Single Lab Page)',
+    optTmplLined: 'Lined Essay / Notebook',
+    optTmplGrid: 'Grid Manuscript Paper',
+    optTmplCustom: 'Custom Uploaded PDF / PNG Template',
+    lblTemplateUpload: 'Upload Blank PDF / PNG (optional)',
+    lblTitle: 'Title',
+    lblProse: 'Chinese Lab Prose (1 paragraph per line)',
+    lblFormulas: 'Display LaTeX Formula(s)',
+    lblTableCsv: 'Measurement Table (CSV)',
+    lblPlotPoints: 'Scientific Plot Points (x, y[, y_err])',
+    sec3: '3. Generator, Pen Material & Imperfections',
+    lblRoute: 'Route',
+    optRouteHybrid: 'MotorHybrid (Rec · Cleanest Strokes)',
+    optRouteFlow: 'MotorFlow (Rec · Closest Writer Match)',
+    optRouteField: 'MotorField (Base Backbone)',
+    optRouteCode: 'MotorCode (Programmatic Trajectory)',
+    lblPenType: 'Pen Type',
+    optPenGel: 'Gel',
+    optPenBallpoint: 'Ballpoint',
+    optPenFountain: 'Fountain',
+    optPenPencil: 'Pencil',
+    lblInkColor: 'Ink Color',
+    lblWobble: 'Baseline Wobble',
+    lblSqueeze: 'Cell Squeeze',
+    lblCrossOut: 'Cross-out Prob',
+    lblCasualness: 'Human Casualness (0 = Neat, 1.8 = Expressive)',
+    lblOutputMode: 'Output Mode',
+    optModePrint: 'Print (PDF + PNG)',
+    optModePhoto: 'Photo (Camera PNG)',
+    lblDpi: 'DPI',
+    lblSeed: 'Seed',
+    btnGenerate: 'Synthesize Handwritten Document',
+    btnDlPng: 'Download PNG',
+    btnDlPdf: 'Download PDF',
+    statusReady: 'Ready',
+    statusRunning: 'Running...',
+    statusError: 'Error',
+    contractPass: 'Contract v1.0: 9/9 PASS',
+    contractFail: 'Contract v1.0: FAIL',
+    previewPlaceholder: 'Click "Synthesize Handwritten Document" to render.',
+    metricsWaiting: 'Waiting for generation...',
+    catMap: {{
+      '横竖基础': 'Basic H/V Strokes',
+      '撇捺舒展': 'Slanted & Sweeps',
+      '折钩转角': 'Corners & Hooks',
+      '复杂左右偏旁': 'Complex Radicals',
+      '上下包围结构': 'Top-Bottom & Enclosures',
+      '数字标点与连笔': 'Digits, Punct & Cursive',
+    }},
+  }},
+}};
+
+let currentLang = 'zh';
+let lastSufficiencyReport = null;
+let lastStatusState = {{ mode: 'ready' }};
+let hasGeneratedMetrics = false;
+
+function t(key) {{
+  const dict = I18N[currentLang] || I18N.zh;
+  return dict[key] !== undefined ? dict[key] : (I18N.zh[key] || key);
+}}
+
+function renderStatusPills() {{
+  const box = document.getElementById('statusPills');
+  if (!box) return;
+  if (lastStatusState.mode === 'ready') {{
+    box.innerHTML = '<span class="pill">' + escapeHtml(t('statusReady')) + '</span>';
+  }} else if (lastStatusState.mode === 'running') {{
+    box.innerHTML = '<span class="pill">' + escapeHtml(t('statusRunning')) + '</span>';
+  }} else if (lastStatusState.mode === 'error') {{
+    box.innerHTML = '<span class="pill fail">' + escapeHtml(t('statusError')) + '</span>';
+  }} else if (lastStatusState.mode === 'done') {{
+    const ok = !!lastStatusState.ok;
+    const pills = [
+      '<span class="pill ' + (ok ? 'ok' : 'fail') + '">' + escapeHtml(ok ? t('contractPass') : t('contractFail')) + '</span>',
+      '<span class="pill">' + escapeHtml(lastStatusState.route) + ' · ' + escapeHtml(lastStatusState.penType) + '</span>',
+      '<span class="pill">' + escapeHtml(lastStatusState.elapsedMs) + ' ms</span>',
+    ];
+    box.innerHTML = pills.join(' ');
+  }}
+}}
+
+function setLang(lang) {{
+  currentLang = (lang === 'en') ? 'en' : 'zh';
+  try {{ localStorage.setItem('ow_studio_lang', currentLang); }} catch (_) {{}}
+  document.documentElement.lang = currentLang === 'en' ? 'en' : 'zh-CN';
+  document.title = t('pageTitle');
+  document.querySelectorAll('#langToggle .lang-btn').forEach(btn => {{
+    btn.classList.toggle('active', btn.getAttribute('data-lang') === currentLang);
+  }});
+  document.querySelectorAll('[data-i18n]').forEach(el => {{
+    const key = el.getAttribute('data-i18n');
+    if (el.id === 'suffGrade' && lastSufficiencyReport) return;
+    if (el.id === 'suffBody' && lastSufficiencyReport) return;
+    if (el.id === 'metricsBox' && hasGeneratedMetrics) return;
+    const val = t(key);
+    if (typeof val === 'string') el.textContent = val;
+  }});
+  document.querySelectorAll('[data-i18n-title]').forEach(el => {{
+    const key = el.getAttribute('data-i18n-title');
+    const val = t(key);
+    if (typeof val === 'string') el.title = val;
+  }});
+  if (lastSufficiencyReport) {{
+    renderSufficiencyCard(lastSufficiencyReport);
+  }}
+  renderStatusPills();
+}}
+
 (function init() {{
   const d = BOOTSTRAP.defaults;
   document.getElementById('templateKind').value = d.template_kind;
@@ -413,6 +644,12 @@ const BOOTSTRAP = {presets_json};
   document.getElementById('inkColor').value = d.ink_color;
   document.getElementById('casualness').value = d.casualness;
   document.getElementById('casualnessVal').textContent = Number(d.casualness).toFixed(2);
+  let savedLang = 'zh';
+  try {{
+    const stored = localStorage.getItem('ow_studio_lang');
+    if (stored === 'en' || stored === 'zh') savedLang = stored;
+  }} catch (_) {{}}
+  setLang(savedLang);
 }})();
 
 function fileToBase64(file) {{
@@ -434,35 +671,38 @@ function escapeHtml(s) {{
 
 function renderSufficiencyCard(rep) {{
   if (!rep) return;
+  lastSufficiencyReport = rep;
   const grade = String(rep.confidence_grade || 'D');
   const gradeClass = grade === 'B+' ? 'grade-Bp' : ('grade-' + grade);
   const badge = document.getElementById('suffGrade');
   badge.className = 'grade-badge ' + gradeClass;
   badge.style = '';
-  badge.textContent = '评级 ' + grade;
+  badge.textContent = t('suffGradePrefix') + grade;
 
   const lo = Number(rep.expected_similarity_low_pct || 0).toFixed(1);
   const hi = Number(rep.expected_similarity_high_pct || 0).toFixed(1);
   const cats = rep.category_coverage || {{}};
   const missing = new Set(rep.missing_categories || []);
+  const catMap = t('catMap') || {{}};
   let bars = '';
   for (const [k, v] of Object.entries(cats)) {{
     const pct = Math.max(0, Math.min(100, Number(v) * 100));
     const weak = missing.has(k) || pct < 65;
     const col = weak ? '#d97706' : '#1d4ed8';
     const tcol = weak ? '#b45309' : '#171c26';
+    const displayCat = catMap[k] || k;
     bars += '<div class="cov-row">'
-      + '<div class="cov-meta" style="color:' + tcol + ';"><span>' + escapeHtml(k) + (weak ? '（偏弱）' : '') + '</span><b>' + pct.toFixed(0) + '%</b></div>'
+      + '<div class="cov-meta" style="color:' + tcol + ';"><span>' + escapeHtml(displayCat) + (weak ? escapeHtml(t('suffWeak')) : '') + '</span><b>' + pct.toFixed(0) + '%</b></div>'
       + '<div class="cov-track"><div class="cov-fill" style="width:' + pct.toFixed(1) + '%;background:' + col + ';"></div></div>'
       + '</div>';
   }}
   const recs = (rep.recommendations_zh || []).map(r => '<li>' + escapeHtml(r) + '</li>').join('');
   document.getElementById('suffBody').innerHTML =
-    '<div class="suff-sim">' + lo + '% – ' + hi + '% <span style="font-size:11.5px;font-weight:500;color:#5a6475;">预期相似度</span></div>'
+    '<div class="suff-sim">' + lo + '% – ' + hi + '% <span style="font-size:11.5px;font-weight:500;color:#5a6475;">' + escapeHtml(t('suffExpected')) + '</span></div>'
     + '<div class="suff-stats">'
-    + '<span class="suff-chip">识别 ' + (rep.n_valid_chars || 0) + ' 字 · ' + (rep.n_lines || 0) + ' 行</span>'
-    + '<span class="suff-chip">96基元 ' + Number(rep.primitive_coverage_pct || 0).toFixed(1) + '%</span>'
-    + '<span class="suff-chip">质量 ' + Number(rep.image_quality_score || 0).toFixed(0) + '/100</span>'
+    + '<span class="suff-chip">' + escapeHtml(t('suffChars')(rep.n_valid_chars || 0, rep.n_lines || 0)) + '</span>'
+    + '<span class="suff-chip">' + escapeHtml(t('suffPrims')(Number(rep.primitive_coverage_pct || 0).toFixed(1))) + '</span>'
+    + '<span class="suff-chip">' + escapeHtml(t('suffQual')(Number(rep.image_quality_score || 0).toFixed(0))) + '</span>'
     + '<span class="suff-chip">ΔH ' + Number(rep.entropy_reduction_bits || 0).toFixed(2) + ' bits</span>'
     + '</div>'
     + bars
@@ -475,7 +715,7 @@ async function assessUploads() {{
   if (!files.length) return;
   const badge = document.getElementById('suffGrade');
   badge.className = 'grade-badge';
-  badge.textContent = '评估中...';
+  badge.textContent = t('suffAssessing');
   try {{
     const imagesB64 = await Promise.all(files.map(f => fileToBase64(f)));
     const resp = await fetch('/api/assess', {{
@@ -491,7 +731,7 @@ async function assessUploads() {{
     renderSufficiencyCard(data);
   }} catch (err) {{
     badge.className = 'grade-badge grade-D';
-    badge.textContent = '评估失败';
+    badge.textContent = t('suffFailed');
     document.getElementById('suffBody').textContent = String(err);
   }}
 }}
@@ -499,7 +739,8 @@ async function assessUploads() {{
 async function runGenerate() {{
   const btn = document.getElementById('runBtn');
   btn.disabled = true;
-  document.getElementById('statusPills').innerHTML = '<span class="pill">Running...</span>';
+  lastStatusState = {{ mode: 'running' }};
+  renderStatusPills();
   try {{
     const refInput = document.getElementById('refFile');
     const tmplInput = document.getElementById('templateFile');
@@ -554,21 +795,26 @@ async function runGenerate() {{
     }}
 
     const ok = data.validation && data.validation.passed;
-    const pills = [
-      '<span class="pill ' + (ok ? 'ok' : 'fail') + '">Contract v1.0: ' + (ok ? '9/9 PASS' : 'FAIL') + '</span>',
-      '<span class="pill">' + data.metadata.route + ' · ' + data.metadata.pen_type + '</span>',
-      '<span class="pill">' + data.metadata.elapsed_ms + ' ms</span>',
-    ];
-    document.getElementById('statusPills').innerHTML = pills.join(' ');
+    lastStatusState = {{
+      mode: 'done',
+      ok: ok,
+      route: data.metadata.route,
+      penType: data.metadata.pen_type,
+      elapsedMs: data.metadata.elapsed_ms,
+    }};
+    renderStatusPills();
     if (data.metadata && data.metadata.upload_sufficiency) {{
       renderSufficiencyCard(data.metadata.upload_sufficiency);
     }}
+    hasGeneratedMetrics = true;
     document.getElementById('metricsBox').textContent = JSON.stringify({{
       metadata: data.metadata,
       validation_metrics: data.validation.metrics,
     }}, null, 2);
   }} catch (err) {{
-    document.getElementById('statusPills').innerHTML = '<span class="pill fail">Error</span>';
+    lastStatusState = {{ mode: 'error' }};
+    renderStatusPills();
+    hasGeneratedMetrics = true;
     document.getElementById('metricsBox').textContent = String(err);
   }} finally {{
     btn.disabled = false;
