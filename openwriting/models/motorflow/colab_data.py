@@ -580,18 +580,53 @@ class ManifestTrainingCorpus:
                     pass
 
         # 2. If manifests weren't present or yielded too few items, stream from raw archives
+        #    Use a deterministic disk cache under processed/ so Stage 4.3 Flow-GRPO / reruns load in <3s.
         if len(train_examples) < min(32, max_train_samples):
             raw_dir = root / "raw"
-            cls._ingest_raw_archives(
-                raw_dir=raw_dir,
-                train_examples=train_examples,
-                val_examples=val_examples,
-                max_train=max_train_samples,
-                max_val=max_val_samples,
-                max_segments=max_segments,
-                fit_cfg=fit_cfg,
-                seed=seed,
-            )
+            cache_dir = root / "processed"
+            cache_file = cache_dir / f"corpus_cache_tr{max_train_samples}_va{max_val_samples}_seg{max_segments}_s{seed}.pkl"
+            loaded_from_cache = False
+            if cache_file.is_file():
+                try:
+                    import pickle
+
+                    with cache_file.open("rb") as fh:
+                        cached = pickle.load(fh)
+                    if (
+                        isinstance(cached, dict)
+                        and len(cached.get("train", [])) >= min(32, max_train_samples)
+                    ):
+                        train_examples.extend(cached["train"])
+                        val_examples.extend(cached["val"])
+                        loaded_from_cache = True
+                except Exception:
+                    loaded_from_cache = False
+            if not loaded_from_cache:
+                cls._ingest_raw_archives(
+                    raw_dir=raw_dir,
+                    train_examples=train_examples,
+                    val_examples=val_examples,
+                    max_train=max_train_samples,
+                    max_val=max_val_samples,
+                    max_segments=max_segments,
+                    fit_cfg=fit_cfg,
+                    seed=seed,
+                )
+                if len(train_examples) >= min(32, max_train_samples):
+                    try:
+                        import pickle
+
+                        cache_dir.mkdir(parents=True, exist_ok=True)
+                        tmp_cache = cache_file.with_suffix(".pkl.tmp")
+                        with tmp_cache.open("wb") as fh:
+                            pickle.dump(
+                                {"train": train_examples, "val": val_examples},
+                                fh,
+                                protocol=pickle.HIGHEST_PROTOCOL,
+                            )
+                        tmp_cache.replace(cache_file)
+                    except Exception:
+                        pass
 
         return cls(
             train_examples=train_examples,

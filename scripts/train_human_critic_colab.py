@@ -1045,9 +1045,9 @@ def train_and_evaluate_human_critics(args: argparse.Namespace) -> dict[str, Any]
         ai_synth_dir = Path(args.ai_synthetic_extra_dir) if args.ai_synthetic_extra_dir else (data_root / "ai_synthetic_extra")
 
         all_hwdb2 = _load_npz_or_image_strips(hwdb2_dir, max_strips=args.max_real_strips, seed=args.seed)
-        extra_human = _load_npz_or_image_strips(human_extra_dir, max_strips=min(2000, args.max_real_strips // 3), seed=args.seed + 1)
+        extra_human = _load_npz_or_image_strips(human_extra_dir, max_strips=min(8000, args.max_real_strips), seed=args.seed + 1)
         r0_critic, r0_det = _load_r0_rendered_casia_online_human_strips(
-            diffink_dir, max_strips=min(1600, args.max_real_strips // 3), seed=args.seed + 2
+            diffink_dir, max_strips=min(3000, args.max_real_strips // 2), seed=args.seed + 2
         )
 
         # Partition real offline human lines strictly disjointly:
@@ -1073,18 +1073,27 @@ def train_and_evaluate_human_critics(args: argparse.Namespace) -> dict[str, Any]
         real_test_shared = offline_real[i4:]
 
         # Strict A1 disjointness:
-        # - train_ai_strips.npz / train_ai/ -> ONLY HumanVsAICritic!
-        # - eval_ai_strips.npz / eval_ai/   -> split 50/50 between EvalHumanDetector train & unseen Test!
+        # - train_ai/ + hard_ai_train/ -> ONLY HumanVsAICritic!
+        # - eval_ai/                   -> split 50/50 between EvalHumanDetector train & unseen Test!
         train_ai_npz = ai_root / "train_ai_strips.npz"
         eval_ai_npz = ai_root / "eval_ai_strips.npz"
         a1_train = _load_npz_or_image_strips(
             train_ai_npz if train_ai_npz.is_file() else (ai_root / "train_ai"),
-            max_strips=2000,
+            max_strips=3000,
             seed=args.seed + 10,
         )
+        hard_ai_train_dir = ai_root / "hard_ai_train"
+        if hard_ai_train_dir.is_dir():
+            a1_train.extend(
+                _load_npz_or_image_strips(
+                    hard_ai_train_dir,
+                    max_strips=3000,
+                    seed=args.seed + 13,
+                )
+            )
         a1_eval_all = _load_npz_or_image_strips(
             eval_ai_npz if eval_ai_npz.is_file() else (ai_root / "eval_ai"),
-            max_strips=2000,
+            max_strips=3000,
             seed=args.seed + 11,
         )
         if len(a1_eval_all) >= 4:
