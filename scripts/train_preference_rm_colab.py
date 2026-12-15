@@ -435,8 +435,13 @@ def _load_real_tiered_buckets(
             from openwriting.data.casia_loader import iter_diffink_h5_lines
 
             per_w: dict[str, int] = {}
+            h5_cap = max(int(args.max_per_tier * 0.65), 200)
             for h5f in h5_files:
-                for sample in iter_diffink_h5_lines(h5f):
+                if all(len(buckets[t]) >= h5_cap for t in ("Tier-S", "Tier-A", "Tier-B")):
+                    break
+                for sample in iter_diffink_h5_lines(h5f, max_lines=max(args.max_per_tier * 4, 4000)):
+                    if all(len(buckets[t]) >= h5_cap for t in ("Tier-S", "Tier-A", "Tier-B")):
+                        break
                     wid = sample.writer_id
                     if per_w.get(wid, 0) >= 6:
                         continue
@@ -494,13 +499,17 @@ def _load_real_tiered_buckets(
         except Exception:
             pass
 
-    # 2. Offline CASIA-HWDB2-line Parquet shards
+    # 2. Offline CASIA-HWDB2-line Parquet shards (bounded scan so A100 starts in <60s)
     hwdb2_dir = raw_dir / "casia_hwdb2_line"
     if hwdb2_dir.exists():
         try:
             import pyarrow.parquet as pq  # type: ignore
 
+            pq_rows_scanned = 0
+            pq_scan_cap = max(args.max_per_tier * 3, 2400)
             for pqf in sorted(hwdb2_dir.rglob("*.parquet")):
+                if pq_rows_scanned >= pq_scan_cap:
+                    break
                 pf = pq.ParquetFile(pqf)
                 cols = set(pf.schema_arrow.names)
                 img_col = next((c for c in ("image", "img", "png") if c in cols), None)
@@ -509,12 +518,15 @@ def _load_real_tiered_buckets(
                 wid_col = next((c for c in ("writer_id", "writer", "author", "page_id", "id") if c in cols), None)
                 rcols = [c for c in (img_col, wid_col) if c is not None]
                 for rg in range(pf.num_row_groups):
-                    if all(len(buckets[t]) >= args.max_per_tier for t in ("Tier-S", "Tier-A", "Tier-B")):
+                    if pq_rows_scanned >= pq_scan_cap or all(len(buckets[t]) >= args.max_per_tier for t in ("Tier-S", "Tier-A", "Tier-B")):
                         break
                     tbl = pf.read_row_group(rg, columns=rcols)
                     imgs = tbl.column(img_col).to_pylist()
                     wids = tbl.column(wid_col).to_pylist() if wid_col else [None] * len(imgs)
                     for idx, (raw_img, raw_wid) in enumerate(zip(imgs, wids)):
+                        pq_rows_scanned += 1
+                        if pq_rows_scanned > pq_scan_cap:
+                            break
                         wid = f"casia_hwdb2:{raw_wid}" if raw_wid is not None else f"casia_hwdb2:{pqf.stem}_rg{rg}_{idx // 10:04d}"
                         tname = writer_tiers.get(wid, "Tier-A")
                         if tname not in tier_rank_map or len(buckets[tname]) >= args.max_per_tier:
@@ -553,9 +565,9 @@ def _load_real_tiered_buckets(
         extra_paths = sorted(p for p in human_extra_dir.rglob("*") if p.is_file() and p.suffix.lower() in exts)
         if extra_paths:
             perm = rng.permutation(len(extra_paths))
-            extra_budget = max(300, args.max_per_tier // 2)
+            extra_budget = min(400, max(200, args.max_per_tier // 2))
             added_extra = 0
-            for idx_p in perm:
+            for idx_p in perm[: extra_budget * 3]:
                 if added_extra >= extra_budget:
                     break
                 ip = extra_paths[int(idx_p)]
