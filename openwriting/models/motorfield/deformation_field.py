@@ -665,15 +665,40 @@ class HierarchicalDeformationField(nn.Module):
         if not prose_lines:
             return zero_tx, ones_sx, {}
 
+        # Collect all leaf/subtree obstacle boxes (e.g. inline FORMULA/math/symbol/table/plot/locked
+        # nodes) so prose spacing shifts NEVER push a glyph into an adjacent non-prose element!
+        obstacle_types = {
+            int(NodeType.GLYPH),
+            int(NodeType.FORMULA),
+            int(NodeType.FRACTION),
+            int(NodeType.ROOT),
+            int(NodeType.SUPERSCRIPT),
+            int(NodeType.SUBSCRIPT),
+            int(NodeType.MATRIX),
+            int(NodeType.TABLE),
+            int(NodeType.CELL),
+            int(NodeType.PLOT),
+            int(NodeType.AXIS),
+            int(NodeType.CURVE),
+            int(NodeType.MARKER),
+            int(NodeType.TICK),
+            int(NodeType.CORRECTION),
+        }
+        all_obstacles: List[Tuple[int, float, float, float, float]] = []
+        for oid in range(graph.num_nodes):
+            if int(graph.node_type[oid]) in obstacle_types:
+                ob = graph.box_xyxy_mm[oid]
+                all_obstacles.append((oid, float(ob[0]), float(ob[1]), float(ob[2]), float(ob[3])))
+
         node_tx = torch.zeros((n_nodes,), device=device, dtype=dtype)
         node_sx = torch.ones((n_nodes,), device=device, dtype=dtype)
         node_shifts_dict: Dict[int, float] = {}
-        t_ratio_f = float(target_spacing_ratio.detach().item())
 
         for line_id, nids in prose_lines.items():
             if len(nids) < 2:
                 continue
             nids_sorted = sorted(nids, key=lambda i: (float(boxes_np[i, 0]), i))
+            prose_set = set(nids_sorted)
             ws = np.array([max(float(boxes_np[i, 2] - boxes_np[i, 0]), 1.0) for i in nids_sorted], dtype=np.float32)
             med_w = float(np.median(ws))
             gaps = np.array(
@@ -688,16 +713,45 @@ class HierarchicalDeformationField(nn.Module):
             raw_delta_t = (target_spacing_ratio - compiled_ratio).clamp(-0.18, 0.45) * 0.72
             delta_f = float(raw_delta_t.detach().item())
             m = len(nids_sorted)
+            run_x0 = float(min(boxes_np[i, 0] for i in nids_sorted))
+            run_y0 = float(min(boxes_np[i, 1] for i in nids_sorted))
             rightmost_x1 = float(max(boxes_np[i, 2] for i in nids_sorted))
+            run_y1 = float(max(boxes_np[i, 3] for i in nids_sorted))
+            run_h = max(run_y1 - run_y0, 1.0)
+
             line_right_lim = min(page_right, max(float(boxes_np[line_id, 2]), rightmost_x1))
-            slack_mm = max(0.0, line_right_lim - rightmost_x1 - 0.5)
+            min_obstacle_gap = max(1.1, 0.18 * med_w)
+            min_intra_gap = max(0.45, 0.08 * med_w)
+
+            # Identify same-row obstacles outside this prose run (e.g. inline FORMULA `μ=0.002` after `实测环境参数：`)
+            row_obstacles: List[Tuple[float, float]] = []
+            for oid, ox0, oy0, ox1, oy1 in all_obstacles:
+                if oid in prose_set:
+                    continue
+                y_ov = min(oy1, run_y1) - max(oy0, run_y0)
+                if y_ov > 0.25 * run_h and ox0 >= run_x0 + 0.5:
+                    row_obstacles.append((ox0, ox1))
 
             if delta_f > 0.01:
                 # Airy writer: expand pitch cleanly inside available slack (<= 196.0 mm!)
+                # Strict non-overlapping right-edge guard against page/line margin AND every
+                # same-row non-prose obstacle (adjacent math/symbol/Greek/table/plot nodes).
+                slack_mm = max(0.0, line_right_lim - rightmost_x1 - 0.5)
                 max_step_mm = slack_mm / float(max(m - 1, 1))
-                desired_step_t = (raw_delta_t * med_w).clamp(0.0, max_step_mm)
+                for pos_i, nid in enumerate(nids_sorted):
+                    if pos_i == 0:
+                        continue
+                    gx1 = float(boxes_np[nid, 2])
+                    # Guard against right boundary
+                    max_step_mm = min(max_step_mm, max(0.0, (line_right_lim - 0.5 - gx1) / float(pos_i)))
+                    # Guard against every same-row obstacle located to the right of this glyph
+                    for ox0, _ in row_obstacles:
+                        if ox0 >= gx1 - 0.5:
+                            avail = max(0.0, ox0 - min_obstacle_gap - gx1)
+                            max_step_mm = min(max_step_mm, avail / float(pos_i))
+
+                desired_step_t = (raw_delta_t * med_w).clamp(0.0, max(0.0, max_step_mm))
                 achieved_ratio = float(desired_step_t.detach().item()) / max(med_w, 1.0)
-                residual_ratio = max(0.0, delta_f - achieved_ratio)
                 # Complementary crisp horizontal fill breathing room when line is margin-limited
                 fill_sx_t = torch.exp(-0.30 * (raw_delta_t - achieved_ratio).clamp(0.0, 0.45)).clamp(0.84, 1.0)
                 for pos_i, nid in enumerate(nids_sorted):
@@ -705,14 +759,17 @@ class HierarchicalDeformationField(nn.Module):
                     node_tx[nid] = shift_t
                     node_sx[nid] = fill_sx_t
                     node_shifts_dict[nid] = float(shift_t.detach().item())
-            elif delta_f < -0.02 and med_gap > 0.4:
-                # Tight writer: gently pull glyphs slightly closer without overlapping
-                max_pull_mm = min(0.28 * med_gap, 0.14 * med_w)
-                desired_step_t = (raw_delta_t * med_w).clamp(-max_pull_mm, 0.0)
-                for pos_i, nid in enumerate(nids_sorted):
-                    shift_t = float(pos_i) * desired_step_t
-                    node_tx[nid] = shift_t
-                    node_shifts_dict[nid] = float(shift_t.detach().item())
+            elif delta_f < -0.02 and med_gap > min_intra_gap:
+                # Tight writer: gently pull glyphs closer with strict non-overlapping right-edge guard
+                # guaranteeing shifted_x1_k + min_intra_gap <= shifted_x0_{k+1} for EVERY adjacent pair!
+                min_gap_in_line = float(np.min(gaps))
+                max_pull_mm = min(0.28 * med_gap, 0.14 * med_w, max(0.0, min_gap_in_line - min_intra_gap))
+                if max_pull_mm > 1e-4:
+                    desired_step_t = (raw_delta_t * med_w).clamp(-max_pull_mm, 0.0)
+                    for pos_i, nid in enumerate(nids_sorted):
+                        shift_t = float(pos_i) * desired_step_t
+                        node_tx[nid] = shift_t
+                        node_shifts_dict[nid] = float(shift_t.detach().item())
 
         return node_tx[seg_node_idx], node_sx[seg_node_idx], node_shifts_dict
 

@@ -384,7 +384,15 @@ def _build_builtin_glyph_strokes() -> Dict[str, List[List[Tuple[float, float]]]]
     g[";"] = g["；"]
     g["，"] = [[(0.44, 0.64), (0.40, 0.78), (0.28, 0.92)]]
     g["、"] = [[(0.28, 0.66), (0.46, 0.84)]]
-    g["。"] = [[(0.32, 0.62), (0.16, 0.77), (0.32, 0.92), (0.48, 0.77), (0.32, 0.62)]]
+    g["。"] = [
+        [
+            (
+                round(0.30 + 0.145 * math.cos(math.radians(-110.0 + 30.0 * k)), 4),
+                round(0.78 + 0.140 * math.sin(math.radians(-110.0 + 30.0 * k)), 4),
+            )
+            for k in range(13)
+        ]
+    ]
     g["!"] = [[(0.50, 0.14), (0.50, 0.68)], [(0.50, 0.825), (0.460, 0.845), (0.50, 0.865), (0.540, 0.845), (0.50, 0.825)]]
     g["！"] = g["!"]
     g["?"] = [[(0.30, 0.28), (0.44, 0.14), (0.68, 0.20), (0.68, 0.38), (0.50, 0.52), (0.50, 0.68)], [(0.50, 0.825), (0.460, 0.845), (0.50, 0.865), (0.540, 0.845), (0.50, 0.825)]]
@@ -904,6 +912,20 @@ def _apply_structural_variant(
     n_strokes = len(base_polylines)
     is_tiny_punct = char is not None and char in _TINY_PUNCT_CHARS
     is_narrow = char is not None and char in _NARROW_CHARS
+
+    # Smooth 8-segment hand-drawn curved cubic Bézier circle/oval for Chinese period `。`
+    # (small ~0.28–0.32 box footprint at bottom-left, zero 4-chord diamond corners!).
+    if char == "。":
+        period_variants = (
+            (0.300, 0.780, 0.145, 0.140, -110.0, 250.0),  # k=0: canonical smooth closed circle (0.29 x 0.28)
+            (0.308, 0.775, 0.150, 0.138, -102.0, 248.0),  # k=1: natural slight open-top oval (0.30 x 0.28)
+            (0.294, 0.785, 0.140, 0.145, -118.0, 240.0),  # k=2: crisp round bottom-left loop (0.28 x 0.29)
+            (0.305, 0.780, 0.155, 0.142, -96.0, 256.0),   # k=3: relaxed hand-drawn oval (0.31 x 0.28)
+        )
+        cx, cy, rx, ry, s_deg, e_deg = period_variants[int(variant_id) % len(period_variants)]
+        segs = _arc_beziers(cx, cy, rx, ry, s_deg, e_deg, n_segs=8)
+        segs = [np.clip(s, 0.03, 0.97).astype(np.float32) for s in segs]
+        return [(segs, OP_DRAW, 2)]
 
     # Compute overall centroid for tiny punctuation so scaling/jitter stays anchored in place
     if is_tiny_punct and base_polylines:

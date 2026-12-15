@@ -1480,7 +1480,8 @@ def test_phase3_airy_user_spacing_transfer_and_margin_safety() -> None:
     assert max_x_airy <= 196.0 + 1e-4, f"Airy spacing overflowed 196.0mm right margin: {max_x_airy:.3f}mm"
     assert max_x_tight <= 196.0 + 1e-4
 
-    # 2. Full 586-node physics lab report at extreme airy spacing_ratio=0.65 must still pass 9/9 invariants & <= 196mm!
+    # 2. Full 586-node physics lab report at extreme airy spacing_ratio=0.65 must still pass 9/9 invariants,
+    # stay <= 196mm, AND NEVER push inline prose `实测环境参数：` into adjacent inline math `μ=0.002`!
     full_graph = compile_full_physics_lab_report()
     ir_full = model.generate(full_graph, _wp_spacing(0.65), seed=42)
     rep_full = validate(full_graph, ir_full)
@@ -1488,6 +1489,47 @@ def test_phase3_airy_user_spacing_transfer_and_margin_safety() -> None:
     assert float(rep_full.metrics.get("table_cell_assignment_rate", 0.0)) == 1.0
     full_max_x = float(ir_full.bezier_mm[ir_full.is_contact_mask()][..., 0].max())
     assert full_max_x <= 196.0 + 1e-4, f"Full report overflowed 196mm right margin: {full_max_x:.3f}mm"
+
+    # Verify section II inline prose `实测环境参数：` never overlaps adjacent inline math `μ`!
+    colon_id = None
+    mu_id = None
+    for nid in range(full_graph.num_nodes):
+        if int(full_graph.node_type[nid]) != int(NodeType.GLYPH):
+            continue
+        ch = full_graph.content_of(nid)
+        if ch in ("：", ":") and colon_id is None:
+            # Find the colon belonging to `实测环境参数：` (inline_measurement_prose)
+            pid = int(full_graph.parent_id[nid])
+            if 0 <= pid < full_graph.num_nodes and "实测环境参数" in full_graph.content_of(pid):
+                colon_id = nid
+        if ch in ("μ", r"\mu") and mu_id is None:
+            mu_id = nid
+    assert colon_id is not None and mu_id is not None, "Expected `实测环境参数：` and `μ` nodes in full lab report"
+    colon_pts = ir_full.bezier_mm[(ir_full.node_id == colon_id) & ir_full.is_contact_mask()].reshape(-1, 2)
+    mu_pts = ir_full.bezier_mm[(ir_full.node_id == mu_id) & ir_full.is_contact_mask()].reshape(-1, 2)
+    colon_right = float(colon_pts[:, 0].max())
+    mu_left = float(mu_pts[:, 0].min())
+    assert colon_right + 0.5 <= mu_left, (
+        f"Airy prose spacing caused `实测环境参数：` to crowd/overlap `μ`: colon_x1={colon_right:.3f}mm vs mu_x0={mu_left:.3f}mm"
+    )
+
+    # 3. Visual polish: Chinese period `。` must be a smooth 8-segment curved cubic Bézier circle/oval
+    # at bottom-left (~0.28–0.32 box size), NEVER a 4-chord diamond `◇`!
+    bank = StrokeBank(num_variants=4)
+    for v_idx, proto in enumerate(bank.get_variants("。")):
+        assert proto.bezier.shape[0] == 8, f"Expected 8 smooth Bezier segments for `。` v{v_idx}, got {proto.bezier.shape[0]}"
+        pts_p = proto.bezier.reshape(-1, 2)
+        span_p = pts_p.max(axis=0) - pts_p.min(axis=0)
+        assert 0.25 <= float(span_p[0]) <= 0.34 and 0.25 <= float(span_p[1]) <= 0.34, (
+            f"Unexpected `。` v{v_idx} footprint span={span_p}"
+        )
+        assert float(pts_p[:, 1].mean()) >= 0.72 and float(pts_p[:, 0].mean()) <= 0.40
+        # Verify smooth C1 tangent continuity across consecutive segments (no 90-deg diamond corners!)
+        for s_i in range(len(proto.bezier) - 1):
+            t_out = proto.bezier[s_i, 3] - proto.bezier[s_i, 2]
+            t_in = proto.bezier[s_i + 1, 1] - proto.bezier[s_i + 1, 0]
+            cos_ang = float(np.dot(t_out, t_in) / (np.linalg.norm(t_out) * np.linalg.norm(t_in) + 1e-8))
+            assert cos_ang > 0.98, f"Sharp corner detected in `。` v{v_idx} seg {s_i}: cos={cos_ang:.4f}"
 
 
 def test_phase3_frozen_enrollment_zero_e02_drift_and_cycle_style_grad() -> None:
