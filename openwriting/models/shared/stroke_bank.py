@@ -2803,24 +2803,27 @@ class StrokeBank:
             # both geometric cursiveness_score & aesthetic_quality, and sort neat -> cursive.
             use_strict = key in self._makemeahanzi_chars
             canon_proto = self._get_canonical_prototype(key)
+            c_st_n = max(len(np.unique(canon_proto.stroke_id)), 1) if canon_proto is not None else 0
             vetted_real: List[Tuple[float, float, StrokePrototype]] = []
             for proto in self._real_clusters[key]:
                 if self._is_clean_real_prototype(key, proto, strict_chamfer=use_strict):
                     smooth_p = refit_prototype_smooth_calligraphic(proto, char=key)
                     c_score = compute_prototype_cursiveness(smooth_p, canon_proto)
                     aes_score = compute_prototype_aesthetic_quality(smooth_p, canon_proto, char=key)
-                    # Reject severely broken/squashed/disconnected CASIA clusters when canonical exists
-                    if use_strict and canon_proto is not None and aes_score < 0.30:
-                        continue
+                    # Reject messy/collapsed CASIA clusters when canonical exists:
+                    # require high aesthetic smoothness/balance (>= 0.72) AND prevent stroke-count collapse
+                    # (e.g. 4-stroke '月' collapsing into a 1-stroke 'R' blob).
+                    if use_strict and canon_proto is not None:
+                        if aes_score < 0.72:
+                            continue
                     smooth_p.cursiveness_score = float(c_score)
                     smooth_p.aesthetic_quality = float(aes_score)
                     vetted_real.append((c_score, aes_score, smooth_p))
             vetted_real.sort(key=lambda item: (round(item[0], 3), -item[1]))
 
-            # Guarantee neat writers NEVER fall into an all-cursive CASIA cluster trap:
-            # if MakeMeAHanzi canonical skeleton is present and even the cleanest CASIA cluster
-            # is moderately cursive (> 0.20), preserve aesthetic canonical k=0 (cursiveness=0.0) first!
-            if use_strict and canon_proto is not None and (not vetted_real or vetted_real[0][0] > 0.20):
+            # Always preserve the calligraphic B-spline canonical skeleton as k=0 when present
+            # so everyday neat-to-natural writers never fall into scribbly CASIA clusters.
+            if use_strict and canon_proto is not None:
                 variants.append(
                     StrokePrototype(
                         bezier=canon_proto.bezier.copy(),

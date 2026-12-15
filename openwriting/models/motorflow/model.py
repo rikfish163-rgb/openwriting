@@ -499,7 +499,7 @@ class MotorFlowModel(nn.Module):
         stroke_counter = 0
         last_end: Optional[np.ndarray] = None
         w0 = writer_vec[0]
-        target_curs = float(np.clip(1.0 - 1.15 * float(neatness), 0.0, 0.95))
+        target_curs = float(np.clip(((1.0 - float(neatness)) ** 2) * 0.85, 0.0, 0.85))
         has_curs_vec = hasattr(self.stroke_bank, "get_cursiveness_vector")
         has_aes_vec = hasattr(self.stroke_bank, "get_aesthetic_vector")
 
@@ -521,9 +521,9 @@ class MotorFlowModel(nn.Module):
                             dtype=np.float32,
                         )
                         c_t = torch.from_numpy(c_vec).to(device=v_logits.device)
-                        v_logits = v_logits - 3.5 * (c_t - target_curs).abs()
-                        if neatness >= 0.45:
-                            too_curs = c_t > (target_curs + 0.35)
+                        v_logits = v_logits - 4.0 * (c_t - target_curs).abs()
+                        if neatness >= 0.35:
+                            too_curs = c_t > (target_curs + 0.22)
                             if not bool(too_curs.all().item()):
                                 v_logits = v_logits.masked_fill(too_curs, -1e4)
                     elif neatness >= 0.50:

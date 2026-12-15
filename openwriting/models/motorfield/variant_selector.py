@@ -305,14 +305,14 @@ class VariantSelector(nn.Module):
             n_val = max(0.0, min(1.0, float(neatness)))
             if k_max > 1:
                 curs_t = torch.from_numpy(curs_np).to(device=sample_logits.device, dtype=sample_logits.dtype)
-                target_curs = max(0.0, min(0.95, 1.0 - 1.15 * n_val))
+                target_curs = max(0.0, min(0.85, ((1.0 - n_val) ** 2) * 0.85))
                 beta = 4.5
                 sample_logits = sample_logits - beta * (curs_t - target_curs).abs()
 
-                # Hard-mask ultra-cursive clusters when neatness >= 0.45 (always keeping >= 1 valid variant!)
-                if n_val >= 0.45:
+                # Hard-mask ultra-cursive clusters when neatness >= 0.35 (always keeping >= 1 valid variant!)
+                if n_val >= 0.35:
                     v_m = valid_mask[0]
-                    too_cursive = (curs_t > (target_curs + 0.35)) & v_m
+                    too_cursive = (curs_t > (target_curs + 0.22)) & v_m
                     # Ensure at least one valid variant survives per node
                     survives = (v_m & ~too_cursive).any(dim=-1, keepdim=True)
                     safe_mask = too_cursive & survives

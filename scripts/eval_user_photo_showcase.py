@@ -558,16 +558,16 @@ def build_poem_document_graph(
 ) -> DocumentGraph:
     """Compile a clean 2-line 《静夜思》 poem DocumentGraph on blank A4-aspect white paper."""
     poem_spec = PageSpec(
-        width_mm=160.0,
-        height_mm=90.0,
-        margin_left_mm=16.0,
-        margin_right_mm=16.0,
-        margin_top_mm=24.0,
+        width_mm=148.0,
+        height_mm=84.0,
+        margin_left_mm=22.0,
+        margin_right_mm=22.0,
+        margin_top_mm=22.0,
         margin_bottom_mm=16.0,
-        line_height_mm=15.0,
-        paragraph_gap_mm=4.5,
-        cjk_advance_mm=9.4,
-        glyph_height_mm=8.6,
+        line_height_mm=12.8,
+        paragraph_gap_mm=4.0,
+        cjk_advance_mm=7.4,
+        glyph_height_mm=6.6,
     )
     blocks = [{"type": "prose", "text": str(line)} for line in lines if str(line).strip()]
     return compile_document(blocks, page_spec=poem_spec, seed=seed)
