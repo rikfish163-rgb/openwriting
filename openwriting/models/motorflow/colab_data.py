@@ -619,8 +619,10 @@ class ManifestTrainingCorpus:
 
         # 2a. DiffInk CASIA-OLHWDB 2.x .h5 real Chinese lines
         h5_files = sorted(raw_dir.rglob("*.h5"))
-        casia_budget_train = max_train // 3
-        casia_budget_val = max(max_val // 3, 4)
+        pot_files_preview = list(raw_dir.rglob("*.pot"))
+        # Give Chinese CASIA-OLHWDB 2.x 75% share when .pot is absent (25% MathWriting formulas)
+        casia_budget_train = (max_train // 3) if pot_files_preview else ((3 * max_train) // 4)
+        casia_budget_val = max(max_val // 3, 4) if pot_files_preview else max((3 * max_val) // 4, 8)
         for h5_path in h5_files:
             if len(train_examples) >= casia_budget_train and len(val_examples) >= casia_budget_val:
                 break
