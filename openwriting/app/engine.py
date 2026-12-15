@@ -433,6 +433,10 @@ class CheckpointRegistry:
             return None
         if component == "motorhybrid":
             candidates = [
+                self.checkpoint_dir / "hybrid_p4_grpo" / "grpo_best.pt",
+                self.checkpoint_dir / "motorhybrid_p4_grpo" / "grpo_best.pt",
+                self.checkpoint_dir / "hybrid_p4_grpo" / "grpo_latest.pt",
+                self.checkpoint_dir / "hybrid_p4_sft" / "hybrid_best.pt",
                 self.checkpoint_dir / "hybrid" / "hybrid_best.pt",
                 self.checkpoint_dir / "motorhybrid" / "hybrid_best.pt",
                 self.checkpoint_dir / "motorhybrid" / "motorhybrid_best.pt",
@@ -446,6 +450,19 @@ class CheckpointRegistry:
                 self.checkpoint_dir / "motorhybrid_best.pt",
                 self.checkpoint_dir / "hybrid_latest.pt",
                 self.checkpoint_dir / "motorhybrid.pt",
+            ]
+        elif component == "motorflow":
+            candidates = [
+                self.checkpoint_dir / "motorflow_p4_grpo" / "grpo_best.pt",
+                self.checkpoint_dir / "motorflow_p4_grpo" / "grpo_latest.pt",
+                self.checkpoint_dir / "motorflow_p4_sft" / "motorflow_best.pt",
+                self.checkpoint_dir / "motorflow" / "motorflow_best.pt",
+                self.checkpoint_dir / "motorflow" / "best.pt",
+                self.checkpoint_dir / "motorflow" / "motorflow_latest.pt",
+                self.checkpoint_dir / "motorflow" / "latest.pt",
+                self.checkpoint_dir / "motorflow_best.pt",
+                self.checkpoint_dir / "motorflow_latest.pt",
+                self.checkpoint_dir / "motorflow.pt",
             ]
         else:
             candidates = [

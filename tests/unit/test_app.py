@@ -751,3 +751,27 @@ def test_phase4_upload_sufficiency_engine_api_ui_templates_and_cli(
     if HAS_TORCH and using_real_photo:
         assert cli_report["n_valid_chars"] == 32
         assert cli_report["n_lines"] == 2
+
+
+def test_checkpoint_registry_prefers_phase4_grpo(tmp_path: Path) -> None:
+    ckpt_dir = tmp_path / "checkpoints"
+    (ckpt_dir / "motorflow").mkdir(parents=True)
+    (ckpt_dir / "hybrid").mkdir(parents=True)
+    mf_old = ckpt_dir / "motorflow" / "motorflow_best.pt"
+    hyb_old = ckpt_dir / "hybrid" / "hybrid_best.pt"
+    mf_old.write_bytes(b"old-mf")
+    hyb_old.write_bytes(b"old-hyb")
+
+    reg = CheckpointRegistry(ckpt_dir)
+    assert reg.find_checkpoint("motorflow") == mf_old
+    assert reg.find_checkpoint("motorhybrid") == hyb_old
+
+    (ckpt_dir / "motorflow_p4_grpo").mkdir(parents=True)
+    (ckpt_dir / "hybrid_p4_grpo").mkdir(parents=True)
+    mf_grpo = ckpt_dir / "motorflow_p4_grpo" / "grpo_best.pt"
+    hyb_grpo = ckpt_dir / "hybrid_p4_grpo" / "grpo_best.pt"
+    mf_grpo.write_bytes(b"p4-mf")
+    hyb_grpo.write_bytes(b"p4-hyb")
+
+    assert reg.find_checkpoint("motorflow") == mf_grpo
+    assert reg.find_checkpoint("motorhybrid") == hyb_grpo
