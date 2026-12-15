@@ -542,8 +542,58 @@ def _load_real_tiered_buckets(
         except Exception:
             pass
 
-    # 3. A0_HardPromptedAI (hard_ai_eval/ + train_ai/)
+    # 2b. Extra 100% pure pre-AI human offline corpora (FudanVI ICDAR2013/HWDB2, Full HWDB2 PNGs, IngCrowd)
+    human_extra_dir = raw_dir / "human_extra"
+    if human_extra_dir.is_dir():
+        try:
+            from scripts.datasets.curate_aesthetic_tier import score_offline_line_image_quality
+        except Exception:
+            score_offline_line_image_quality = None  # type: ignore
+        exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+        extra_paths = sorted(p for p in human_extra_dir.rglob("*") if p.is_file() and p.suffix.lower() in exts)
+        if extra_paths:
+            perm = rng.permutation(len(extra_paths))
+            extra_budget = max(300, args.max_per_tier // 2)
+            added_extra = 0
+            for idx_p in perm:
+                if added_extra >= extra_budget:
+                    break
+                ip = extra_paths[int(idx_p)]
+                try:
+                    im = Image.open(ip).convert("RGB")
+                    # Line images (aspect > 2.2) go straight through normalize; full pages slice into tight lines
+                    if im.width / max(im.height, 1) >= 2.2:
+                        strips = [normalize_image_to_ink_strip(im.convert("L"), already_ink_absorption=False)]
+                    else:
+                        strips, _ = extract_tight_line_strips(im, max_lines=6)
+                    for st in strips:
+                        if float(st.mean()) < 0.01:
+                            continue
+                        tname = "Tier-A"
+                        if score_offline_line_image_quality is not None:
+                            sm, bal = score_offline_line_image_quality(st)
+                            pqi = 0.55 * sm + 0.45 * bal
+                            tname = "Tier-S" if pqi >= 0.72 else ("Tier-B" if pqi < 0.52 else "Tier-A")
+                        if len(buckets[tname]) < args.max_per_tier:
+                            wid = f"human_extra:{ip.parent.name}:{ip.stem}"
+                            buckets[tname].append(
+                                StripItem(
+                                    strip=st,
+                                    writer_id=wid,
+                                    tier_rank=tier_rank_map[tname],
+                                    tier_name=tname,
+                                    ref_emb=_embed_image_strip_style(st, wid, dim=ref_dim),
+                                )
+                            )
+                            added_extra += 1
+                            if added_extra >= extra_budget:
+                                break
+                except Exception:
+                    continue
+
+    # 3. A0_HardPromptedAI (hard_ai_train/ + hard_ai_eval/ + train_ai/; NEVER eval_ai/ to prevent leakage!)
     hard_ai_dirs = [
+        raw_dir / "ai_handwriting" / "hard_ai_train",
         Path(args.hard_ai_dir) if args.hard_ai_dir else raw_dir / "ai_handwriting" / "hard_ai_eval",
         raw_dir / "ai_handwriting" / "train_ai",
     ]
