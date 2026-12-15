@@ -286,6 +286,11 @@ def _synthesize_tiered_smoke_items(
             )
         )
 
+    print(
+        "[PrefRM Data] Loaded buckets: "
+        + ", ".join(f"{k}={len(v)}" for k, v in buckets.items()),
+        flush=True,
+    )
     return buckets
 
 
@@ -308,6 +313,20 @@ def load_human_preferences_jsonl(
         return []
 
     pairs: list[HumanClickPair] = []
+    _scache: dict[str, np.ndarray] = {}
+
+    def _fast_strip(img_path: Path) -> np.ndarray:
+        key = str(img_path)
+        if key in _scache:
+            return _scache[key]
+        im = Image.open(img_path).convert("RGB")
+        if max(im.size) > 900:
+            im.thumbnail((900, 900))
+        s_list, _ = extract_tight_line_strips(im, max_lines=1)
+        st = s_list[0] if s_list else normalize_image_to_ink_strip(im, already_ink_absorption=False)
+        _scache[key] = st
+        return st
+
     for raw_line in p.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line:
@@ -330,12 +349,8 @@ def load_human_preferences_jsonl(
             continue
 
         try:
-            im_a = Image.open(path_a).convert("RGB")
-            im_b = Image.open(path_b).convert("RGB")
-            sa_list, _ = extract_tight_line_strips(im_a, max_lines=1)
-            sb_list, _ = extract_tight_line_strips(im_b, max_lines=1)
-            strip_a = sa_list[0] if sa_list else normalize_image_to_ink_strip(im_a, already_ink_absorption=False)
-            strip_b = sb_list[0] if sb_list else normalize_image_to_ink_strip(im_b, already_ink_absorption=False)
+            strip_a = _fast_strip(path_a)
+            strip_b = _fast_strip(path_b)
         except Exception:
             continue
 
@@ -343,9 +358,7 @@ def load_human_preferences_jsonl(
         wid = str(rec.get("writer_id") or ref_path_str or "human_ref_default")
         if ref_path_str and Path(str(ref_path_str)).is_file():
             try:
-                im_r = Image.open(str(ref_path_str)).convert("RGB")
-                sr_list, _ = extract_tight_line_strips(im_r, max_lines=1)
-                ref_st = sr_list[0] if sr_list else normalize_image_to_ink_strip(im_r, already_ink_absorption=False)
+                ref_st = _fast_strip(Path(str(ref_path_str)))
                 ref_emb = _embed_image_strip_style(ref_st, wid, dim=ref_dim)
             except Exception:
                 ref_emb = _deterministic_writer_emb(wid, dim=ref_dim)
@@ -383,6 +396,8 @@ def _load_image_dir_strips(
             break
         try:
             im = Image.open(ip).convert("RGB")
+            if max(im.size) > 900:
+                im.thumbnail((900, 900))
             strips, _ = extract_tight_line_strips(im, max_lines=8)
             for idx, st in enumerate(strips):
                 wid = f"{tier_name}:{ip.stem}"
@@ -435,11 +450,11 @@ def _load_real_tiered_buckets(
             from openwriting.data.casia_loader import iter_diffink_h5_lines
 
             per_w: dict[str, int] = {}
-            h5_cap = max(int(args.max_per_tier * 0.65), 200)
+            h5_cap = max(int(args.max_per_tier * 0.55), 200)
             for h5f in h5_files:
                 if all(len(buckets[t]) >= h5_cap for t in ("Tier-S", "Tier-A", "Tier-B")):
                     break
-                for sample in iter_diffink_h5_lines(h5f, max_lines=max(args.max_per_tier * 4, 4000)):
+                for sample in iter_diffink_h5_lines(h5f, max_lines=min(max(args.max_per_tier * 2, 1800), 2500)):
                     if all(len(buckets[t]) >= h5_cap for t in ("Tier-S", "Tier-A", "Tier-B")):
                         break
                     wid = sample.writer_id
@@ -573,6 +588,8 @@ def _load_real_tiered_buckets(
                 ip = extra_paths[int(idx_p)]
                 try:
                     im = Image.open(ip).convert("RGB")
+                    if max(im.size) > 900:
+                        im.thumbnail((900, 900))
                     # Line images (aspect > 2.2) go straight through normalize; full pages slice into tight lines
                     if im.width / max(im.height, 1) >= 2.2:
                         strips = [normalize_image_to_ink_strip(im.convert("L"), already_ink_absorption=False)]
@@ -667,6 +684,11 @@ def _load_real_tiered_buckets(
                 )
             )
 
+    print(
+        "[PrefRM Data] Loaded buckets: "
+        + ", ".join(f"{k}={len(v)}" for k, v in buckets.items()),
+        flush=True,
+    )
     return buckets
 
 
