@@ -112,6 +112,8 @@ tar -czf "$LOCAL_TAR" \
   --exclude='.git' \
   --exclude='__pycache__' \
   --exclude='.pytest_cache' \
+  --exclude='results_archive' \
+  --exclude='checkpoints' \
   --exclude='*.pyc' \
   --exclude='*.npz' \
   --exclude='*.pt' \
