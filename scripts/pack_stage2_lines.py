@@ -180,6 +180,9 @@ def main() -> None:
     ap.add_argument("--hwdb11-manifest", type=Path, default=Path("processed/hwdb11_poc/hwdb11_five_way_split.json"))
     ap.add_argument("--hwdb2-raw", type=Path, default=Path("raw/casia_hwdb2"))
     ap.add_argument("--out-dir", type=Path, default=Path("processed/hwdb2_lines"))
+    ap.add_argument("--target-height", type=int, default=64)
+    ap.add_argument("--inner-height", type=int, default=46)
+    ap.add_argument("--max-width", type=int, default=768)
     ap.add_argument("--workers", type=int, default=8)
     args = ap.parse_args()
 
@@ -199,6 +202,9 @@ def main() -> None:
             unified,
             sp,
             args.out_dir / f"{sp}_lines_64.npz",
+            target_height=args.target_height,
+            inner_height=args.inner_height,
+            max_width=args.max_width,
             workers=args.workers,
         )
     (args.out_dir / "pack_summary.json").write_text(

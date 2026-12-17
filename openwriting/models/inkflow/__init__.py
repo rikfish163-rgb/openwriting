@@ -14,6 +14,16 @@ from .inference import (
     InkFlowSynthesizer,
     render_document_graph_with_inkflow,
 )
+from .line_generator import (
+    CanonicalSequenceCollator,
+    ElasticInkFlowLineModel,
+    ElasticLineConfig,
+    ElasticLineUNet,
+    LineContentPack,
+    compute_line_pairwise_flow_loss,
+    compute_line_single_flow_loss,
+    sample_elastic_line_ode,
+)
 from .reference_encoder import ContentNormalizedStyleEncoder, StyleEncoderConfig
 from .sampler import measure_time_sensitivity, sample_ink_ode
 
@@ -23,6 +33,14 @@ __all__ = [
     "InkFlowConfig",
     "InkFlowUNet",
     "InkFlowModel",
+    "ElasticLineConfig",
+    "ElasticLineUNet",
+    "ElasticInkFlowLineModel",
+    "CanonicalSequenceCollator",
+    "LineContentPack",
+    "compute_line_single_flow_loss",
+    "compute_line_pairwise_flow_loss",
+    "sample_elastic_line_ode",
     "EnrolledInkFlowStyle",
     "InkFlowSynthesizer",
     "render_document_graph_with_inkflow",

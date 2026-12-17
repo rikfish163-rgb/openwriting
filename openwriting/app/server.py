@@ -357,7 +357,7 @@ def build_studio_html(*, default_route: str = "motorfield") -> str:
       <div>
         <label data-i18n="lblRoute">生成路线</label>
         <select id="route">
-          <option value="inkflow_v2" data-i18n="optRouteInkFlow">InkFlow v2（推荐 · 高仿个人笔迹 + 连续行）</option>
+          <option value="inkflow_v2" data-i18n="optRouteInkFlow">InkFlow v2 · Stage 3 弹性连续行（推荐 · 高仿个人笔迹）</option>
           <option value="motorhybrid" data-i18n="optRouteHybrid">MotorHybrid（笔画清秀）</option>
           <option value="motorflow" data-i18n="optRouteFlow">MotorFlow（轨迹生成）</option>
           <option value="motorfield" data-i18n="optRouteField">MotorField（基础底座）</option>
@@ -475,7 +475,7 @@ const I18N = {{
     lblPlotPoints: '坐标散点图数据（x, y[, 误差]）',
     sec3: '3. 生成模型、笔具材质与真人细节',
     lblRoute: '生成路线',
-    optRouteInkFlow: 'InkFlow v2（推荐 · 高仿个人笔迹 + 连续行）',
+    optRouteInkFlow: 'InkFlow v2 · Stage 3 弹性连续行（推荐 · 高仿个人笔迹）',
     optRouteHybrid: 'MotorHybrid（笔画清秀）',
     optRouteFlow: 'MotorFlow（推荐 · 最像本人）',
     optRouteField: 'MotorField（基础底座）',
@@ -913,10 +913,10 @@ def _parse_json_request(body: dict[str, Any]) -> GenerationRequest:
         casualness=float(body.get("casualness", 1.0)),
         enable_adapt=bool(body.get("enable_adapt", False)),
         adapt_budget_seconds=float(body.get("adapt_budget_seconds", 15.0)),
-        ode_steps=int(body.get("ode_steps", 12)),
+        ode_steps=int(body.get("ode_steps", 16)),
         residual_scale=float(body.get("residual_scale", 1.0)),
-        cfg_scale=float(body.get("cfg_scale", 2.6)),
-        content_cfg_scale=float(body.get("content_cfg_scale", 1.6)),
+        cfg_scale=float(body["cfg_scale"]) if body.get("cfg_scale") is not None else None,
+        content_cfg_scale=float(body["content_cfg_scale"]) if body.get("content_cfg_scale") is not None else None,
         output_mode=str(body.get("output_mode", "print")),
         dpi=int(body.get("dpi", 150)),
         seed=int(body.get("seed", 42)),
@@ -1077,7 +1077,8 @@ def launch_gradio_if_available(
     except Exception:
         return False
 
-    defaults = _default_ui_payload()["defaults"]
+    default_route = "inkflow_v2" if service.registry.find_checkpoint("inkflow_v2") is not None else "motorfield"
+    defaults = _default_ui_payload(default_route=default_route)["defaults"]
 
     def _normalize_filepaths(files: Any) -> list[str]:
         if not files:

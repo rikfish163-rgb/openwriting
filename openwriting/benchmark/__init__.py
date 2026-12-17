@@ -7,6 +7,7 @@ from .independent_judge import (
     calibrate_judge_on_real_writers,
     train_independent_judge,
 )
+from .metrics import repeated_character_diversity
 from .poc_gates import (
     SixGateReport,
     canonicalize_affine_for_gate3,
@@ -32,4 +33,5 @@ __all__ = [
     "eval_gate4_directional_alignment",
     "eval_gate5_content_leakage_and_diversity",
     "SixGateReport",
+    "repeated_character_diversity",
 ]

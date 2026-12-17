@@ -61,8 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--route", choices=VALID_ROUTES, default="inkflow_v2", help="Generative model route (inkflow_v2, motorfield, motorhybrid, motorflow, motorcode).")
     parser.add_argument("--ode-steps", type=int, default=16, help="Rectified-flow ODE steps for inkflow_v2/motorhybrid/motorflow.")
     parser.add_argument("--residual-scale", type=float, default=1.0, help="Bounded residual flow scale for motorhybrid.")
-    parser.add_argument("--cfg-scale", type=float, default=2.6, help="Classifier-free style guidance scale.")
-    parser.add_argument("--content-cfg-scale", type=float, default=1.6, help="Classifier-free content guidance scale for inkflow_v2.")
+    parser.add_argument("--cfg-scale", type=float, default=None, help="Classifier-free style guidance scale (auto-selected per model if omitted).")
+    parser.add_argument("--content-cfg-scale", type=float, default=None, help="Classifier-free content guidance scale for inkflow_v2 (auto-selected per model if omitted).")
     parser.add_argument("--pen", choices=VALID_PENS, default="gel", help="Physical pen type.")
     parser.add_argument("--ink-color", default="#141928", help="Hex ('#141928') or 'r,g,b' or named ink color.")
     parser.add_argument("--baseline-wobble", type=float, default=0.25, help="Baseline wobble imperfection strength [0..1].")
@@ -82,9 +82,14 @@ def build_parser() -> argparse.ArgumentParser:
 def _maybe_read_text(value: str | None) -> str | None:
     if value is None:
         return None
-    p = Path(value)
-    if p.is_file():
-        return p.read_text(encoding="utf-8")
+    if "\n" in value or "\r" in value or len(value.encode("utf-8")) > 255:
+        return value
+    try:
+        p = Path(value)
+        if p.is_file():
+            return p.read_text(encoding="utf-8")
+    except OSError:
+        return value
     return value
 
 
@@ -206,8 +211,8 @@ def run_cli(args: argparse.Namespace) -> dict[str, object]:
         adapt_budget_seconds=float(args.adapt_seconds if args.adapt_seconds is not None else args.adapt_budget),
         ode_steps=int(args.ode_steps),
         residual_scale=float(args.residual_scale),
-        cfg_scale=float(args.cfg_scale),
-        content_cfg_scale=float(args.content_cfg_scale),
+        cfg_scale=float(args.cfg_scale) if args.cfg_scale is not None else None,
+        content_cfg_scale=float(args.content_cfg_scale) if args.content_cfg_scale is not None else None,
         output_mode=args.mode,
         dpi=args.dpi,
         seed=args.seed,

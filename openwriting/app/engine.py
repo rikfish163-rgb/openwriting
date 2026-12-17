@@ -369,10 +369,10 @@ class GenerationRequest:
     casualness: float = 1.0
     enable_adapt: bool = False
     adapt_budget_seconds: float = 15.0
-    ode_steps: int = 12
+    ode_steps: int = 16
     residual_scale: float = 1.0
-    cfg_scale: float = 2.6
-    content_cfg_scale: float = 1.6
+    cfg_scale: float | None = None
+    content_cfg_scale: float | None = None
     output_mode: str = "print"
     dpi: int = 150
     seed: int = 42
@@ -437,6 +437,9 @@ class CheckpointRegistry:
             return None
         if component == "inkflow_v2":
             candidates = [
+                self.checkpoint_dir / "inkflow_v2_stage3" / "stage3c_elastic_ms_rdfm_ema.pt",
+                self.checkpoint_dir / "inkflow_v2_stage3" / "stage3b_elastic_ms_rdfm_ema.pt",
+                self.checkpoint_dir / "inkflow_v2_stage3" / "stage3_elastic_ms_rdfm_ema.pt",
                 self.checkpoint_dir / "inkflow_v2_stage2" / "stage2b_50px_ms_rdfm_ema.pt",
                 self.checkpoint_dir / "inkflow_v2_stage2" / "stage2a_ms_rdfm_ema.pt",
                 self.checkpoint_dir / "inkflow_v2_stage2" / "stage2a_fm_ema.pt",
@@ -799,6 +802,7 @@ class OpenWritingService:
                     "loaded": True,
                     "path": str(ckpt),
                     "supports_lines": synth.supports_lines,
+                    "is_elastic_line": synth.is_elastic_line,
                     "encoder_version": synth.encoder_version,
                 }
             else:
@@ -1084,7 +1088,7 @@ class OpenWritingService:
             if "residual_scale" in sig.parameters:
                 kwargs["residual_scale"] = float(req.residual_scale)
             if "cfg_scale" in sig.parameters:
-                kwargs["cfg_scale"] = float(req.cfg_scale)
+                kwargs["cfg_scale"] = float(req.cfg_scale) if req.cfg_scale is not None else 2.6
         return model.generate(graph, writer, **kwargs)
 
     def generate(self, req: GenerationRequest) -> GenerationResponse:
@@ -1150,8 +1154,8 @@ class OpenWritingService:
                     output_mode=req.output_mode,
                     dpi=int(req.dpi),
                     ode_steps=max(4, int(req.ode_steps)),
-                    cfg_scale=float(req.cfg_scale),
-                    content_cfg_scale=float(req.content_cfg_scale),
+                    cfg_scale=float(req.cfg_scale) if req.cfg_scale is not None else None,
+                    content_cfg_scale=float(req.content_cfg_scale) if req.content_cfg_scale is not None else None,
                     baseline_wobble=float(req.baseline_wobble),
                     seed=int(req.seed),
                 )
