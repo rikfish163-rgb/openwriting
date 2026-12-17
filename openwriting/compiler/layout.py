@@ -256,19 +256,24 @@ def layout_text_line(
     template_locked: bool = False,
     preserve_numeric: bool = True,
     role: str = "prose",
+    max_y_mm: float | None = None,
+    overflow_out: list[str] | None = None,
 ) -> list[LineLayoutResult]:
     """Deterministically wrap and emit LINE + GLYPH nodes for a text string."""
     spec = spec or PageSpec()
     line_h = spec.line_height_mm * font_scale
     glyph_h = spec.glyph_height_mm * font_scale
 
-    # Partition characters into wrapped lines deterministically
+    # Partition characters into wrapped lines deterministically (with Chinese kinsoku
+    # no-line-start punctuation hanging so orphan periods/commas never start a new line).
+    no_line_start = "，。、；：！？）》】”’.,;:!?)]}"
     wrapped_lines: list[list[tuple[int, str, float]]] = []
     cur_line: list[tuple[int, str, float]] = []
     cur_w = 0.0
     for idx, ch in enumerate(text):
         adv = estimate_char_advance_mm(ch, spec, scale=font_scale)
-        if cur_line and cur_w + adv > max_width_mm and not ch.isspace():
+        is_kinsoku = ch in no_line_start and (cur_w + adv <= max_width_mm + 4.5 * font_scale)
+        if cur_line and cur_w + adv > max_width_mm and not ch.isspace() and not is_kinsoku:
             wrapped_lines.append(cur_line)
             cur_line = []
             cur_w = 0.0
@@ -283,6 +288,14 @@ def layout_text_line(
     for line_idx, chars in enumerate(wrapped_lines):
         ly0 = y0_mm + line_idx * line_h
         ly1 = ly0 + line_h
+        if max_y_mm is not None and ly1 > max_y_mm + 1e-6:
+            if overflow_out is not None:
+                rem = "".join(
+                    ch for rem_line in wrapped_lines[line_idx:] for _, ch, _ in rem_line
+                ).strip()
+                if rem:
+                    overflow_out.append(rem)
+            break
         baseline_y = ly0 + 0.78 * line_h
         gy0 = ly0 + 0.5 * (line_h - glyph_h)
         gy1 = gy0 + glyph_h

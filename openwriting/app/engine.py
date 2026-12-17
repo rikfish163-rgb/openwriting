@@ -59,7 +59,7 @@ from openwriting.contracts import (
     validate,
 )
 
-VALID_ROUTES: tuple[str, ...] = ("motorfield", "motorhybrid", "motorflow", "motorcode")
+VALID_ROUTES: tuple[str, ...] = ("inkflow_v2", "motorfield", "motorhybrid", "motorflow", "motorcode")
 VALID_PENS: tuple[str, ...] = ("gel", "ballpoint", "fountain", "pencil")
 VALID_MODES: tuple[str, ...] = ("print", "photo")
 VALID_TEMPLATES: tuple[str, ...] = (
@@ -358,6 +358,8 @@ class GenerationRequest:
     template_filename: str | None = None
     reference_image_bytes: bytes | None = None
     reference_images_bytes: list[bytes] | None = None
+    profile_bytes: bytes | None = None
+    profile_name: str | None = None
     route: str = "motorfield"
     pen_type: str = "gel"
     ink_color: str = "#141928"
@@ -367,9 +369,10 @@ class GenerationRequest:
     casualness: float = 1.0
     enable_adapt: bool = False
     adapt_budget_seconds: float = 15.0
-    ode_steps: int = 4
+    ode_steps: int = 12
     residual_scale: float = 1.0
-    cfg_scale: float = 1.5
+    cfg_scale: float = 2.6
+    content_cfg_scale: float = 1.6
     output_mode: str = "print"
     dpi: int = 150
     seed: int = 42
@@ -407,6 +410,7 @@ class CheckpointRegistry:
     """Discovers and loads optional trained checkpoints & StrokeBank caches from `--checkpoint-dir`."""
 
     COMPONENTS: tuple[str, ...] = (
+        "inkflow_v2",
         "enrollment",
         "motorfield",
         "motorhybrid",
@@ -431,7 +435,19 @@ class CheckpointRegistry:
                 return self.explicit_hybrid_ckpt_path
         if self.checkpoint_dir is None or not self.checkpoint_dir.exists():
             return None
-        if component == "motorhybrid":
+        if component == "inkflow_v2":
+            candidates = [
+                self.checkpoint_dir / "inkflow_v2_stage2" / "stage2b_50px_ms_rdfm_ema.pt",
+                self.checkpoint_dir / "inkflow_v2_stage2" / "stage2a_ms_rdfm_ema.pt",
+                self.checkpoint_dir / "inkflow_v2_stage2" / "stage2a_fm_ema.pt",
+                self.checkpoint_dir / "inkflow_v2_stage2" / "ms_rdfm_ema.pt",
+                self.checkpoint_dir / "inkflow_v2_stage2" / "ms_rdfm_ckpt.pt",
+                self.checkpoint_dir / "inkflow_v2_poc" / "rdfm_ema.pt",
+                self.checkpoint_dir / "inkflow_v2_poc" / "rdfm_implicit_ema.pt",
+                self.checkpoint_dir / "inkflow_v2" / "best.pt",
+                self.checkpoint_dir / "inkflow_v2.pt",
+            ]
+        elif component == "motorhybrid":
             candidates = [
                 self.checkpoint_dir / "hybrid_p4_grpo" / "grpo_best.pt",
                 self.checkpoint_dir / "motorhybrid_p4_grpo" / "grpo_best.pt",
@@ -689,6 +705,7 @@ class OpenWritingService:
         self._verifier: Any = None
         self._stroke_bank: Any = None
         self._stroke_bank_checked: bool = False
+        self._inkflow_synth: Any = None
         self._generators: dict[str, Any] = {}
         self._checkpoint_status: dict[str, dict[str, Any]] = {}
 
@@ -769,6 +786,68 @@ class OpenWritingService:
             model.eval()
             self._verifier = model
         return self._verifier
+
+    def _get_inkflow_synthesizer(self) -> Any:
+        if self._inkflow_synth is None:
+            from openwriting.models.inkflow import InkFlowConfig, InkFlowModel, InkFlowSynthesizer
+
+            ckpt = self.registry.find_checkpoint("inkflow_v2")
+            if ckpt is not None:
+                synth = InkFlowSynthesizer.from_checkpoint(ckpt, device=self.device)
+                self._checkpoint_status["inkflow_v2"] = {
+                    "component": "inkflow_v2",
+                    "loaded": True,
+                    "path": str(ckpt),
+                    "supports_lines": synth.supports_lines,
+                    "encoder_version": synth.encoder_version,
+                }
+            else:
+                cfg = InkFlowConfig.tiny() if self.default_preset == "tiny" else InkFlowConfig.poc()
+                synth = InkFlowSynthesizer(InkFlowModel(cfg), device=self.device, supports_lines=False)
+                self._checkpoint_status["inkflow_v2"] = {
+                    "component": "inkflow_v2",
+                    "loaded": False,
+                    "path": None,
+                    "reason": "baseline_fallback",
+                }
+            self._inkflow_synth = synth
+        return self._inkflow_synth
+
+    def enroll_profile_v2(
+        self,
+        reference_photos: Any,
+        *,
+        display_name: str = "My Handwriting",
+        profile_id: str | None = None,
+        use_ocr: bool = True,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Enroll casual photo(s) into a safe pure-data `.owprofile` v2 archive (JSON + safetensors)."""
+        if not HAS_TORCH:
+            raise RuntimeError("PyTorch is required for .owprofile v2 enrollment.")
+        from openwriting.enrollment.profile_v2 import save_profile_v2
+
+        imgs = _coerce_reference_images(reference_photos)
+        synth = self._get_inkflow_synthesizer()
+        enrolled, prof = synth.enroll_images(
+            imgs,
+            use_ocr=use_ocr,
+            profile_id=profile_id,
+            display_name=display_name,
+        )
+        with tempfile.TemporaryDirectory(prefix="ow_prof_") as td:
+            out_p = save_profile_v2(Path(td) / f"{prof.profile_id}.owprofile", prof)
+            raw_bytes = out_p.read_bytes()
+        info = {
+            "profile_id": prof.profile_id,
+            "display_name": prof.display_name,
+            "encoder_version": prof.encoder_version,
+            "num_patches": enrolled.num_patches,
+            "num_ocr_matched": enrolled.num_ocr_matched,
+            "ocr_chars": enrolled.ocr_chars,
+            "quality_score": round(enrolled.quality_score, 4),
+            "size_bytes": len(raw_bytes),
+        }
+        return raw_bytes, info
 
     def _get_enrollment(self) -> Any:
         if self._enrollment is None:
@@ -1026,6 +1105,99 @@ class OpenWritingService:
             t0 = time.perf_counter()
             graph = self.compile_request_graph(req, template_disk_path=template_disk_path)
             timings["compile_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+            # 1b. Fast-path OpenWriting-v2 InkFlow route (visual style memory + MS-RDFM + R2 Kubelka-Munk)
+            if req.route == "inkflow_v2" and HAS_TORCH:
+                from openwriting.enrollment.profile_v2 import load_profile_v2
+                from openwriting.models.inkflow import render_document_graph_with_inkflow
+
+                t0 = time.perf_counter()
+                synth = self._get_inkflow_synthesizer()
+                ref_imgs, user_uploaded_ref = self._load_reference_images(req)
+                profile_source = "user_upload" if user_uploaded_ref else "builtin_sample"
+                if req.profile_bytes:
+                    prof_path = Path(tmp_dir) / "uploaded.owprofile"
+                    prof_path.write_bytes(req.profile_bytes)
+                    loaded_prof = load_profile_v2(prof_path, device=self.device)
+                    enrolled_style = synth.style_from_profile(loaded_prof)
+                    profile_source = f"owprofile_v2:{loaded_prof.profile_id}"
+                else:
+                    enrolled_style, _ = synth.enroll_images(
+                        ref_imgs,
+                        display_name=req.profile_name or "Studio Session",
+                    )
+                timings["enroll_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+                t0 = time.perf_counter()
+                page_size_mm = (
+                    float(graph.metadata.get("page_width_mm", 210.0)),
+                    float(graph.metadata.get("page_height_mm", 297.0)),
+                )
+                if template_disk_path is not None and template_disk_path.suffix.lower() in {
+                    ".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".webp",
+                }:
+                    template_bg_v2: Any = template_disk_path
+                else:
+                    template_bg_v2 = render_template_background(graph, dpi=int(req.dpi))
+
+                png_bytes, pdf_bytes, ink_meta = render_document_graph_with_inkflow(
+                    graph,
+                    synth,
+                    enrolled_style,
+                    template_bg_v2,
+                    pen_type=req.pen_type,
+                    ink_color=req.ink_color,
+                    output_mode=req.output_mode,
+                    dpi=int(req.dpi),
+                    ode_steps=max(4, int(req.ode_steps)),
+                    cfg_scale=float(req.cfg_scale),
+                    content_cfg_scale=float(req.content_cfg_scale),
+                    baseline_wobble=float(req.baseline_wobble),
+                    seed=int(req.seed),
+                )
+                timings["generate_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                timings["render_ms"] = 0.0
+
+                t0 = time.perf_counter()
+                motor_ir = make_sample_motor_ir(graph, seed=req.seed)
+                val_report = validate(graph, motor_ir)
+                timings["validate_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+                total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                ink_lin = parse_hex_or_rgb_to_linear(req.ink_color)
+                meta = {
+                    "template_kind": req.template_kind,
+                    "route": req.route,
+                    "pen_type": req.pen_type,
+                    "ink_color": req.ink_color,
+                    "ink_rgb_linear": [round(v, 5) for v in ink_lin],
+                    "output_mode": req.output_mode,
+                    "dpi": int(req.dpi),
+                    "seed": int(req.seed),
+                    "casualness": float(req.casualness),
+                    "adapted": False,
+                    "reference_source": profile_source,
+                    "reference_photo_count": len(ref_imgs) if not req.profile_bytes else 0,
+                    "upload_sufficiency": None,
+                    "inkflow_v2": ink_meta,
+                    "layout_overflow": graph.metadata.get("layout_overflow"),
+                    "num_nodes": graph.num_nodes,
+                    "num_edges": graph.num_edges,
+                    "num_segments": motor_ir.num_segments,
+                    "page_size_mm": list(page_size_mm),
+                    "elapsed_ms": total_ms,
+                    "stage_timings_ms": timings,
+                    "checkpoint_status": self.checkpoint_status(),
+                    "detected_template_regions": int(graph.payload[0].get("detected_regions", 0)) if graph.num_nodes else 0,
+                }
+                return GenerationResponse(
+                    png_bytes=png_bytes,
+                    pdf_bytes=pdf_bytes,
+                    validation=val_report.to_dict(),
+                    metadata=meta,
+                    graph=graph,
+                    motor_ir=motor_ir,
+                )
 
             # 2. Enroll casual handwriting photo(s) (+ quantify upload sufficiency & optional 15s latent TTA)
             t0 = time.perf_counter()

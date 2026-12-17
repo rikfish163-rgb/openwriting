@@ -1028,8 +1028,16 @@ def compile_onto_template(
 
     placed_glyphs: list[int] = []
     used_fillable_idx = 0
+    margin_b = min(page_spec.margin_bottom_mm, 0.08 * page_h)
+    max_y_mm = max(cursor_y + page_spec.line_height_mm, page_h - margin_b)
 
-    # Place prose onto detected fillable lines first, then writable areas
+    input_char_count = sum(
+        sum(1 for ch in p.strip() if not ch.isspace()) for p in prose_paragraphs if p.strip()
+    )
+    overflow_prose: list[str] = []
+    overflow_formulas: list[str] = []
+
+    # Place prose onto detected fillable lines first, then writable areas, strictly <= max_y_mm
     for p_idx, para in enumerate(prose_paragraphs):
         clean_para = para.strip()
         if not clean_para:
@@ -1038,13 +1046,18 @@ def compile_onto_template(
             fl = fillable_lines[used_fillable_idx]
             used_fillable_idx += 1
             fx0, fy0, fx1, fy1 = fl.box_xyxy_mm
+            slot_max_y = min(max_y_mm, max(fy1, fy0 + page_spec.line_height_mm * 0.88))
+            if fy0 + page_spec.line_height_mm * 0.88 > max_y_mm + 1e-6:
+                overflow_prose.append(clean_para)
+                continue
             r_id = builder.add_node(
                 NodeType.REGION,
-                [fx0, fy0, fx1, fy1],
+                [fx0, fy0, fx1, min(fy1, slot_max_y)],
                 parent_id=page_id,
                 content=f"template_fill_{p_idx}",
                 payload={"role": "template_fillable_prose", "source_region": fl.region_id},
             )
+            para_ov: list[str] = []
             lines = layout_text_line(
                 builder,
                 r_id,
@@ -1057,19 +1070,26 @@ def compile_onto_template(
                 handwritten=True,
                 template_locked=False,
                 role="template_fillable_prose",
+                max_y_mm=slot_max_y,
+                overflow_out=para_ov,
             )
+            overflow_prose.extend(para_ov)
             for lr in lines:
                 placed_glyphs.extend(lr.glyph_node_ids)
-            end_y = lines[-1].box_xyxy_mm[3] if lines else fy1
+            end_y = lines[-1].box_xyxy_mm[3] if lines else min(fy1, slot_max_y)
             builder.set_box(r_id, [fx0, fy0, fx1, end_y])
             cursor_y = max(cursor_y, end_y + 2.5)
         else:
+            if cursor_y + page_spec.line_height_mm > max_y_mm + 1e-6:
+                overflow_prose.append(clean_para)
+                continue
             r_id = builder.add_node(
                 NodeType.REGION,
-                [default_x0, cursor_y, default_x0 + default_w, cursor_y + page_spec.line_height_mm],
+                [default_x0, cursor_y, default_x0 + default_w, min(max_y_mm, cursor_y + page_spec.line_height_mm)],
                 parent_id=page_id,
                 content=f"template_prose_{p_idx}",
             )
+            para_ov = []
             lines = layout_text_line(
                 builder,
                 r_id,
@@ -1081,21 +1101,29 @@ def compile_onto_template(
                 handwritten=True,
                 template_locked=False,
                 role="template_prose",
+                max_y_mm=max_y_mm,
+                overflow_out=para_ov,
             )
+            overflow_prose.extend(para_ov)
             for lr in lines:
                 placed_glyphs.extend(lr.glyph_node_ids)
             end_y = lines[-1].box_xyxy_mm[3] if lines else cursor_y + page_spec.line_height_mm
             builder.set_box(r_id, [default_x0, cursor_y, default_x0 + default_w, end_y])
             cursor_y = end_y + page_spec.paragraph_gap_mm
 
-    # Place math formulas
+    # Place math formulas (respecting page bottom boundary max_y_mm; never overflow silently)
+    min_formula_h = 12.0
     for f_expr in formulas:
-        if not f_expr.strip():
+        clean_f = f_expr.strip()
+        if not clean_f:
+            continue
+        if cursor_y + min_formula_h > max_y_mm + 1e-6:
+            overflow_formulas.append(clean_f)
             continue
         f_res = compile_math(
             builder,
             page_id,
-            f_expr,
+            clean_f,
             x0_mm=default_x0,
             y0_mm=cursor_y,
             font_size_mm=6.2,
@@ -1104,6 +1132,21 @@ def compile_onto_template(
             center_width_mm=default_w,
         )
         cursor_y = f_res.box_xyxy_mm[3] + page_spec.paragraph_gap_mm
+
+    placed_char_count = len(placed_glyphs)
+    overflow_char_count = sum(
+        sum(1 for ch in seg if not ch.isspace()) for seg in overflow_prose
+    )
+    overflow_summary = {
+        "input_char_count": int(input_char_count),
+        "placed_char_count": int(placed_char_count),
+        "overflow_char_count": int(overflow_char_count),
+        "overflow_prose": list(overflow_prose),
+        "overflow_formulas": list(overflow_formulas),
+        "has_overflow": bool(overflow_char_count > 0 or overflow_formulas),
+        "max_y_mm": float(max_y_mm),
+    }
+    builder.update_payload(page_id, {"layout_overflow": overflow_summary})
 
     # Place table into detected table_area if available, else flow position
     if table is not None:
@@ -1189,6 +1232,7 @@ def compile_onto_template(
         )
 
     graph = builder.build()
+    graph.metadata["layout_overflow"] = overflow_summary
     report = validate_document_graph(graph)
     if not report.passed:
         raise RuntimeError(f"Compiled template overlay document failed validation: {report.to_json()}")

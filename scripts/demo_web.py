@@ -52,15 +52,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to casual handwriting reference photo (repeatable for multi-photo upload).",
     )
+    parser.add_argument("--profile", type=str, default=None, help="Optional saved pure-data .owprofile v2 path.")
     parser.add_argument("--title", type=str, default=None, help="Optional title override.")
     parser.add_argument("--prose", type=str, default=None, help="Optional Chinese prose text (newline-separated paragraphs).")
     parser.add_argument("--formula", type=str, default=None, help="Optional display LaTeX formula override.")
     parser.add_argument("--table-csv", type=str, default=None, help="Optional path to CSV file or inline CSV string.")
     parser.add_argument("--plot-points", type=str, default=None, help="Optional path to plot points file or inline 'x,y[,err]' text.")
-    parser.add_argument("--route", choices=VALID_ROUTES, default="motorfield", help="Generative model route (motorfield, motorhybrid, motorflow, motorcode).")
-    parser.add_argument("--ode-steps", type=int, default=4, help="Rectified-flow ODE steps for motorhybrid/motorflow.")
+    parser.add_argument("--route", choices=VALID_ROUTES, default="inkflow_v2", help="Generative model route (inkflow_v2, motorfield, motorhybrid, motorflow, motorcode).")
+    parser.add_argument("--ode-steps", type=int, default=16, help="Rectified-flow ODE steps for inkflow_v2/motorhybrid/motorflow.")
     parser.add_argument("--residual-scale", type=float, default=1.0, help="Bounded residual flow scale for motorhybrid.")
-    parser.add_argument("--cfg-scale", type=float, default=1.5, help="Classifier-free guidance scale for motorhybrid.")
+    parser.add_argument("--cfg-scale", type=float, default=2.6, help="Classifier-free style guidance scale.")
+    parser.add_argument("--content-cfg-scale", type=float, default=1.6, help="Classifier-free content guidance scale for inkflow_v2.")
     parser.add_argument("--pen", choices=VALID_PENS, default="gel", help="Physical pen type.")
     parser.add_argument("--ink-color", default="#141928", help="Hex ('#141928') or 'r,g,b' or named ink color.")
     parser.add_argument("--baseline-wobble", type=float, default=0.25, help="Baseline wobble imperfection strength [0..1].")
@@ -174,6 +176,13 @@ def run_cli(args: argparse.Namespace) -> dict[str, object]:
             ref_bytes = loaded[0]
             ref_images_bytes = loaded
 
+    prof_bytes: bytes | None = None
+    if args.profile:
+        ppath = Path(args.profile)
+        if not ppath.is_file():
+            raise FileNotFoundError(f"Profile does not exist: {ppath}")
+        prof_bytes = ppath.read_bytes()
+
     req = GenerationRequest(
         template_kind=template_kind,
         title=args.title,
@@ -185,6 +194,7 @@ def run_cli(args: argparse.Namespace) -> dict[str, object]:
         template_filename=template_filename,
         reference_image_bytes=ref_bytes,
         reference_images_bytes=ref_images_bytes,
+        profile_bytes=prof_bytes,
         route=args.route,
         pen_type=args.pen,
         ink_color=args.ink_color,
@@ -197,6 +207,7 @@ def run_cli(args: argparse.Namespace) -> dict[str, object]:
         ode_steps=int(args.ode_steps),
         residual_scale=float(args.residual_scale),
         cfg_scale=float(args.cfg_scale),
+        content_cfg_scale=float(args.content_cfg_scale),
         output_mode=args.mode,
         dpi=args.dpi,
         seed=args.seed,

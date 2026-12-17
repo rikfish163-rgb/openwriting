@@ -395,6 +395,21 @@ def export_multipage_pdf(
     if template_pdf_path is not None:
         t_path = Path(template_pdf_path)
         indices = list(range(len(unpacked))) if page_indices is None else [int(i) for i in page_indices]
+        if len(indices) != len(unpacked):
+            raise ValueError(
+                f"page_indices length ({len(indices)}) must equal pages length ({len(unpacked)}); "
+                "refusing silent overlay truncation."
+            )
+        if any(i < 0 for i in indices):
+            raise ValueError(f"page_indices must be non-negative, got {indices!r}")
+        if len(set(indices)) != len(indices):
+            raise ValueError(f"page_indices contains duplicate target page indices: {indices!r}")
+        if t_path.exists():
+            tpl_sizes = read_pdf_all_page_sizes_mm(t_path)
+            if tpl_sizes and any(i >= len(tpl_sizes) for i in indices):
+                raise ValueError(
+                    f"page_indices {indices!r} out of range for template PDF with {len(tpl_sizes)} page(s)."
+                )
         overlays = [
             (idx, ov)
             for idx, (_img, _sz, ov) in zip(indices, unpacked)

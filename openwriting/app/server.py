@@ -28,7 +28,7 @@ from openwriting.compiler import (
 )
 
 
-def _default_ui_payload() -> dict[str, Any]:
+def _default_ui_payload(default_route: str = "motorfield") -> dict[str, Any]:
     spec = FullPhysicsLabReportSpec()
     tbl = default_full_lab_table()
     plt = default_full_lab_plot()
@@ -51,7 +51,7 @@ def _default_ui_payload() -> dict[str, Any]:
             "formulas_text": spec.display_formula,
             "table_csv": "\n".join(csv_lines),
             "plot_points_text": "\n".join(plot_lines),
-            "route": "motorfield",
+            "route": default_route,
             "pen_type": "gel",
             "ink_color": "#141928",
             "baseline_wobble": 0.25,
@@ -139,9 +139,9 @@ def render_sufficiency_card_html(report: Mapping[str, Any] | None) -> str:
     )
 
 
-def build_studio_html() -> str:
+def build_studio_html(*, default_route: str = "motorfield") -> str:
     """Return a clean, zero-CDN interactive HTML5 Studio SPA."""
-    presets_json = json.dumps(_default_ui_payload(), ensure_ascii=False)
+    presets_json = json.dumps(_default_ui_payload(default_route=default_route), ensure_ascii=False)
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -291,6 +291,17 @@ def build_studio_html() -> str:
       <input id="refFile" type="file" accept="image/*" multiple onchange="assessUploads()" style="flex:1;" />
       <button type="button" class="btn-secondary" onclick="assessUploads()" data-i18n="btnAssess">评估字迹</button>
     </div>
+    <div style="margin-top:8px; padding:9px 10px; border:1px dashed var(--border); border-radius:7px; background:#fbfaf7;">
+      <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+        <input id="profileName" type="text" placeholder="笔迹档案名（如：我的行楷）" style="flex:1; min-width:120px;" />
+        <button type="button" class="btn-secondary" onclick="enrollProfileV2()" data-i18n="btnSaveProfile">记住笔迹 (.owprofile)</button>
+      </div>
+      <div style="display:flex; gap:6px; align-items:center; margin-top:6px;">
+        <label style="margin:0; white-space:nowrap; font-size:11.5px;" data-i18n="lblLoadProfile">加载档案：</label>
+        <input id="profileFile" type="file" accept=".owprofile" style="flex:1; font-size:11.5px;" />
+      </div>
+      <div id="profileStatus" class="field-hint" data-i18n="profileHint">支持纯数据 .owprofile v2（无 pickle），一次录入后可长期复用个人笔迹。</div>
+    </div>
     <div id="sufficiencyCard" class="suff-card">
       <div class="suff-head">
         <span class="suff-title" data-i18n="suffTitle">字迹充分度与预期相似度</span>
@@ -346,8 +357,9 @@ def build_studio_html() -> str:
       <div>
         <label data-i18n="lblRoute">生成路线</label>
         <select id="route">
-          <option value="motorhybrid" data-i18n="optRouteHybrid">MotorHybrid（推荐 · 笔画清秀）</option>
-          <option value="motorflow" data-i18n="optRouteFlow">MotorFlow（推荐 · 最像本人）</option>
+          <option value="inkflow_v2" data-i18n="optRouteInkFlow">InkFlow v2（推荐 · 高仿个人笔迹 + 连续行）</option>
+          <option value="motorhybrid" data-i18n="optRouteHybrid">MotorHybrid（笔画清秀）</option>
+          <option value="motorflow" data-i18n="optRouteFlow">MotorFlow（轨迹生成）</option>
           <option value="motorfield" data-i18n="optRouteField">MotorField（基础底座）</option>
           <option value="motorcode" data-i18n="optRouteCode">MotorCode（程序轨迹）</option>
         </select>
@@ -430,6 +442,9 @@ const I18N = {{
     sec1: '1. 笔迹录入（建议 20–50 字）',
     lblRefPhotos: '日常手写照片（支持多张上传，留空则使用内置 24 字示例）',
     btnAssess: '评估字迹',
+    btnSaveProfile: '记住笔迹 (.owprofile)',
+    lblLoadProfile: '加载档案：',
+    profileHint: '支持纯数据 .owprofile v2（无 pickle），一次录入后可长期复用个人笔迹。',
     suffTitle: '字迹充分度与预期相似度',
     suffPending: '待上传',
     suffAssessing: '评估中...',
@@ -460,7 +475,8 @@ const I18N = {{
     lblPlotPoints: '坐标散点图数据（x, y[, 误差]）',
     sec3: '3. 生成模型、笔具材质与真人细节',
     lblRoute: '生成路线',
-    optRouteHybrid: 'MotorHybrid（推荐 · 笔画清秀）',
+    optRouteInkFlow: 'InkFlow v2（推荐 · 高仿个人笔迹 + 连续行）',
+    optRouteHybrid: 'MotorHybrid（笔画清秀）',
     optRouteFlow: 'MotorFlow（推荐 · 最像本人）',
     optRouteField: 'MotorField（基础底座）',
     optRouteCode: 'MotorCode（程序轨迹）',
@@ -504,6 +520,9 @@ const I18N = {{
     sec1: '1. Writer Enrollment (20–50 chars)',
     lblRefPhotos: 'Casual Handwriting Photo(s) (multi-upload supported; leave empty for 24-char sample)',
     btnAssess: 'Assess Photos',
+    btnSaveProfile: 'Remember Style (.owprofile)',
+    lblLoadProfile: 'Load Profile:',
+    profileHint: 'Pure-data .owprofile v2 (zero pickle). Enroll once and reuse across sessions.',
     suffTitle: 'Upload Sufficiency & Expected Similarity',
     suffPending: 'Pending',
     suffAssessing: 'Assessing...',
@@ -534,7 +553,8 @@ const I18N = {{
     lblPlotPoints: 'Scientific Plot Points (x, y[, y_err])',
     sec3: '3. Generator, Pen Material & Imperfections',
     lblRoute: 'Route',
-    optRouteHybrid: 'MotorHybrid (Rec · Cleanest Strokes)',
+    optRouteInkFlow: 'InkFlow v2 (Rec · Personal Style + Continuous Lines)',
+    optRouteHybrid: 'MotorHybrid (Clean Strokes)',
     optRouteFlow: 'MotorFlow (Rec · Closest Writer Match)',
     optRouteField: 'MotorField (Base Backbone)',
     optRouteCode: 'MotorCode (Programmatic Trajectory)',
@@ -736,6 +756,38 @@ async function assessUploads() {{
   }}
 }}
 
+async function enrollProfileV2() {{
+  const refInput = document.getElementById('refFile');
+  const statusEl = document.getElementById('profileStatus');
+  const files = refInput && refInput.files ? Array.from(refInput.files) : [];
+  if (!files.length) {{
+    statusEl.textContent = currentLang === 'en' ? 'Please upload handwriting photo(s) first.' : '请先上传手写照片，再点击「记住笔迹」。';
+    return;
+  }}
+  statusEl.textContent = currentLang === 'en' ? 'Encoding .owprofile v2...' : '正在提取个人笔迹并生成 .owprofile v2...';
+  try {{
+    const imagesB64 = await Promise.all(files.map(f => fileToBase64(f)));
+    const displayName = (document.getElementById('profileName').value || '').trim() || 'My Handwriting';
+    const resp = await fetch('/api/profile/enroll', {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{ images_base64: imagesB64, display_name: displayName }}),
+    }});
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+    const a = document.createElement('a');
+    a.href = 'data:application/octet-stream;base64,' + data.profile_base64;
+    a.download = (data.info.profile_id || 'my_handwriting') + '.owprofile';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    statusEl.textContent = (currentLang === 'en' ? 'Saved profile: ' : '已保存纯数据档案：')
+      + data.info.profile_id + ' (' + data.info.num_patches + ' patches, OCR=' + data.info.num_ocr_matched + ')';
+  }} catch (err) {{
+    statusEl.textContent = String(err);
+  }}
+}}
+
 async function runGenerate() {{
   const btn = document.getElementById('runBtn');
   btn.disabled = true;
@@ -744,10 +796,12 @@ async function runGenerate() {{
   try {{
     const refInput = document.getElementById('refFile');
     const tmplInput = document.getElementById('templateFile');
+    const profInput = document.getElementById('profileFile');
     const refFiles = refInput && refInput.files ? Array.from(refInput.files) : [];
     const refImagesB64 = refFiles.length ? await Promise.all(refFiles.map(f => fileToBase64(f))) : null;
     const refB64 = refImagesB64 && refImagesB64.length ? refImagesB64[0] : null;
     const tmplB64 = await fileToBase64(tmplInput.files[0]);
+    const profB64 = profInput && profInput.files && profInput.files[0] ? await fileToBase64(profInput.files[0]) : null;
     const payload = {{
       template_kind: document.getElementById('templateKind').value,
       title: document.getElementById('title').value,
@@ -759,6 +813,8 @@ async function runGenerate() {{
       template_filename: tmplInput.files[0] ? tmplInput.files[0].name : null,
       reference_base64: refB64,
       reference_images_base64: refImagesB64,
+      profile_base64: profB64,
+      profile_name: (document.getElementById('profileName').value || '').trim() || null,
       route: document.getElementById('route').value,
       pen_type: document.getElementById('penType').value,
       ink_color: document.getElementById('inkColor').value,
@@ -834,6 +890,7 @@ def _parse_json_request(body: dict[str, Any]) -> GenerationRequest:
         if decoded:
             ref_images_bytes = decoded
     tmpl_b64 = body.get("template_base64")
+    prof_b64 = body.get("profile_base64")
     return GenerationRequest(
         template_kind=str(body.get("template_kind", "full_lab_report")),
         title=body.get("title"),
@@ -845,6 +902,8 @@ def _parse_json_request(body: dict[str, Any]) -> GenerationRequest:
         template_filename=body.get("template_filename"),
         reference_image_bytes=base64.b64decode(ref_b64) if ref_b64 else None,
         reference_images_bytes=ref_images_bytes,
+        profile_bytes=base64.b64decode(prof_b64) if prof_b64 else None,
+        profile_name=body.get("profile_name"),
         route=str(body.get("route", "motorfield")),
         pen_type=str(body.get("pen_type", "gel")),
         ink_color=str(body.get("ink_color", "#141928")),
@@ -854,9 +913,10 @@ def _parse_json_request(body: dict[str, Any]) -> GenerationRequest:
         casualness=float(body.get("casualness", 1.0)),
         enable_adapt=bool(body.get("enable_adapt", False)),
         adapt_budget_seconds=float(body.get("adapt_budget_seconds", 15.0)),
-        ode_steps=int(body.get("ode_steps", 4)),
+        ode_steps=int(body.get("ode_steps", 12)),
         residual_scale=float(body.get("residual_scale", 1.0)),
-        cfg_scale=float(body.get("cfg_scale", 1.5)),
+        cfg_scale=float(body.get("cfg_scale", 2.6)),
+        content_cfg_scale=float(body.get("content_cfg_scale", 1.6)),
         output_mode=str(body.get("output_mode", "print")),
         dpi=int(body.get("dpi", 150)),
         seed=int(body.get("seed", 42)),
@@ -870,7 +930,8 @@ def create_http_server(
     port: int = 7860,
 ) -> ThreadingHTTPServer:
     """Create a stdlib ThreadingHTTPServer bound to (host, port) serving OpenWriting Studio."""
-    html_bytes = build_studio_html().encode("utf-8")
+    default_route = "inkflow_v2" if service.registry.find_checkpoint("inkflow_v2") is not None else "motorfield"
+    html_bytes = build_studio_html(default_route=default_route).encode("utf-8")
 
     class StudioHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -906,7 +967,7 @@ def create_http_server(
                 return
 
             if self.path == "/api/presets":
-                self._send_json(HTTPStatus.OK, _default_ui_payload())
+                self._send_json(HTTPStatus.OK, _default_ui_payload(default_route=default_route))
                 return
 
             if self.path == "/api/sample-reference":
@@ -924,7 +985,7 @@ def create_http_server(
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {self.path}"})
 
         def do_POST(self) -> None:
-            if self.path not in ("/api/generate", "/api/assess"):
+            if self.path not in ("/api/generate", "/api/assess", "/api/profile/enroll"):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {self.path}"})
                 return
 
@@ -934,6 +995,32 @@ def create_http_server(
                     raise ValueError(f"Invalid Content-Length: {length}")
                 raw = self.rfile.read(length)
                 body = json.loads(raw.decode("utf-8"))
+
+                if self.path == "/api/profile/enroll":
+                    imgs_raw = body.get("images_base64") or body.get("reference_images_base64")
+                    photo_bytes: list[bytes] = []
+                    if isinstance(imgs_raw, list):
+                        photo_bytes = [base64.b64decode(x) for x in imgs_raw if x]
+                    else:
+                        single = body.get("reference_base64") or body.get("image_base64")
+                        if single:
+                            photo_bytes = [base64.b64decode(single)]
+                    if not photo_bytes:
+                        raise ValueError("POST /api/profile/enroll requires 'images_base64' or 'reference_base64'.")
+                    prof_raw, prof_info = service.enroll_profile_v2(
+                        photo_bytes,
+                        display_name=str(body.get("display_name") or "My Handwriting"),
+                        profile_id=body.get("profile_id"),
+                        use_ocr=bool(body.get("use_ocr", True)),
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "profile_base64": base64.b64encode(prof_raw).decode("ascii"),
+                            "info": prof_info,
+                        },
+                    )
+                    return
 
                 if self.path == "/api/assess":
                     imgs_raw = body.get("images_base64") or body.get("reference_images_base64")

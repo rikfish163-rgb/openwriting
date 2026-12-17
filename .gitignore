@@ -10,12 +10,12 @@ dist/
 build/
 
 # Model checkpoints, datasets, and large binary artifacts
-checkpoints/
-checkpoints_*/
-runs/
-data/
-raw/
-processed/
+/checkpoints/
+/checkpoints_*/
+/runs/
+/data/
+/raw/
+/processed/
 *.pt
 *.pth
 *.ckpt

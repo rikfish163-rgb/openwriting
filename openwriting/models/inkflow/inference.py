@@ -1,0 +1,928 @@
+"""End-to-end InkFlow v2 inference, safe `.owprofile` v2 enrollment, and R2 Kubelka-Munk page compositing.
+
+Unifies BOTH Stage 2A (3,755-char `64x64`) and Stage 2B (continuous `64xW` Chinese text lines +
+3,755-char replay) checkpoints cleanly behind one deep module for Studio Web UI & CLI:
+1. Casual photo enrollment via v2 `ReferencePreprocessor` (zero ruled-line leakage) + optional
+   RapidOCR content-normalized encoding -> validated pure-data `WriterProfileV2` (`.owprofile`).
+2. Continuous line synthesis (`64 x W` native single-pass ODE for Stage 2B line checkpoints, or
+   batched per-glyph rhythmic layout for char-only checkpoints) plus isolated `64x64` glyph
+   synthesis for grid cells, table cells, and formulas.
+3. Physical Tier R2 Kubelka-Munk optical mixing (gel / ballpoint / fountain / pencil + arbitrary
+   hex ink color + paper relief + specular sheen + optional camera photo mode) onto any built-in
+   or custom uploaded PDF/PNG template.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import io
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import uuid
+
+import numpy as np
+from PIL import Image, ImageDraw
+import torch
+
+from openwriting.contracts import (
+    ConstraintFlag,
+    DocumentGraph,
+    NodeType,
+    PenType,
+    make_sample_material_posterior,
+)
+from openwriting.data.hwdb_lines import CanonicalLineRenderer
+from openwriting.data.hwdb_pairs import CanonicalGlyphRenderer, normalize_gnt_to_ink_field
+from openwriting.enrollment.preprocess import ReferencePreprocessor
+from openwriting.enrollment.profile_v2 import WriterProfileV2
+from openwriting.models.inkflow.generator import InkFlowConfig, InkFlowModel
+from openwriting.models.inkflow.sampler import sample_ink_ode
+from openwriting.renderer.camera import CameraConfig, apply_camera_pipeline, linear_to_srgb
+from openwriting.renderer.compositor import LoadedTemplate, load_template
+from openwriting.renderer.graphite import paper_heightmap_mm
+from openwriting.renderer.pdf_export import export_print_pdf
+from openwriting.renderer.r1_deposition import R1TileOutput, decode_material
+from openwriting.renderer.r2_kubelka_munk import apply_r2_tile
+
+
+def _parse_hex_to_linear_rgb(color: str) -> tuple[float, float, float]:
+    s = str(color or "#141928").strip()
+    if s.startswith("#"):
+        h = s[1:]
+        if len(h) == 3:
+            h = "".join(ch * 2 for ch in h)
+        if len(h) == 6:
+            vals = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+            return tuple(
+                c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in vals
+            )  # type: ignore[return-value]
+    return (0.007, 0.010, 0.021)
+
+
+@dataclass
+class EnrolledInkFlowStyle:
+    """In-memory enrolled style memory plus provenance telemetry."""
+
+    style_tokens: torch.Tensor  # [1, K, d_style]
+    style_global: torch.Tensor  # [1, d_style]
+    num_patches: int
+    num_ocr_matched: int
+    ocr_chars: str
+    quality_score: float
+    profile_id: str = ""
+    encoder_version: str = "inkflow_v2"
+
+
+class InkFlowSynthesizer:
+    """High-level InkFlow v2 inference engine supporting both continuous lines and isolated chars."""
+
+    def __init__(
+        self,
+        model: InkFlowModel,
+        *,
+        device: str | torch.device = "cpu",
+        resolution: int = 64,
+        time_shift: float = 2.5,
+        supports_lines: bool = False,
+        line_font_size: Optional[int] = None,
+        line_default_pacing: float = 0.74,
+        max_line_chars: int = 24,
+        checkpoint_path: Optional[Path] = None,
+        encoder_version: str = "inkflow_v2_poc",
+    ) -> None:
+        self.device = torch.device(device)
+        self.model = model.to(self.device).eval()
+        self.resolution = int(resolution)
+        self.time_shift = float(time_shift)
+        self.supports_lines = bool(supports_lines)
+        self.max_line_chars = max(4, int(max_line_chars))
+        self.checkpoint_path = checkpoint_path
+        self.encoder_version = str(encoder_version)
+
+        self.glyph_renderer = CanonicalGlyphRenderer(
+            canvas_size=self.resolution, inner_size=int(round(self.resolution * 0.78))
+        )
+        self.line_renderer = CanonicalLineRenderer(
+            canvas_height=self.resolution,
+            font_size=int(line_font_size) if line_font_size is not None else int(round(self.resolution * 0.53)),
+            default_pacing=float(line_default_pacing),
+        )
+        self._ocr_engine: Any = None
+        self._ocr_checked: bool = False
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        ckpt_path: str | Path,
+        *,
+        device: str | torch.device = "cpu",
+    ) -> "InkFlowSynthesizer":
+        p = Path(ckpt_path)
+        ck = torch.load(p, map_location="cpu", weights_only=False)
+        preset = str(ck.get("preset", "poc"))
+        cfg = (
+            InkFlowConfig.tiny()
+            if preset == "tiny"
+            else InkFlowConfig.full()
+            if preset == "full"
+            else InkFlowConfig.poc()
+        )
+        model = InkFlowModel(cfg)
+        sd = ck.get("state_dict", ck)
+        model.load_state_dict(sd, strict=True)
+
+        stage = str(ck.get("stage", ""))
+        mode = str(ck.get("mode", "rdfm"))
+        supports_lines = ("line" in stage.lower()) or ("canvas_width" in ck)
+        resolution = int(ck.get("resolution", 64))
+        time_shift = float(ck.get("loss_cfg", {}).get("time_shift", 2.5))
+        enc_ver = f"inkflow_v2_{stage or mode}_{preset}"
+        return cls(
+            model,
+            device=device,
+            resolution=resolution,
+            time_shift=time_shift,
+            supports_lines=supports_lines,
+            line_font_size=int(ck["line_font_size"]) if "line_font_size" in ck else None,
+            line_default_pacing=float(ck.get("line_default_pacing", 0.74)),
+            max_line_chars=int(ck.get("max_line_chars", 24)),
+            checkpoint_path=p,
+            encoder_version=enc_ver,
+        )
+
+    def _get_ocr_rec(self):
+        if self._ocr_checked:
+            return self._ocr_engine
+        self._ocr_checked = True
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+
+            ocr = RapidOCR()
+            rec = getattr(ocr, "text_rec", None) or getattr(ocr, "text_recognizer", None)
+            self._ocr_engine = (ocr, rec)
+        except Exception:
+            self._ocr_engine = None
+        return self._ocr_engine
+
+    def _transcribe_patches(
+        self, patches_density: np.ndarray
+    ) -> Tuple[Optional[np.ndarray], np.ndarray, List[str]]:
+        eng = self._get_ocr_rec()
+        n = len(patches_density)
+        if eng is None or n == 0:
+            return None, np.zeros((n,), dtype=bool), [""] * n
+        ocr, rec_fn = eng
+        canons: List[np.ndarray] = []
+        has_mask: List[bool] = []
+        texts: List[str] = []
+        for p in patches_density[:, 0]:
+            peak = max(float(np.percentile(p, 99.0)), 0.25)
+            p_norm = np.clip(p / peak, 0.0, 1.0)
+            img_u8 = np.clip((1.0 - p_norm) * 255.0, 0, 255).astype(np.uint8)
+            h, w = img_u8.shape
+            margin = max(8, h // 6)
+            pad = np.full((h + 2 * margin, w + 2 * margin), 255, dtype=np.uint8)
+            pad[margin : margin + h, margin : margin + w] = img_u8
+            pil48 = Image.fromarray(pad, mode="L").resize((48, 48), Image.Resampling.BICUBIC)
+            rgb48 = np.stack([np.asarray(pil48)] * 3, axis=-1)
+            if rec_fn is not None:
+                res, _ = rec_fn([rgb48])
+            else:
+                res, _ = ocr(rgb48, use_det=False, use_cls=False, use_rec=True)
+            ch = ""
+            if res:
+                txt = str(res[0][0]).strip()
+                score = float(res[0][1]) if len(res[0]) > 1 else 0.0
+                if len(txt) == 1 and "\u4e00" <= txt <= "\u9fff" and score >= 0.72:
+                    ch = txt
+            texts.append(ch)
+            if ch:
+                canons.append(self.glyph_renderer.render(ch))
+                has_mask.append(True)
+            else:
+                canons.append(np.zeros_like(p))
+                has_mask.append(False)
+
+        mask_arr = np.asarray(has_mask, dtype=bool)
+        if not bool(mask_arr.any()):
+            return None, mask_arr, texts
+        return np.stack(canons, axis=0)[:, None, :, :].astype(np.float32), mask_arr, texts
+
+    @torch.no_grad()
+    def enroll_images(
+        self,
+        images_rgb: Sequence[np.ndarray],
+        *,
+        max_patches: int = 24,
+        use_ocr: bool = True,
+        profile_id: Optional[str] = None,
+        display_name: str = "My Handwriting",
+    ) -> Tuple[EnrolledInkFlowStyle, WriterProfileV2]:
+        """Extract clean handwriting patches from casual photos and encode into a safe `.owprofile` v2."""
+        pre = ReferencePreprocessor(segmentation_mode="classical", rectify=False, max_patches=max_patches)
+        patches_list: List[np.ndarray] = []
+        inner_sz = int(round(self.resolution * 0.81))
+
+        for img in images_rgb:
+            batch = pre(img)
+            n_valid = int(batch.valid.sum().item())
+            if n_valid <= 0:
+                continue
+            hw = batch.handwriting[0, :n_valid, 0].detach().cpu().numpy()
+            for patch in hw:
+                # Peak-normalize phone-photo ink contrast to match CASIA [0, 1] dark-ink distribution!
+                peak = max(float(np.percentile(patch, 99.0)), 0.22)
+                p_norm = np.clip((patch - 0.04) / max(peak - 0.04, 0.15), 0.0, 1.0)
+                gray_u8 = np.clip((1.0 - p_norm) * 255.0, 0, 255).astype(np.uint8)
+                field, meta = normalize_gnt_to_ink_field(
+                    gray_u8, canvas_size=self.resolution, inner_size=inner_sz
+                )
+                if meta["ink_mass"] >= 0.015:
+                    patches_list.append(field)
+                if len(patches_list) >= max_patches:
+                    break
+            if len(patches_list) >= max_patches:
+                break
+
+        if not patches_list:
+            raise ValueError(
+                "未从上传图片中检测到有效手写字迹（空白纸或纯横线无法建档），请上传清晰的手写照片。"
+            )
+
+        patches_np = np.stack(patches_list, axis=0)[:, None, :, :].astype(np.float32)
+        ref_i = torch.from_numpy(patches_np).unsqueeze(0).to(self.device)
+
+        canons_np, has_mask, texts = (
+            self._transcribe_patches(patches_np)
+            if use_ocr
+            else (None, np.zeros((len(patches_np),), dtype=bool), [""] * len(patches_np))
+        )
+        n_ocr = int(has_mask.sum())
+        if canons_np is not None and n_ocr >= 2:
+            ref_c = torch.from_numpy(canons_np).unsqueeze(0).to(self.device)
+            has_c = torch.from_numpy(has_mask).unsqueeze(0).to(self.device)
+            st, sg = self.model.encode_style(ref_i, ref_c, has_canon=has_c)
+        else:
+            st, sg = self.model.encode_style(ref_i, None)
+
+        # Compute clean quality proxy from ink density richness and patch count
+        mean_mass = float(patches_np.mean())
+        qual = float(np.clip(0.35 + 0.40 * min(len(patches_list) / 20.0, 1.0) + 0.25 * min(mean_mass / 0.12, 1.0), 0.20, 0.99))
+        pid = profile_id or f"ow_{uuid.uuid4().hex[:10]}"
+        unique_chars = len({t for t in texts if t}) if n_ocr > 0 else len(patches_list)
+
+        prof = WriterProfileV2(
+            profile_id=pid,
+            display_name=display_name or pid,
+            encoder_version=self.encoder_version,
+        )
+        prof.merge_script_observation(
+            "chinese",
+            st[0],
+            sg[0],
+            num_samples=len(patches_list),
+            num_unique_chars=max(1, unique_chars),
+            quality_score=qual,
+            has_transcripts=(n_ocr >= 2),
+        )
+        enrolled = EnrolledInkFlowStyle(
+            style_tokens=st,
+            style_global=sg,
+            num_patches=len(patches_list),
+            num_ocr_matched=n_ocr,
+            ocr_chars="".join(t for t in texts if t),
+            quality_score=qual,
+            profile_id=pid,
+            encoder_version=self.encoder_version,
+        )
+        return enrolled, prof
+
+    def style_from_profile(self, profile: WriterProfileV2, script: str = "chinese") -> EnrolledInkFlowStyle:
+        """Load enrolled style tensors directly from a saved pure-data `WriterProfileV2`."""
+        profile.validate()
+        bucket = profile.script_memories.get(script) or next(iter(profile.script_memories.values()))
+        tok = bucket["tokens"].to(device=self.device, dtype=torch.float32)
+        glb = bucket["global"].to(device=self.device, dtype=torch.float32)
+        if tok.ndim == 2:
+            tok = tok.unsqueeze(0)
+        if glb.ndim == 1:
+            glb = glb.unsqueeze(0)
+        expected_dim = self.model.config.style.d_style
+        if tok.shape[-1] != expected_dim or glb.shape[-1] != expected_dim:
+            raise ValueError(
+                f"Profile style dim {tok.shape[-1]} does not match active InkFlow model dim {expected_dim}."
+            )
+        st_info = profile.script_stats.get(script)
+        return EnrolledInkFlowStyle(
+            style_tokens=tok,
+            style_global=glb,
+            num_patches=int(st_info.num_samples) if st_info else 20,
+            num_ocr_matched=int(st_info.num_unique_chars) if st_info else 0,
+            ocr_chars="",
+            quality_score=float(st_info.quality_score) if st_info else 0.85,
+            profile_id=profile.profile_id,
+            encoder_version=profile.encoder_version,
+        )
+
+    @torch.no_grad()
+    def synthesize_chars_batch(
+        self,
+        chars: Sequence[str],
+        style: EnrolledInkFlowStyle,
+        *,
+        ode_steps: int = 16,
+        cfg_scale: float = 2.8,
+        content_cfg_scale: float = 1.6,
+        seed: int = 42,
+        batch_size: int = 32,
+    ) -> List[np.ndarray]:
+        """Synthesize a batch of isolated `[64, 64]` character ink densities."""
+        if not chars:
+            return []
+        out_list: List[np.ndarray] = []
+        gen = torch.Generator(device=self.device)
+        gen.manual_seed(int(seed))
+        for i in range(0, len(chars), batch_size):
+            chunk = chars[i : i + batch_size]
+            can_np = np.stack([self.glyph_renderer.render(ch) for ch in chunk], axis=0)[:, None, :, :]
+            can_t = torch.from_numpy(can_np).to(self.device)
+            b = can_t.shape[0]
+            st = style.style_tokens.expand(b, -1, -1)
+            sg = style.style_global.expand(b, -1)
+            noise = torch.randn(can_t.shape, device=self.device, dtype=can_t.dtype, generator=gen)
+            dens = sample_ink_ode(
+                self.model,
+                can_t,
+                st,
+                sg,
+                steps=ode_steps,
+                time_shift=self.time_shift,
+                cfg_scale=cfg_scale,
+                content_cfg_scale=content_cfg_scale,
+                noise=noise,
+            )
+            out_list.extend(dens.cpu().numpy()[:, 0])
+        return out_list
+
+    @torch.no_grad()
+    def synthesize_lines_batch(
+        self,
+        texts: Sequence[str],
+        style: EnrolledInkFlowStyle,
+        *,
+        target_ink_widths: Optional[Sequence[Optional[int]]] = None,
+        ode_steps: int = 16,
+        cfg_scale: float = 2.8,
+        content_cfg_scale: float = 1.6,
+        seed: int = 42,
+        batch_size: int = 8,
+    ) -> List[np.ndarray]:
+        """Synthesize continuous Chinese text lines `[64, W_i]` in ONE batched ODE pass per width bucket."""
+        if not texts:
+            return []
+        if not self.supports_lines:
+            # Graceful fallback for char-only Stage 1/2A checkpoints: compose per-char glyphs naturally
+            results: List[np.ndarray] = []
+            for idx, txt in enumerate(texts):
+                chs = [c for c in txt if not c.isspace()]
+                if not chs:
+                    results.append(np.zeros((self.resolution, 64), dtype=np.float32))
+                    continue
+                glyphs = self.synthesize_chars_batch(
+                    chs, style, ode_steps=ode_steps, cfg_scale=cfg_scale,
+                    content_cfg_scale=content_cfg_scale, seed=seed + idx * 97
+                )
+                results.append(np.concatenate(glyphs, axis=1))
+            return results
+
+        # If any line exceeds `self.max_line_chars` (e.g. 50px continuous phrase model with max 10 chars),
+        # split cleanly at punctuation or chunk boundaries, synthesize each crisp continuous chunk,
+        # and concatenate horizontally with zero drift!
+        if any(len(t) > self.max_line_chars for t in texts):
+            out_long: List[np.ndarray] = []
+            for idx, txt in enumerate(texts):
+                chunks: List[str] = []
+                cur = ""
+                for ch in txt:
+                    cur += ch
+                    if len(cur) >= self.max_line_chars or (len(cur) >= max(5, self.max_line_chars - 3) and ch in "，。、；：！？,.;:!?"):
+                        chunks.append(cur)
+                        cur = ""
+                if cur:
+                    if chunks and len(cur) <= 2 and len(chunks[-1]) + len(cur) <= self.max_line_chars:
+                        chunks[-1] += cur
+                    else:
+                        chunks.append(cur)
+                sub_strips = self.synthesize_lines_batch(
+                    chunks,
+                    style,
+                    target_ink_widths=None,
+                    ode_steps=ode_steps,
+                    cfg_scale=cfg_scale,
+                    content_cfg_scale=content_cfg_scale,
+                    seed=seed + idx * 131,
+                    batch_size=batch_size,
+                )
+                # Trim outer empty margins of each chunk cleanly before joining
+                trimmed: List[np.ndarray] = []
+                for s in sub_strips:
+                    xs = np.where(s.max(axis=0) > 0.04)[0]
+                    if xs.size > 0:
+                        trimmed.append(s[:, max(0, int(xs[0]) - 4) : min(s.shape[1], int(xs[-1]) + 5)])
+                    else:
+                        trimmed.append(s[:, :24])
+                out_long.append(np.concatenate(trimmed, axis=1) if trimmed else np.zeros((self.resolution, 64), dtype=np.float32))
+            return out_long
+
+        # Compute per-line target span and pad to common multiple-of-16 width per batch
+        widths_req = list(target_ink_widths) if target_ink_widths is not None else [None] * len(texts)
+        spans: List[int] = []
+        for txt, tw in zip(texts, widths_req):
+            if tw is not None and int(tw) > 0:
+                spans.append(min(744, max(32, int(tw))))
+            else:
+                nat = self.line_renderer.measure_natural_width(txt)
+                spans.append(min(744, max(32, int(round(nat * self.line_renderer.default_pacing)))))
+
+        out_strips: List[np.ndarray] = []
+        gen = torch.Generator(device=self.device)
+        gen.manual_seed(int(seed))
+        for i in range(0, len(texts), batch_size):
+            sub_txts = texts[i : i + batch_size]
+            sub_spans = spans[i : i + batch_size]
+            raw_max = max(sub_spans) + 2 * self.line_renderer.x_margin
+            canvas_w = max(128, min(768, ((raw_max + 15) // 16) * 16))
+            can_np = np.stack(
+                [
+                    self.line_renderer.render(t, canvas_width=canvas_w, target_ink_width=sp)
+                    for t, sp in zip(sub_txts, sub_spans)
+                ],
+                axis=0,
+            )[:, None, :, :]
+            can_t = torch.from_numpy(can_np).to(self.device)
+            b = can_t.shape[0]
+            st = style.style_tokens.expand(b, -1, -1)
+            sg = style.style_global.expand(b, -1)
+            noise = torch.randn(can_t.shape, device=self.device, dtype=can_t.dtype, generator=gen)
+            dens = sample_ink_ode(
+                self.model,
+                can_t,
+                st,
+                sg,
+                steps=ode_steps,
+                time_shift=self.time_shift,
+                cfg_scale=cfg_scale,
+                content_cfg_scale=content_cfg_scale,
+                noise=noise,
+            )
+            arr = dens.cpu().numpy()[:, 0]
+            for k, sp in enumerate(sub_spans):
+                crop_w = min(canvas_w, sp + 2 * self.line_renderer.x_margin)
+                out_strips.append(arr[k, :, :crop_w])
+        return out_strips
+
+
+def _paste_density_field(
+    page_density: np.ndarray,
+    patch: np.ndarray,
+    x0: int,
+    y0: int,
+    w: int,
+    h: int,
+    *,
+    ink_gain: float = 1.18,
+) -> None:
+    """Alpha/max-composite a resized ink density patch onto the full-page optical density map."""
+    H_p, W_p = page_density.shape
+    if w <= 1 or h <= 1:
+        return
+    pil = Image.fromarray(np.clip(patch * 255.0, 0.0, 255.0).astype(np.uint8), mode="L")
+    res = np.asarray(pil.resize((w, h), Image.Resampling.BICUBIC), dtype=np.float32) / 255.0
+    res[res < 0.035] = 0.0
+    res = np.power(np.clip(res, 0.0, 1.0), 1.12) * float(ink_gain)
+
+    px0 = max(0, x0)
+    py0 = max(0, y0)
+    px1 = min(W_p, x0 + w)
+    py1 = min(H_p, y0 + h)
+    if px1 <= px0 or py1 <= py0:
+        return
+    sub = res[py0 - y0 : py1 - y0, px0 - x0 : px1 - x0]
+    page_density[py0:py1, px0:px1] = np.maximum(page_density[py0:py1, px0:px1], sub)
+
+
+def _draw_handwritten_stroke_line(
+    page_density: np.ndarray,
+    pts_px: Sequence[Tuple[float, float]],
+    *,
+    width_px: float,
+    density: float,
+    rng: np.random.Generator,
+    jitter_px: float = 0.45,
+) -> None:
+    """Draw a subtly jittered handwritten ink polyline directly onto the optical density map."""
+    if len(pts_px) < 2:
+        return
+    H_p, W_p = page_density.shape
+    xs = [p[0] for p in pts_px]
+    ys = [p[1] for p in pts_px]
+    pad = max(4, int(round(width_px * 2.5 + 3)))
+    x0 = max(0, int(np.floor(min(xs))) - pad)
+    y0 = max(0, int(np.floor(min(ys))) - pad)
+    x1 = min(W_p, int(np.ceil(max(xs))) + pad)
+    y1 = min(H_p, int(np.ceil(max(ys))) + pad)
+    if x1 <= x0 + 1 or y1 <= y0 + 1:
+        return
+    # Supersample 2x for crisp anti-aliased strokes
+    ss = 2
+    loc = Image.new("L", ((x1 - x0) * ss, (y1 - y0) * ss), 0)
+    draw = ImageDraw.Draw(loc)
+    dense_pts: List[Tuple[float, float]] = []
+    for k in range(len(pts_px) - 1):
+        ax, ay = pts_px[k]
+        bx, by = pts_px[k + 1]
+        dist = float(np.hypot(bx - ax, by - ay))
+        n_sub = max(1, int(dist / 6.0))
+        for s in range(n_sub):
+            t = s / float(n_sub)
+            jx = float(rng.normal(0.0, jitter_px)) if 0 < s < n_sub else 0.0
+            jy = float(rng.normal(0.0, jitter_px)) if 0 < s < n_sub else 0.0
+            dense_pts.append(((ax + (bx - ax) * t + jx - x0) * ss, (ay + (by - ay) * t + jy - y0) * ss))
+    dense_pts.append(((pts_px[-1][0] - x0) * ss, (pts_px[-1][1] - y0) * ss))
+    w_ss = max(2, int(round(width_px * ss)))
+    draw.line(dense_pts, fill=255, width=w_ss, joint="curve")
+    arr = np.asarray(loc.resize((x1 - x0, y1 - y0), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+    page_density[y0:y1, x0:x1] = np.maximum(page_density[y0:y1, x0:x1], arr * float(density))
+
+
+def _render_handwritten_punctuation(ch: str, stroke_w: float, rng: np.random.Generator) -> Optional[np.ndarray]:
+    """Synthesize clean organic handwritten CJK/ASCII punctuation when using a CJK-only char model."""
+    if ch not in "，。、；：！？,.!?;:·":
+        return None
+    ss = 2
+    sz = 64 * ss
+    im = Image.new("L", (sz, sz), 0)
+    dr = ImageDraw.Draw(im)
+    w = max(4, int(round(stroke_w * ss)))
+    jx = float(rng.uniform(-3.0, 3.0))
+    jy = float(rng.uniform(-3.0, 3.0))
+    if ch in ("。",):
+        cx, cy = 44 + jx, 96 + jy
+        rx, ry = 14 + rng.uniform(-1.5, 1.5), 13 + rng.uniform(-1.5, 1.5)
+        dr.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], outline=245, width=max(4, w - 2))
+    elif ch in ("，", ","):
+        cx, cy = 46 + jx, 92 + jy
+        dr.line([(cx, cy - 4), (cx + 2, cy + 4), (cx - 6, cy + 16)], fill=245, width=w, joint="curve")
+    elif ch in ("、",):
+        cx, cy = 46 + jx, 92 + jy
+        dr.line([(cx - 5, cy - 5), (cx + 7, cy + 7)], fill=245, width=w)
+    elif ch in (".", "·"):
+        cx, cy = (58 if ch == "·" else 44) + jx, (64 if ch == "·" else 98) + jy
+        r = max(3.5, w * 0.65)
+        dr.ellipse([cx - r, cy - r, cx + r, cy + r], fill=245)
+    elif ch in ("：", ":"):
+        cx = 54 + jx
+        r = max(3.5, w * 0.65)
+        dr.ellipse([cx - r, 52 + jy - r, cx + r, 52 + jy + r], fill=245)
+        dr.ellipse([cx - r + 1, 86 + jy - r, cx + r + 1, 86 + jy + r], fill=245)
+    elif ch in ("；", ";"):
+        cx = 54 + jx
+        r = max(3.5, w * 0.65)
+        dr.ellipse([cx - r, 52 + jy - r, cx + r, 52 + jy + r], fill=245)
+        dr.line([(cx + 1, 84 + jy), (cx - 5, 102 + jy)], fill=245, width=w)
+    elif ch in ("！", "!"):
+        cx = 58 + jx
+        dr.line([(cx + 1, 26 + jy), (cx - 1, 78 + jy)], fill=245, width=w)
+        r = max(3.5, w * 0.65)
+        dr.ellipse([cx - r, 94 + jy - r, cx + r, 94 + jy + r], fill=245)
+    elif ch in ("？", "?"):
+        cx = 56 + jx
+        dr.arc([cx - 14, 24 + jy, cx + 14, 54 + jy], start=200, end=45, fill=245, width=w)
+        dr.line([(cx + 10, 48 + jy), (cx, 62 + jy), (cx, 78 + jy)], fill=245, width=w)
+        r = max(3.5, w * 0.65)
+        dr.ellipse([cx - r, 94 + jy - r, cx + r, 94 + jy + r], fill=245)
+    else:
+        return None
+    return np.asarray(im.resize((64, 64), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+
+
+def render_document_graph_with_inkflow(
+    graph: DocumentGraph,
+    synthesizer: InkFlowSynthesizer,
+    style: EnrolledInkFlowStyle,
+    template_bg: Any,
+    *,
+    pen_type: str = "gel",
+    ink_color: str = "#141928",
+    output_mode: str = "print",
+    dpi: int = 150,
+    ode_steps: int = 16,
+    cfg_scale: float = 2.8,
+    content_cfg_scale: float = 1.6,
+    baseline_wobble: float = 0.25,
+    seed: int = 42,
+) -> Tuple[bytes, Optional[bytes], Dict[str, Any]]:
+    """Render an entire `DocumentGraph` using InkFlow v2 + physical Tier R2 Kubelka-Munk optics.
+
+    - Multi-char prose lines (`NodeType.LINE` with >= 2 handwritten glyphs, NOT grid cells):
+      synthesized natively as continuous handwritten lines (when Stage 2B line model is loaded)
+      for authentic inter-character flow, ligatures, punctuation spacing, and baseline wave!
+    - Grid cells, table cells, math symbols, and isolated glyphs:
+      synthesized cleanly as batched `64x64` glyphs aligned precisely to their physical mm boxes!
+    """
+    page_w_mm = float(graph.metadata.get("page_width_mm", 210.0))
+    page_h_mm = float(graph.metadata.get("page_height_mm", 297.0))
+    loaded: LoadedTemplate = load_template(
+        template_bg, page_size_mm=(page_w_mm, page_h_mm), dpi=int(dpi), device="cpu"
+    )
+    H_px, W_px = int(loaded.background_linear.shape[1]), int(loaded.background_linear.shape[2])
+    sx = float(W_px) / max(page_w_mm, 1.0)
+    sy = float(H_px) / max(page_h_mm, 1.0)
+    px_size_mm = 25.4 / float(dpi)
+
+    # Group handwritten GLYPH nodes by parent LINE node so continuous prose lines render holistically!
+    line_children: Dict[int, List[int]] = {}
+    isolated_glyphs: List[int] = []
+    for nid in range(graph.num_nodes):
+        if int(graph.node_type[nid]) != int(NodeType.GLYPH):
+            continue
+        flags = int(graph.constraints[nid])
+        if not (flags & int(ConstraintFlag.HANDWRITTEN)):
+            continue
+        ch = graph.content_of(nid)
+        if not ch or ch.isspace():
+            continue
+        pid = int(graph.parent_id[nid])
+        role = str(graph.payload[nid].get("role", ""))
+        is_grid_or_cell = (role in ("grid_glyph", "table_cell_glyph", "math_glyph")) or bool(
+            flags & int(ConstraintFlag.LOCK_BOX)
+        )
+        if (
+            synthesizer.supports_lines
+            and not is_grid_or_cell
+            and pid >= 0
+            and int(graph.node_type[pid]) == int(NodeType.LINE)
+        ):
+            line_children.setdefault(pid, []).append(nid)
+        else:
+            isolated_glyphs.append(nid)
+
+    # Sort glyphs left-to-right within each continuous line
+    continuous_lines: List[Tuple[int, str, Tuple[float, float, float, float]]] = []
+    for lid, gids in sorted(line_children.items()):
+        if len(gids) < 2:
+            isolated_glyphs.extend(gids)
+            continue
+        gids_sorted = sorted(gids, key=lambda g: float(graph.box_xyxy_mm[g][0]))
+        txt = "".join(graph.content_of(g) for g in gids_sorted)
+        xs0 = min(float(graph.box_xyxy_mm[g][0]) for g in gids_sorted)
+        ys0 = min(float(graph.box_xyxy_mm[g][1]) for g in gids_sorted)
+        xs1 = max(float(graph.box_xyxy_mm[g][2]) for g in gids_sorted)
+        ys1 = max(float(graph.box_xyxy_mm[g][3]) for g in gids_sorted)
+        continuous_lines.append((lid, txt, (xs0, ys0, xs1, ys1)))
+
+    page_density = np.zeros((H_px, W_px), dtype=np.float32)
+    rng = np.random.default_rng(int(seed))
+
+    # 1. Synthesize & composite continuous prose lines
+    if continuous_lines:
+        l_texts = [t for _, t, _ in continuous_lines]
+        l_target_ws: List[int] = []
+        for _, _, (x0m, y0m, x1m, y1m) in continuous_lines:
+            box_h = max(y1m - y0m, 4.0)
+            box_w = max(x1m - x0m, 8.0)
+            # Map physical aspect ratio into 64px strip space (inner height ~44px)
+            l_target_ws.append(max(32, min(744, int(round((box_w / box_h) * 44.0)))))
+        strips = synthesizer.synthesize_lines_batch(
+            l_texts,
+            style,
+            target_ink_widths=l_target_ws,
+            ode_steps=ode_steps,
+            cfg_scale=cfg_scale,
+            content_cfg_scale=content_cfg_scale,
+            seed=seed,
+        )
+        for (_, _, (x0m, y0m, x1m, y1m)), strip in zip(continuous_lines, strips):
+            # Tighten horizontally to active ink span so the strip maps neatly onto [x0m, x1m]
+            col_m = strip.max(axis=0)
+            xs = np.where(col_m > 0.05)[0]
+            if xs.size > 0:
+                strip = strip[:, max(0, int(xs[0]) - 2) : min(strip.shape[1], int(xs[-1]) + 3)]
+            wobble_px = int(round(rng.normal(0.0, max(0.0, baseline_wobble) * 1.4)))
+            box_h_px = max(12, int(round((y1m - y0m) * sy * 1.32)))
+            box_w_px = max(16, int(round((x1m - x0m) * sx)))
+            # Keep strip height proportional while clamping strictly inside box width
+            est_w_px = int(round(box_h_px * (strip.shape[1] / max(strip.shape[0], 1))))
+            draw_w = min(box_w_px, max(16, est_w_px))
+            # Rest active ink cleanly right ABOVE the horizontal baseline/ruled line
+            draw_y = int(round(y1m * sy - 0.94 * box_h_px)) + wobble_px
+            draw_x = int(round(x0m * sx))
+            _paste_density_field(page_density, strip, draw_x, draw_y, draw_w, box_h_px, ink_gain=1.22)
+
+    # 2. Synthesize & composite isolated glyphs (grid cells, table cells, math, single glyphs)
+    if isolated_glyphs:
+        model_gids: List[int] = []
+        model_chars: List[str] = []
+        punct_gids: List[int] = []
+        for gid in isolated_glyphs:
+            ch = graph.content_of(gid)
+            if (not synthesizer.supports_lines) and ch in "，。、；：！？,.!?;:·":
+                punct_gids.append(gid)
+            else:
+                model_gids.append(gid)
+                model_chars.append(ch)
+
+        glyph_fields = (
+            synthesizer.synthesize_chars_batch(
+                model_chars,
+                style,
+                ode_steps=ode_steps,
+                cfg_scale=cfg_scale,
+                content_cfg_scale=content_cfg_scale,
+                seed=seed + 1009,
+            )
+            if model_chars
+            else []
+        )
+        # Estimate writer's natural stroke weight from synthesized glyphs so punctuation & math lines match!
+        if glyph_fields:
+            mean_active = float(np.mean([float((gf > 0.15).mean()) for gf in glyph_fields[:24]]))
+            writer_stroke_w = float(np.clip(2.6 + mean_active * 12.0, 2.8, 5.2))
+        else:
+            writer_stroke_w = 3.6
+
+        for gid, gf in zip(model_gids, glyph_fields):
+            x0m, y0m, x1m, y1m = [float(v) for v in graph.box_xyxy_mm[gid]]
+            wob_x = int(round(rng.normal(0.0, max(0.0, baseline_wobble) * 0.7)))
+            wob_y = int(round(rng.normal(0.0, max(0.0, baseline_wobble) * 0.9)))
+            base_w = max(6.0, (x1m - x0m) * sx)
+            base_h = max(6.0, (y1m - y0m) * sy)
+            gw = max(6, int(round(base_w * 1.12)))
+            gh = max(6, int(round(base_h * 1.12)))
+            gx0 = int(round((x0m + x1m) * 0.5 * sx - 0.5 * gw)) + wob_x
+            gy0 = int(round(y1m * sy - 0.98 * gh)) + wob_y
+            _paste_density_field(page_density, gf, gx0, gy0, gw, gh, ink_gain=1.22)
+
+        for gid in punct_gids:
+            ch = graph.content_of(gid)
+            pf = _render_handwritten_punctuation(ch, writer_stroke_w, rng)
+            if pf is None:
+                continue
+            x0m, y0m, x1m, y1m = [float(v) for v in graph.box_xyxy_mm[gid]]
+            base_w = max(6.0, (x1m - x0m) * sx)
+            base_h = max(6.0, (y1m - y0m) * sy)
+            gw = max(6, int(round(base_w * 1.12)))
+            gh = max(6, int(round(base_h * 1.12)))
+            gx0 = int(round((x0m + x1m) * 0.5 * sx - 0.5 * gw))
+            gy0 = int(round(y1m * sy - 0.98 * gh))
+            _paste_density_field(page_density, pf, gx0, gy0, gw, gh, ink_gain=1.12)
+
+    # 2b. Render handwritten non-glyph geometry (formula fraction bars, radicals, plot markers, curves, error bars)
+    geom_w = max(1.4, float(dpi) / 72.0)
+    geom_dens = 1.05
+    for nid in range(graph.num_nodes):
+        flags = int(graph.constraints[nid])
+        if not (flags & int(ConstraintFlag.HANDWRITTEN)):
+            continue
+        nt = int(graph.node_type[nid])
+        payload = graph.payload[nid]
+        role = str(payload.get("role", ""))
+        x0m, y0m, x1m, y1m = [float(v) for v in graph.box_xyxy_mm[nid]]
+        x0p, y0p, x1p, y1p = x0m * sx, y0m * sy, x1m * sx, y1m * sy
+
+        if nt == int(NodeType.RULE):
+            if role == "error_bar" or payload.get("orientation") == "vertical":
+                xm = 0.5 * (x0p + x1p)
+                _draw_handwritten_stroke_line(
+                    page_density, [(xm, y0p), (xm, y1p)], width_px=geom_w * 0.85, density=geom_dens, rng=rng, jitter_px=0.25
+                )
+                cap = max(2.2, 0.55 * sx)
+                _draw_handwritten_stroke_line(
+                    page_density, [(xm - cap, y0p), (xm + cap, y0p)], width_px=geom_w * 0.8, density=geom_dens, rng=rng, jitter_px=0.15
+                )
+                _draw_handwritten_stroke_line(
+                    page_density, [(xm - cap, y1p), (xm + cap, y1p)], width_px=geom_w * 0.8, density=geom_dens, rng=rng, jitter_px=0.15
+                )
+            else:
+                ym = 0.5 * (y0p + y1p)
+                _draw_handwritten_stroke_line(
+                    page_density, [(x0p, ym), (x1p, ym)], width_px=geom_w, density=geom_dens, rng=rng, jitter_px=0.35
+                )
+        elif nt == int(NodeType.RADICAL):
+            # Hand-drawn √ connecting cleanly to the radical_overbar at (x1p, y0p)
+            pts_r = [
+                (x0p, y0p + 0.58 * (y1p - y0p)),
+                (x0p + 0.36 * (x1p - x0p), y1p),
+                (x1p, y0p + 0.04 * (y1p - y0p)),
+            ]
+            _draw_handwritten_stroke_line(
+                page_density, pts_r, width_px=geom_w, density=geom_dens, rng=rng, jitter_px=0.30
+            )
+        elif nt == int(NodeType.MARKER):
+            anchors = payload.get("anchors_mm")
+            if isinstance(anchors, list) and anchors and len(anchors[0]) >= 2:
+                cx, cy = float(anchors[0][0]) * sx, float(anchors[0][1]) * sy
+            else:
+                cx, cy = 0.5 * (x0p + x1p), 0.5 * (y0p + y1p)
+            r = max(3.0, 0.35 * max(x1p - x0p, y1p - y0p))
+            _draw_handwritten_stroke_line(
+                page_density, [(cx - r, cy - r), (cx + r, cy + r)], width_px=geom_w * 0.95, density=geom_dens, rng=rng, jitter_px=0.20
+            )
+            _draw_handwritten_stroke_line(
+                page_density, [(cx - r, cy + r), (cx + r, cy - r)], width_px=geom_w * 0.95, density=geom_dens, rng=rng, jitter_px=0.20
+            )
+        elif nt == int(NodeType.CURVE):
+            pts_mm = payload.get("points_mm") or payload.get("anchors_mm") or []
+            if isinstance(pts_mm, list) and len(pts_mm) >= 2:
+                pts_px = [(float(pt[0]) * sx, float(pt[1]) * sy) for pt in pts_mm if len(pt) >= 2]
+                _draw_handwritten_stroke_line(
+                    page_density, pts_px, width_px=geom_w * 1.05, density=geom_dens, rng=rng, jitter_px=0.25
+                )
+
+    # 3. Elevate full-page optical density D(u) through OpenWriting's physical Tier R2 Kubelka-Munk!
+    dens_t = torch.from_numpy(page_density)
+    alpha_t = torch.clamp(1.0 - torch.exp(-1.35 * dens_t), 0.0, 1.0)
+    # Procedural paper micro-relief in physical world coordinates
+    xs_mm = torch.linspace(0.0, page_w_mm, W_px, dtype=torch.float32)
+    ys_mm = torch.linspace(0.0, page_h_mm, H_px, dtype=torch.float32)
+    yy_mm, xx_mm = torch.meshgrid(ys_mm, xs_mm, indexing="ij")
+    paper_h = paper_heightmap_mm(xx_mm, yy_mm, seed=int(seed))
+    indent_t = torch.clamp(dens_t * 0.55, 0.0, 1.0)
+
+    ink_lin = _parse_hex_to_linear_rgb(ink_color)
+    pen_enum = PenType[str(pen_type or "gel").upper()]
+    material = make_sample_material_posterior(
+        batch_size=1,
+        pen_type=pen_enum,
+        ink_rgb_linear=ink_lin,
+        as_torch=True,
+        seed=int(seed),
+    )
+    decoded_mat = decode_material(material, dtype=torch.float32, device="cpu")
+    r1_dummy = R1TileOutput(
+        density=dens_t,
+        rgb_linear=loaded.background_linear,
+        alpha=alpha_t,
+        indentation=indent_t,
+        paper_height=paper_h,
+        pen_weights=decoded_mat.pen_weights,
+        per_pen_density={str(pen_type): dens_t},
+    )
+    is_photo = str(output_mode).lower().strip() == "photo"
+    r2_out = apply_r2_tile(
+        r1_dummy,
+        loaded.background_linear,
+        material,
+        pixel_size_mm=px_size_mm,
+        use_kubelka_munk=True,
+        enable_specular=is_photo,
+        enable_relief=is_photo,
+        relief_strength=1.0 if is_photo else 0.0,
+        specular_strength=1.0 if is_photo else 0.0,
+    )
+
+    rgb_lin = r2_out.rgb_linear
+    if is_photo:
+        cam_cfg = CameraConfig.from_seed(int(seed))
+        final_srgb, _ = apply_camera_pipeline(rgb_lin, config=cam_cfg, seed=int(seed))
+    else:
+        final_srgb = linear_to_srgb(rgb_lin)
+
+    img_u8 = np.clip(final_srgb.permute(1, 2, 0).detach().cpu().numpy() * 255.0, 0, 255).astype(np.uint8)
+    pil_out = Image.fromarray(img_u8, mode="RGB")
+    png_buf = io.BytesIO()
+    pil_out.save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+
+    pdf_bytes: Optional[bytes] = None
+    if not is_photo:
+        # Build crisp transparent RGBA ink-only overlay for vector-preserving template PDF merging
+        ink_srgb = tuple(int(np.clip((c ** (1.0 / 2.2)) * 255.0, 0, 255)) for c in ink_lin)
+        overlay = np.zeros((H_px, W_px, 4), dtype=np.uint8)
+        overlay[:, :, 0] = ink_srgb[0]
+        overlay[:, :, 1] = ink_srgb[1]
+        overlay[:, :, 2] = ink_srgb[2]
+        overlay[:, :, 3] = np.clip(alpha_t.numpy() * 255.0, 0, 255).astype(np.uint8)
+        try:
+            pdf_bytes = export_print_pdf(
+                pil_out,
+                page_size_mm=loaded.page_size_mm,
+                overlay_rgba_srgb=overlay,
+                template_pdf_path=loaded.source_pdf_path,
+                template_pdf_page=loaded.source_pdf_page,
+            )
+        except Exception:
+            pdf_buf = io.BytesIO()
+            pil_out.save(pdf_buf, format="PDF", resolution=float(dpi))
+            pdf_bytes = pdf_buf.getvalue()
+
+    meta = {
+        "inkflow_encoder_version": synthesizer.encoder_version,
+        "inkflow_supports_lines": synthesizer.supports_lines,
+        "continuous_lines_rendered": len(continuous_lines),
+        "isolated_glyphs_rendered": len(isolated_glyphs),
+        "enrolled_patches": style.num_patches,
+        "enrolled_ocr_matched": style.num_ocr_matched,
+        "profile_id": style.profile_id,
+    }
+    return png_bytes, pdf_bytes, meta

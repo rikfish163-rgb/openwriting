@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageOps
 
 try:
     from scipy import ndimage as _scipy_ndimage
@@ -69,10 +69,12 @@ def load_image_tensor(
     """Convert an image path, PIL Image, ndarray, or tensor to ``[B, 3, H, W]`` in ``[0, 1]``."""
     if isinstance(source, (str, Path)):
         with Image.open(source) as img:
+            img = ImageOps.exif_transpose(img)
             arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
         tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
     elif isinstance(source, Image.Image):
-        arr = np.asarray(source.convert("RGB"), dtype=np.float32) / 255.0
+        img = ImageOps.exif_transpose(source)
+        arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
         tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
     elif isinstance(source, np.ndarray):
         arr = source
@@ -421,14 +423,25 @@ def classical_soft_segment(rgb: torch.Tensor) -> SegmentationMaps:
     raw_ink = (0.65 * max_drop + 0.35 * lum_drop + 0.30 * chroma_dev).clamp(0.0, 1.5)
     ink_prob = (1.0 - torch.exp(-6.0 * raw_ink)).clamp(0.0, 1.0)
 
-    # --- Ruling / grid soft probability ---
-    # Detect long thin straight horizontal and vertical structures spanning >= 1/5 page.
-    k_h = min(65, max(21, (w // 4) | 1))
-    k_v = min(65, max(21, (h // 4) | 1))
+    # --- Ruling / grid soft probability with crossing-stroke protection ---
+    # Detect long thin straight horizontal and vertical structures spanning >= 1/3 page
+    # while supporting realistic 3-8 px notebook ruling lines AND protecting crossing strokes.
+    k_h = max(45, (w // 3) | 1)
+    k_v = max(45, (h // 3) | 1)
     if k_h > w:
         k_h = max(3, w if w % 2 == 1 else w - 1)
     if k_v > h:
         k_v = max(3, h if h % 2 == 1 else h - 1)
+
+    t_win_v = min(21, max(13, (h // 18) | 1))
+    if t_win_v > h:
+        t_win_v = max(3, h if h % 2 == 1 else h - 1)
+    t_pad_v = t_win_v // 2
+
+    t_win_h = min(21, max(13, (w // 18) | 1))
+    if t_win_h > w:
+        t_win_h = max(3, w if w % 2 == 1 else w - 1)
+    t_pad_h = t_win_h // 2
 
     pad_h = k_h // 2
     h_run = F.avg_pool2d(
@@ -437,12 +450,24 @@ def classical_soft_segment(rgb: torch.Tensor) -> SegmentationMaps:
         stride=1,
     )
     v_thick = F.avg_pool2d(
-        F.pad(ink_prob, (0, 0, 4, 4), mode="reflect"),
-        kernel_size=(9, 1),
+        F.pad(ink_prob, (0, 0, t_pad_v, t_pad_v), mode="reflect"),
+        kernel_size=(t_win_v, 1),
         stride=1,
     )
-    # A ruling line has high long-range support AND narrow perpendicular thickness.
-    h_ruling = torch.sigmoid(14.0 * (h_run - 0.28)) * torch.sigmoid(12.0 * (0.34 - v_thick))
+    # A ruling line has high long-range horizontal support AND thin perpendicular profile.
+    h_ruling = torch.sigmoid(16.0 * (h_run - 0.42)) * torch.sigmoid(14.0 * (0.52 - v_thick))
+
+    # Protect strokes crossing a horizontal ruling line: if ink is present BOTH above and below
+    # the line band (shift +/- cross_off px), preserve the crossing stroke.
+    cross_off_v = max(4, min(8, t_pad_v))
+    if h > 2 * cross_off_v + 1:
+        pad_c = F.pad(ink_prob, (0, 0, cross_off_v, cross_off_v), mode="replicate")
+        above_v = pad_c[:, :, :h, :]
+        below_v = pad_c[:, :, 2 * cross_off_v : 2 * cross_off_v + h, :]
+        h_crossing = torch.minimum(above_v, below_v).clamp(0.0, 1.0)
+    else:
+        h_crossing = torch.zeros_like(ink_prob)
+    bare_h_ruling = (h_ruling * (1.0 - 0.85 * h_crossing)).clamp(0.0, 1.0)
 
     pad_v = k_v // 2
     v_run = F.avg_pool2d(
@@ -451,13 +476,24 @@ def classical_soft_segment(rgb: torch.Tensor) -> SegmentationMaps:
         stride=1,
     )
     h_thick = F.avg_pool2d(
-        F.pad(ink_prob, (4, 4, 0, 0), mode="reflect"),
-        kernel_size=(1, 9),
+        F.pad(ink_prob, (t_pad_h, t_pad_h, 0, 0), mode="reflect"),
+        kernel_size=(1, t_win_h),
         stride=1,
     )
-    v_ruling = torch.sigmoid(14.0 * (v_run - 0.28)) * torch.sigmoid(12.0 * (0.34 - h_thick))
+    v_ruling = torch.sigmoid(16.0 * (v_run - 0.42)) * torch.sigmoid(14.0 * (0.52 - h_thick))
+
+    cross_off_h = max(4, min(8, t_pad_h))
+    if w > 2 * cross_off_h + 1:
+        pad_ch = F.pad(ink_prob, (cross_off_h, cross_off_h, 0, 0), mode="replicate")
+        left_h = pad_ch[:, :, :, :w]
+        right_h = pad_ch[:, :, :, 2 * cross_off_h : 2 * cross_off_h + w]
+        v_crossing = torch.minimum(left_h, right_h).clamp(0.0, 1.0)
+    else:
+        v_crossing = torch.zeros_like(ink_prob)
+    bare_v_ruling = (v_ruling * (1.0 - 0.85 * v_crossing)).clamp(0.0, 1.0)
 
     ruling_grid = (torch.maximum(h_ruling, v_ruling) * ink_prob).clamp(0.0, 1.0)
+    bare_ruling_gate = torch.maximum(bare_h_ruling, bare_v_ruling).clamp(0.0, 1.0)
 
     # --- Occlusion soft probability (shadows, fingers, large solid dark blobs) ---
     bg_lum = 0.299 * bg[:, 0:1] + 0.587 * bg[:, 1:2] + 0.114 * bg[:, 2:3]
@@ -519,7 +555,7 @@ def classical_soft_segment(rgb: torch.Tensor) -> SegmentationMaps:
     )
     printed_cue = torch.sigmoid(printed_logit)
 
-    non_ruling_ink = (ink_prob * (1.0 - 0.96 * ruling_grid) * (1.0 - 0.70 * solid_blob)).clamp(
+    non_ruling_ink = (ink_prob * (1.0 - 0.995 * bare_ruling_gate) * (1.0 - 0.70 * solid_blob)).clamp(
         0.0, 1.0
     )
     printed_text = (non_ruling_ink * printed_cue).clamp(0.0, 1.0)
@@ -850,10 +886,10 @@ def _extract_chinese_aware_lines_and_boxes(
     p_peak = max(float(np.percentile(interior, 99.8)), float(interior.max()) * 0.85)
     p_floor = float(np.percentile(interior, 50))
     p_span = max(p_peak - p_floor, 0.0)
-    if p_peak < 0.04 or p_span < 0.025:
+    if p_peak < 0.12 or p_span < 0.06:
         return []
 
-    thr = p_floor + max(0.035, 0.22 * p_span)
+    thr = p_floor + max(0.06, 0.22 * p_span)
     mask = prop > thr
     labels, n_comp = _label_connected_components(mask)
     if n_comp == 0:
@@ -892,7 +928,10 @@ def _extract_chinese_aware_lines_and_boxes(
         peak_hw = float(sub_hw[sub_mask].max())
         mass = float(sub_hw[sub_mask].sum())
 
-        if peak_hw < max(0.05, 0.28 * p_peak):
+        if peak_hw < max(0.10, 0.28 * p_peak):
+            continue
+        # Reject ultra-thin surviving ruling-line remnants before valley-splitting.
+        if (bw / max(bh, 1.0) > 12.0 and bh <= 9.0) or (bh / max(bw, 1.0) > 12.0 and bw <= 9.0):
             continue
 
         # Reject desk/paper-edge artifacts touching outer frame border.
