@@ -13,6 +13,7 @@ import html as _html
 from PIL import Image
 
 from openwriting.app.engine import (
+    VALID_INKFLOW_MODES,
     VALID_MODES,
     VALID_PENS,
     VALID_ROUTES,
@@ -39,6 +40,7 @@ def _default_ui_payload(default_route: str = "motorfield") -> dict[str, Any]:
     ]
     return {
         "routes": list(VALID_ROUTES),
+        "inkflow_modes": list(VALID_INKFLOW_MODES),
         "pen_types": list(VALID_PENS),
         "output_modes": list(VALID_MODES),
         "template_kinds": list(VALID_TEMPLATES),
@@ -52,6 +54,7 @@ def _default_ui_payload(default_route: str = "motorfield") -> dict[str, Any]:
             "table_csv": "\n".join(csv_lines),
             "plot_points_text": "\n".join(plot_lines),
             "route": default_route,
+            "inkflow_mode": "elastic",
             "pen_type": "gel",
             "ink_color": "#141928",
             "baseline_wobble": 0.25,
@@ -378,6 +381,13 @@ def build_studio_html(*, default_route: str = "motorfield") -> str:
         <input id="inkColor" type="color" value="#141928" style="height:33px; padding:2px;" />
       </div>
     </div>
+    <div>
+      <label data-i18n="lblInkflowMode">InkFlow v2 书写风格模式</label>
+      <select id="inkflowMode">
+        <option value="elastic" data-i18n="optInkflowElastic">自然连笔整行（Stage 3 弹性连笔 · 行气连贯）</option>
+        <option value="neat" data-i18n="optInkflowNeat">工整行楷模式（Stage 2A 清晰字形 · 极近本人结构）</option>
+      </select>
+    </div>
     <div class="row3">
       <div>
         <label data-i18n="lblWobble">行基线微颤</label>
@@ -480,6 +490,9 @@ const I18N = {{
     optRouteFlow: 'MotorFlow（推荐 · 最像本人）',
     optRouteField: 'MotorField（基础底座）',
     optRouteCode: 'MotorCode（程序轨迹）',
+    lblInkflowMode: 'InkFlow v2 书写风格模式',
+    optInkflowElastic: '自然连笔整行（Stage 3 弹性连笔 · 行气连贯）',
+    optInkflowNeat: '工整行楷模式（Stage 2A 清晰字形 · 极近本人结构）',
     lblPenType: '笔具类型',
     optPenGel: '中性笔',
     optPenBallpoint: '圆珠笔',
@@ -558,6 +571,9 @@ const I18N = {{
     optRouteFlow: 'MotorFlow (Rec · Closest Writer Match)',
     optRouteField: 'MotorField (Base Backbone)',
     optRouteCode: 'MotorCode (Programmatic Trajectory)',
+    lblInkflowMode: 'InkFlow v2 Writing Mode',
+    optInkflowElastic: 'Natural Cursive Lines (Stage 3 Elastic Flow)',
+    optInkflowNeat: 'Neat Semi-Regular (Stage 2A Crisp Glyphs)',
     lblPenType: 'Pen Type',
     optPenGel: 'Gel',
     optPenBallpoint: 'Ballpoint',
@@ -660,6 +676,7 @@ function setLang(lang) {{
   document.getElementById('tableCsv').value = d.table_csv;
   document.getElementById('plotPoints').value = d.plot_points_text;
   document.getElementById('route').value = d.route;
+  document.getElementById('inkflowMode').value = d.inkflow_mode || 'elastic';
   document.getElementById('penType').value = d.pen_type;
   document.getElementById('inkColor').value = d.ink_color;
   document.getElementById('casualness').value = d.casualness;
@@ -768,10 +785,19 @@ async function enrollProfileV2() {{
   try {{
     const imagesB64 = await Promise.all(files.map(f => fileToBase64(f)));
     const displayName = (document.getElementById('profileName').value || '').trim() || 'My Handwriting';
+    const enableAdapt = !!document.getElementById('enableAdapt').checked;
+    const adaptBudget = parseFloat(document.getElementById('adaptBudget').value || '20');
+    const inkflowMode = (document.getElementById('inkflowMode') || {{ value: 'elastic' }}).value;
     const resp = await fetch('/api/profile/enroll', {{
       method: 'POST',
       headers: {{'Content-Type': 'application/json'}},
-      body: JSON.stringify({{ images_base64: imagesB64, display_name: displayName }}),
+      body: JSON.stringify({{
+        images_base64: imagesB64,
+        display_name: displayName,
+        enable_adapt: enableAdapt,
+        adapt_budget_seconds: adaptBudget,
+        inkflow_mode: inkflowMode,
+      }}),
     }});
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
@@ -816,6 +842,7 @@ async function runGenerate() {{
       profile_base64: profB64,
       profile_name: (document.getElementById('profileName').value || '').trim() || null,
       route: document.getElementById('route').value,
+      inkflow_mode: document.getElementById('inkflowMode').value,
       pen_type: document.getElementById('penType').value,
       ink_color: document.getElementById('inkColor').value,
       baseline_wobble: parseFloat(document.getElementById('wobble').value),
@@ -905,6 +932,7 @@ def _parse_json_request(body: dict[str, Any]) -> GenerationRequest:
         profile_bytes=base64.b64decode(prof_b64) if prof_b64 else None,
         profile_name=body.get("profile_name"),
         route=str(body.get("route", "motorfield")),
+        inkflow_mode=str(body.get("inkflow_mode", "elastic")),
         pen_type=str(body.get("pen_type", "gel")),
         ink_color=str(body.get("ink_color", "#141928")),
         baseline_wobble=float(body.get("baseline_wobble", 0.25)),
@@ -1012,6 +1040,10 @@ def create_http_server(
                         display_name=str(body.get("display_name") or "My Handwriting"),
                         profile_id=body.get("profile_id"),
                         use_ocr=bool(body.get("use_ocr", True)),
+                        inkflow_mode=str(body.get("inkflow_mode", "elastic")),
+                        enable_adapt=bool(body.get("enable_adapt", False)),
+                        adapt_budget_seconds=float(body.get("adapt_budget_seconds", 20.0)),
+                        seed=int(body.get("seed", 42)),
                     )
                     self._send_json(
                         HTTPStatus.OK,

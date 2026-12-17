@@ -485,7 +485,10 @@ def test_studio_inkflow_v2_and_profile_v2_http_roundtrip() -> None:
             gen_data = json.loads(resp.read().decode("utf-8"))
         assert gen_data["metadata"]["route"] == "inkflow_v2"
         assert gen_data["metadata"]["reference_source"].startswith("owprofile_v2:")
-        assert gen_data["metadata"]["inkflow_v2"]["isolated_glyphs_rendered"] > 0
+        assert (
+            gen_data["metadata"]["inkflow_v2"]["continuous_lines_rendered"] > 0
+            or gen_data["metadata"]["inkflow_v2"]["isolated_glyphs_rendered"] > 0
+        )
         assert len(base64.b64decode(gen_data["png_base64"])) > 1000
         assert gen_data["pdf_base64"] is not None
     finally:

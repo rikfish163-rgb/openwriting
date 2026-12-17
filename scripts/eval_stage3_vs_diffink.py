@@ -161,6 +161,9 @@ def main() -> None:
     ap.add_argument("--stage2a-ckpt", type=Path, default=Path("checkpoints/inkflow_v2_stage2/stage2a_ms_rdfm_ema.pt"))
     ap.add_argument("--stage3-ckpt", type=Path, default=None)
     ap.add_argument("--stage3b-ckpt", type=Path, default=None)
+    ap.add_argument("--stage3c-ckpt", type=Path, default=None)
+    ap.add_argument("--stage3d-ckpt", type=Path, default=None)
+    ap.add_argument("--s3d-neatness", type=float, default=0.88)
     ap.add_argument("--s3-cfg-scale", type=float, default=1.6)
     ap.add_argument("--s3-content-cfg-scale", type=float, default=4.0)
     ap.add_argument("--s3-pacing-scale", type=float, default=1.0)
@@ -333,10 +336,13 @@ def main() -> None:
                 out_segs.append(cur)
         return out_segs
 
-    def _run_elastic_eval(ckpt_p: Path, method_key: str, display_name: str, vis_tag: str, *, cfg_s: float, cfg_c: float, p_scale: float, p_floor: float, max_chunk: int) -> None:
+    def _run_elastic_eval(ckpt_p: Path, method_key: str, display_name: str, vis_tag: str, *, cfg_s: float, cfg_c: float, p_scale: float, p_floor: float, max_chunk: int, neatness: Optional[float] = None) -> None:
         ck3 = torch.load(ckpt_p, map_location="cpu", weights_only=False)
-        m3 = ElasticInkFlowLineModel(ElasticLineConfig.base()).to(device)
-        m3.load_state_dict(ck3.get("state_dict", ck3), strict=True); m3.eval()
+        sd3 = ck3.get("state_dict", ck3)
+        use_mono = isinstance(sd3, dict) and any(k.startswith("boundary_head.") for k in sd3.keys())
+        use_neat = isinstance(sd3, dict) and any(k.startswith("unet.neatness_mlp.") for k in sd3.keys())
+        m3 = ElasticInkFlowLineModel(ElasticLineConfig.base(use_monotonic_boundary=use_mono, use_neatness_cond=use_neat)).to(device)
+        m3.load_state_dict(sd3, strict=True); m3.eval()
         coll = CanonicalSequenceCollator(canvas_height=64, font_size=44, x_margin_px=12.0)
         s3_strips = []
         paces_pred = []
@@ -355,7 +361,7 @@ def main() -> None:
                     cw = max(128, min(1280, ((int(w_pred) + 40 + 15) // 16) * 16))
                     pack = coll.build_pack([t["text"]], [w_pred])
                     y = sample_elastic_line_ode(
-                        m3, pack, st, sg, canvas_width=cw, steps=16, cfg_scale=cfg_s, content_cfg_scale=cfg_c, seed=args.seed + idx * 31
+                        m3, pack, st, sg, canvas_width=cw, steps=16, cfg_scale=cfg_s, content_cfg_scale=cfg_c, seed=args.seed + idx * 31, neatness=neatness
                     )[0, 0].cpu().numpy()
                     s3_strips.append(y)
                 else:
@@ -365,7 +371,7 @@ def main() -> None:
                         w_pred = float(np.clip(nat_w * p_eff, 48.0, 1180.0))
                         cw = max(128, min(1280, ((int(w_pred) + 40 + 15) // 16) * 16))
                         ys = sample_elastic_line_ode(
-                            m3, coll.build_pack([seg_t], [w_pred]), st, sg, canvas_width=cw, steps=16, cfg_scale=cfg_s, content_cfg_scale=cfg_c, seed=args.seed + idx * 31 + j
+                            m3, coll.build_pack([seg_t], [w_pred]), st, sg, canvas_width=cw, steps=16, cfg_scale=cfg_s, content_cfg_scale=cfg_c, seed=args.seed + idx * 31 + j, neatness=neatness
                         )[0, 0].cpu().numpy()
                         xs = np.where(ys.max(axis=0) > 0.05)[0]
                         segs.append(ys[:, max(0, int(xs[0]) - 5) : min(cw, int(xs[-1]) + 8)] if xs.size > 0 else ys[:, : int(w_pred) + 20])
@@ -390,6 +396,17 @@ def main() -> None:
         _run_elastic_eval(
             args.stage3b_ckpt, "OpenWriting_v2_Stage3b_ElasticLine", "OpenWriting-v2 S3b Elastic (30k)", "OW_S3b",
             cfg_s=args.s3_cfg_scale, cfg_c=args.s3_content_cfg_scale, p_scale=args.s3_pacing_scale, p_floor=args.s3_pacing_floor, max_chunk=args.s3_max_chunk_chars,
+        )
+    if args.stage3c_ckpt and args.stage3c_ckpt.exists():
+        _run_elastic_eval(
+            args.stage3c_ckpt, "OpenWriting_v2_Stage3c_MonoElastic", "OpenWriting-v2 S3c MonoElastic (44k)", "OW_S3c",
+            cfg_s=args.s3_cfg_scale, cfg_c=args.s3_content_cfg_scale, p_scale=args.s3_pacing_scale, p_floor=args.s3_pacing_floor, max_chunk=args.s3_max_chunk_chars,
+        )
+    if args.stage3d_ckpt and args.stage3d_ckpt.exists():
+        _run_elastic_eval(
+            args.stage3d_ckpt, "OpenWriting_v2_Stage3d_NeatElastic", f"OpenWriting-v2 S3d Neat={args.s3d_neatness:.2f}", "OW_S3d",
+            cfg_s=args.s3_cfg_scale, cfg_c=args.s3_content_cfg_scale, p_scale=args.s3_pacing_scale, p_floor=args.s3_pacing_floor, max_chunk=args.s3_max_chunk_chars,
+            neatness=float(args.s3d_neatness),
         )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)

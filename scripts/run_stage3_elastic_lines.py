@@ -95,18 +95,40 @@ def _pad_strip(strip: np.ndarray, target_w: int) -> np.ndarray:
 
 
 class BucketedHWDB2Sampler:
-    """Samples width-bucketed batches from ALL 18,112 uncrushed `1280px` real HWDB 2.x lines."""
+    """Samples width-bucketed batches from ALL 18,112 uncrushed `1280px` real HWDB 2.x lines
+    with optional Stage 3d aesthetic legibility filtering & neat-line upweighting."""
 
     BUCKETS = (512, 768, 1024, 1280)
 
-    def __init__(self, store: HWDBLineStore, num_refs: int = 20, seed: int = 42) -> None:
+    def __init__(
+        self,
+        store: HWDBLineStore,
+        num_refs: int = 20,
+        seed: int = 42,
+        *,
+        line_neatness: Optional[np.ndarray] = None,
+        min_neatness: float = 0.0,
+        neat_upweight: float = 1.0,
+    ) -> None:
         self.store = store
         self.num_refs = int(num_refs)
         self.rng = np.random.default_rng(seed)
+        self.line_neatness = (
+            np.asarray(line_neatness, dtype=np.float32)
+            if line_neatness is not None
+            else np.full((store.num_lines,), 0.65, dtype=np.float32)
+        )
+        self.min_neatness = float(min_neatness)
+        self.neat_upweight = max(1.0, float(neat_upweight))
+
         self.by_bucket: Dict[int, List[int]] = {w: [] for w in self.BUCKETS}
+        filtered_out = 0
         for i in range(store.num_lines):
             txt = store.texts[i].strip()
             if len(txt) < 2 or len(txt) > 42:
+                continue
+            if float(self.line_neatness[i]) < self.min_neatness:
+                filtered_out += 1
                 continue
             w_stored = int(store.widths[i])
             for bw in self.BUCKETS:
@@ -117,21 +139,30 @@ class BucketedHWDB2Sampler:
                 self.by_bucket[self.BUCKETS[-1]].append(i)
 
         self.active_buckets = [bw for bw in self.BUCKETS if len(self.by_bucket[bw]) >= 4]
+        # Per-bucket sampling probabilities upweighting neat upright writers (`line_neatness >= 0.78`)
+        self.bucket_item_probs: Dict[int, np.ndarray] = {}
+        for bw in self.active_buckets:
+            ids = self.by_bucket[bw]
+            ns = self.line_neatness[ids]
+            w_arr = np.where(ns >= 0.78, self.neat_upweight, 1.0).astype(np.float64)
+            self.bucket_item_probs[bw] = w_arr / w_arr.sum()
+
         # Focus gradient budget on short/medium buckets (lower horizontal drift) while retaining 1024/1280 coverage
-        prior_w = {512: 0.38, 768: 0.37, 1024: 0.18, 1280: 0.07}
+        prior_w = {512: 0.36, 768: 0.38, 1024: 0.19, 1280: 0.07}
         probs = np.array([prior_w.get(bw, 0.1) for bw in self.active_buckets], dtype=np.float64)
         self.bucket_probs = probs / probs.sum()
         print(
             "[BucketedHWDB2Sampler] bucket counts:",
             {bw: len(self.by_bucket[bw]) for bw in self.active_buckets},
+            f"| filtered_out={filtered_out} (min_neatness={self.min_neatness:.2f}, upweight={self.neat_upweight:.1f}x)",
             flush=True,
         )
 
-        # Also collect exact shared-text cross-writer real HWDB 2.x line pairs!
+        # Also collect exact shared-text cross-writer real HWDB 2.x line pairs (post-filtering)!
         by_text: Dict[str, Dict[int, List[int]]] = {}
         for i in range(store.num_lines):
             t = store.texts[i].strip()
-            if 2 <= len(t) <= 36:
+            if 2 <= len(t) <= 36 and float(self.line_neatness[i]) >= self.min_neatness:
                 by_text.setdefault(t, {}).setdefault(int(store.writer_idx[i]), []).append(i)
         self.shared_texts: List[Tuple[str, List[int], Dict[int, List[int]]]] = []
         for t, wmap in by_text.items():
@@ -141,14 +172,15 @@ class BucketedHWDB2Sampler:
 
     def sample_unpaired_batch(
         self, batch_size: int, collator: CanonicalSequenceCollator
-    ) -> Tuple[torch.Tensor, object, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, object, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         bw = int(self.rng.choice(self.active_buckets, p=self.bucket_probs))
         pool = self.by_bucket[bw]
+        p_pool = self.bucket_item_probs[bw]
         # Scale batch size gently for widest 1280px bucket to keep constant VRAM & latency
         eff_bs = max(4, batch_size // 2) if bw >= 1024 else batch_size
-        chosen = self.rng.choice(pool, size=eff_bs, replace=(len(pool) < eff_bs)).tolist()
+        chosen = self.rng.choice(pool, size=eff_bs, replace=(len(pool) < eff_bs), p=p_pool).tolist()
 
-        imgs, txts, active_ws, true_iws = [], [], [], []
+        imgs, txts, active_ws, true_iws, neats = [], [], [], [], []
         r_imgs, r_cans, r_hcs = [], [], []
         for idx in chosen:
             strip = self.store.get_line_float(idx)
@@ -157,6 +189,7 @@ class BucketedHWDB2Sampler:
             txts.append(txt)
             iw = float(self.store.ink_widths[idx])
             true_iws.append(iw)
+            neats.append(float(self.line_neatness[idx]))
             # Mild +-5% width jitter so model never overfits oracle ink_width
             active_ws.append(max(24.0, min(float(bw - 24), iw * float(self.rng.uniform(0.95, 1.05)))))
             ri, rc, rhc = self.store.sample_cross_page_refs(
@@ -174,12 +207,14 @@ class BucketedHWDB2Sampler:
             torch.from_numpy(np.stack(r_cans)),
             torch.from_numpy(np.stack(r_hcs)),
             torch.tensor(true_iws, dtype=torch.float32),
+            torch.tensor(neats, dtype=torch.float32),
         )
 
     def sample_shared_pair_batch(
         self, batch_size: int, collator: CanonicalSequenceCollator
     ):
         imgs_a, imgs_b, txts, aws_a, aws_b, iws_a, iws_b = [], [], [], [], [], [], []
+        neats_a, neats_b = [], []
         ra_i, ra_c, ra_hc, rb_i, rb_c, rb_hc = [], [], [], [], [], []
         max_w_seen = 512
         for _ in range(batch_size):
@@ -196,6 +231,8 @@ class BucketedHWDB2Sampler:
             iwa, iwb = float(self.store.ink_widths[la]), float(self.store.ink_widths[lb])
             iws_a.append(iwa)
             iws_b.append(iwb)
+            neats_a.append(float(self.line_neatness[la]))
+            neats_b.append(float(self.line_neatness[lb]))
             aws_a.append(max(24.0, iwa * float(self.rng.uniform(0.96, 1.04))))
             aws_b.append(max(24.0, iwb * float(self.rng.uniform(0.96, 1.04))))
             r1 = self.store.sample_cross_page_refs(wa, int(self.store.page_idx[la]), self.num_refs, self.rng, exclude_text=t)
@@ -213,6 +250,7 @@ class BucketedHWDB2Sampler:
             torch.from_numpy(np.stack(ra_i)), torch.from_numpy(np.stack(ra_c)), torch.from_numpy(np.stack(ra_hc)),
             torch.from_numpy(np.stack(rb_i)), torch.from_numpy(np.stack(rb_c)), torch.from_numpy(np.stack(rb_hc)),
             torch.tensor(iws_a, dtype=torch.float32), torch.tensor(iws_b, dtype=torch.float32),
+            torch.tensor(neats_a, dtype=torch.float32), torch.tensor(neats_b, dtype=torch.float32),
         )
 
 
@@ -227,9 +265,9 @@ class HWDB11PhrasePairSampler:
 
     def _compose_writer_strip(
         self, glyphs: Sequence[np.ndarray], canvas_w: int, *, pitch: Optional[float] = None
-    ) -> Tuple[np.ndarray, float, int]:
+    ) -> Tuple[np.ndarray, float, int, List[float]]:
         """Compose a writer-consistent cursive phrase across full pacing range `[27, 48] px/char`
-        with exact proportional slot alignment (zero text truncation mismatch!)."""
+        with natural non-uniform per-character widths & exact ground-truth relative width ratios."""
         out = np.zeros((64, canvas_w), dtype=np.float32)
         if pitch is None:
             pitch = float(self.rng.uniform(27.0, 48.0))
@@ -238,6 +276,7 @@ class HWDB11PhrasePairSampler:
         x_cur = 12.0
         max_x = 12.0
         n_placed = 0
+        slot_ws: List[float] = []
         for k, g in enumerate(glyphs):
             xs = np.where(g.max(axis=0) > 0.05)[0]
             if xs.size > 0:
@@ -246,14 +285,14 @@ class HWDB11PhrasePairSampler:
                 gx0, gx1 = 8, 56
             sub = g[:, gx0:gx1]
             sw = sub.shape[1]
-            # Scale glyph gently when pitch is compact so cursive strokes don't collide blindly
             if pitch < 36.0 and sw > int(pitch * 1.15):
                 target_sw = max(14, int(round(pitch * float(self.rng.uniform(0.95, 1.12)))))
                 pil = Image.fromarray(np.clip(sub * 255.0, 0, 255).astype(np.uint8), mode="L")
                 sub = np.asarray(pil.resize((target_sw, 64), Image.Resampling.BICUBIC), dtype=np.float32) / 255.0
                 sw = target_sw
-            slot_w = pitch * float(self.rng.uniform(0.94, 1.06))
-            # Center glyph inside its proportional slot -> exact match with `char_centers_u`!
+            # Preserve real ink-width variation across chars (narrow '一'/'人' vs wide '繁')!
+            rel_ink = float(np.clip(sw / max(pitch, 20.0), 0.72, 1.25))
+            slot_w = pitch * (0.55 + 0.45 * rel_ink) * float(self.rng.uniform(0.94, 1.06))
             ix = int(round(x_cur + 0.5 * (slot_w - sw)))
             ix = max(4, ix)
             if ix + sw >= canvas_w - 8:
@@ -265,12 +304,24 @@ class HWDB11PhrasePairSampler:
             )
             max_x = max(max_x, float(ix + sw))
             x_cur += slot_w
+            slot_ws.append(slot_w)
             n_placed += 1
-        return out, max(24.0, max_x - 12.0), max(1, n_placed)
+        tot = max(sum(slot_ws), 1.0)
+        rel_ws = [w / tot for w in slot_ws] if slot_ws else [1.0]
+        return out, max(24.0, max_x - 12.0), max(1, n_placed), rel_ws
 
-    def sample_pair_batch(self, batch_size: int, collator: CanonicalSequenceCollator, *, single_char: bool = False):
-        n_min, n_max, bw = (1, 1, 64) if single_char else (3, 12, 576)
+    def sample_pair_batch(
+        self, batch_size: int, collator: CanonicalSequenceCollator, *, single_char: bool = False, long_phrase: bool = False
+    ):
+        if single_char:
+            n_min, n_max, bw = (1, 1, 64)
+        elif long_phrase:
+            # Stage 3d long neat upright phrases (10..20 chars, up to 896px) teach clean long-line alignment!
+            n_min, n_max, bw = (10, 20, 896)
+        else:
+            n_min, n_max, bw = (3, 12, 576)
         ta_list, tb_list, txts, aws_a, aws_b, iws_a, iws_b = [], [], [], [], [], [], []
+        rel_wa_list, rel_wb_list = [], []
         ra_i, ra_c, rb_i, rb_c = [], [], [], []
         for _ in range(batch_size):
             wa, wb = self.rng.choice(self.store.num_writers, size=2, replace=False).tolist()
@@ -285,29 +336,30 @@ class HWDB11PhrasePairSampler:
                 ta_list.append(ga); tb_list.append(gb)
                 iws_a.append(48.0); iws_b.append(48.0)
                 aws_a.append(48.0); aws_b.append(48.0)
+                rel_wa_list.append([1.0]); rel_wb_list.append([1.0])
             else:
                 ga = [self.store.get_image_float(self.store.by_wc[(wa, c)]) for c in chosen]
                 gb = [self.store.get_image_float(self.store.by_wc[(wb, c)]) for c in chosen]
                 pitch_a = float(self.rng.uniform(27.0, 48.0))
                 pitch_b = float(self.rng.uniform(27.0, 48.0))
-                # Ensure all chosen chars fit both writers inside canvas_w cleanly
                 max_fit = max(3, int((bw - 32) // max(pitch_a, pitch_b, 28.0)))
                 if len(chosen) > max_fit:
                     chosen = chosen[:max_fit]
                     ga, gb = ga[:max_fit], gb[:max_fit]
-                sa, iwa, na = self._compose_writer_strip(ga, bw, pitch=pitch_a)
-                sb, iwb, nb = self._compose_writer_strip(gb, bw, pitch=pitch_b)
+                sa, iwa, na, rwa = self._compose_writer_strip(ga, bw, pitch=pitch_a)
+                sb, iwb, nb, rwb = self._compose_writer_strip(gb, bw, pitch=pitch_b)
                 n_use = min(na, nb)
                 if n_use < len(chosen):
                     chosen = chosen[:n_use]
-                    sa, iwa, _ = self._compose_writer_strip(ga[:n_use], bw, pitch=pitch_a)
-                    sb, iwb, _ = self._compose_writer_strip(gb[:n_use], bw, pitch=pitch_b)
+                    sa, iwa, _, rwa = self._compose_writer_strip(ga[:n_use], bw, pitch=pitch_a)
+                    sb, iwb, _, rwb = self._compose_writer_strip(gb[:n_use], bw, pitch=pitch_b)
                 txt = "".join(self.store.chars[c] for c in chosen)
                 txts.append(txt)
                 ta_list.append(sa); tb_list.append(sb)
                 iws_a.append(iwa); iws_b.append(iwb)
                 aws_a.append(max(24.0, min(float(bw - 24), iwa * float(self.rng.uniform(0.96, 1.04)))))
                 aws_b.append(max(24.0, min(float(bw - 24), iwb * float(self.rng.uniform(0.96, 1.04)))))
+                rel_wa_list.append(rwa); rel_wb_list.append(rwb)
 
             excl = set(chosen)
             pa = [i for i in self.store.by_writer[wa] if int(self.store.char_idx[i]) not in excl]
@@ -325,6 +377,12 @@ class HWDB11PhrasePairSampler:
         pack_a = collator.build_pack(txts, aws_a)
         pack_b = collator.build_pack(txts, aws_b)
         collator.x_margin_px = orig_m
+        lmax = pack_a.char_indices.shape[1]
+        gt_wa = np.full((len(txts), lmax), 0.05, dtype=np.float32)
+        gt_wb = np.full((len(txts), lmax), 0.05, dtype=np.float32)
+        for bi, (rwa, rwb) in enumerate(zip(rel_wa_list, rel_wb_list)):
+            gt_wa[bi, : len(rwa)] = rwa
+            gt_wb[bi, : len(rwb)] = rwb
         return (
             torch.from_numpy(np.stack(ta_list)[:, None, :, :]),
             torch.from_numpy(np.stack(tb_list)[:, None, :, :]),
@@ -332,6 +390,7 @@ class HWDB11PhrasePairSampler:
             torch.from_numpy(np.stack(ra_i)), torch.from_numpy(np.stack(ra_c)),
             torch.from_numpy(np.stack(rb_i)), torch.from_numpy(np.stack(rb_c)),
             torch.tensor(iws_a, dtype=torch.float32), torch.tensor(iws_b, dtype=torch.float32),
+            torch.from_numpy(gt_wa), torch.from_numpy(gt_wb),
         )
 
 
@@ -512,13 +571,23 @@ def main() -> None:
     ap.add_argument("--judge-affine-ckpt", type=Path, required=True)
     ap.add_argument("--stage2a-init-ckpt", type=Path, required=True)
     ap.add_argument("--resume-ckpt", type=Path, default=None, help="Optional Stage 3 checkpoint for continuation.")
-    ap.add_argument("--tag", type=str, default="stage3", help="Output filename prefix (e.g. stage3 or stage3b).")
+    ap.add_argument("--tag", type=str, default="stage3", help="Output filename prefix (e.g. stage3, stage3b, stage3c).")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--mode", type=str, default="ms_rdfm", choices=["fm", "ms_rdfm"])
     ap.add_argument("--steps", type=int, default=16000)
     ap.add_argument("--batch-size", type=int, default=12)
     ap.add_argument("--lr", type=float, default=2.0e-4)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--use-monotonic-boundary", action="store_true", help="Enable Stage 3c MonotonicElasticBoundaryHead.")
+    ap.add_argument("--use-neatness-cond", action="store_true", help="Enable Stage 3d continuous neatness_mlp AdaGN conditioning.")
+    ap.add_argument("--neatness-npz", type=Path, default=None, help="Precomputed gen_train_neatness.npz for aesthetic filtering & neatness labels.")
+    ap.add_argument("--min-neatness", type=float, default=0.0, help="Drop HWDB 2.x training lines below this neatness threshold (e.g. 0.35).")
+    ap.add_argument("--neat-upweight", type=float, default=1.0, help="Sampling upweight for neat HWDB 2.x lines (>= 0.78), e.g. 2.0.")
+    ap.add_argument("--hwdb11-neatness", type=float, default=0.94, help="Assigned neatness conditioning value for crisp HWDB 1.1 phrases.")
+    ap.add_argument("--lambda-origin", type=float, default=1.5)
+    ap.add_argument("--origin-prob", type=float, default=0.125)
+    ap.add_argument("--style-supcon-weight", type=float, default=0.0)
+    ap.add_argument("--stage3c-mix", action="store_true", help="75% cross-writer pairwise MS-RDFM mix (30% hwdb2_pair + 35% hwdb11_phrase + 10% char + 25% hwdb2_real).")
     ap.add_argument("--user-new-photo", type=Path, default=None)
     ap.add_argument("--user-old-photo", type=Path, default=None)
     args = ap.parse_args()
@@ -533,20 +602,58 @@ def main() -> None:
     line_train = HWDBLineStore(args.line_train_shard, hwdb11_store=char_train)
     line_dev = HWDBLineStore(args.line_dev_shard)
 
-    model = ElasticInkFlowLineModel(ElasticLineConfig.base()).to(device)
+    line_neat_arr: Optional[np.ndarray] = None
+    if args.neatness_npz is not None and args.neatness_npz.exists():
+        nz = np.load(args.neatness_npz, allow_pickle=True)
+        line_neat_arr = np.asarray(nz["line_neatness"], dtype=np.float32)
+        assert len(line_neat_arr) == line_train.num_lines, (
+            f"neatness len {len(line_neat_arr)} != train lines {line_train.num_lines}"
+        )
+        print(f"[Stage3d] Loaded neatness scores from {args.neatness_npz}: mean={line_neat_arr.mean():.3f}", flush=True)
+
+    model = ElasticInkFlowLineModel(
+        ElasticLineConfig.base(
+            use_monotonic_boundary=bool(args.use_monotonic_boundary),
+            use_neatness_cond=bool(args.use_neatness_cond),
+        )
+    ).to(device)
     if args.resume_ckpt is not None and args.resume_ckpt.exists():
         rck = torch.load(args.resume_ckpt, map_location="cpu", weights_only=False)
-        model.load_state_dict(rck.get("state_dict", rck), strict=True)
-        ws_info = {"resumed_from": str(args.resume_ckpt), "prev_steps": rck.get("steps", None)}
+        rsd = rck.get("state_dict", rck)
+        needs_partial = (
+            (args.use_monotonic_boundary and not any(k.startswith("boundary_head.") for k in rsd.keys()))
+            or (args.use_neatness_cond and not any(k.startswith("unet.neatness_mlp.") for k in rsd.keys()))
+        )
+        if needs_partial:
+            incomp = model.load_state_dict(rsd, strict=False)
+            allowed = ("boundary_head.", "unet.neatness_mlp.")
+            assert all(k.startswith(allowed) for k in incomp.missing_keys), f"Unexpected missing keys: {incomp.missing_keys}"
+            assert not incomp.unexpected_keys, f"Unexpected keys: {incomp.unexpected_keys}"
+            ws_info = {"resumed_from": str(args.resume_ckpt), "new_zero_init_keys": len(incomp.missing_keys)}
+        else:
+            model.load_state_dict(rsd, strict=True)
+            ws_info = {"resumed_from": str(args.resume_ckpt), "prev_steps": rck.get("steps", None)}
     else:
         ws_info = model.load_backbone_from_stage2a(args.stage2a_init_ckpt)
     print(f"[{args.tag} Elastic] Params={model.count_parameters()} | Init={ws_info}", flush=True)
 
     collator = CanonicalSequenceCollator(canvas_height=64, font_size=44, x_margin_px=12.0)
-    s_hwdb2 = BucketedHWDB2Sampler(line_train, num_refs=20, seed=args.seed)
+    s_hwdb2 = BucketedHWDB2Sampler(
+        line_train,
+        num_refs=20,
+        seed=args.seed,
+        line_neatness=line_neat_arr,
+        min_neatness=float(args.min_neatness),
+        neat_upweight=float(args.neat_upweight),
+    )
     s_hwdb11 = HWDB11PhrasePairSampler(char_train, num_refs=20, seed=args.seed + 37)
 
-    loss_cfg = RDFMConfig(mode=args.mode, origin_prob=0.125, lambda_origin=1.5, time_shift=2.5)
+    loss_cfg = RDFMConfig(
+        mode=args.mode,
+        origin_prob=float(args.origin_prob),
+        lambda_origin=float(args.lambda_origin),
+        time_shift=2.5,
+    )
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
     warmup = min(400, max(20, args.steps // 25))
     sched = torch.optim.lr_scheduler.LambdaLR(
@@ -561,22 +668,38 @@ def main() -> None:
     t0 = time.time()
     model.train()
 
+    real_slots = (0, 4, 8, 12, 16) if args.stage3c_mix else (0, 2, 4, 8, 10, 12, 16, 18)
+    pair_slots = (1, 5, 9, 11, 15, 19) if args.stage3c_mix else (1, 5, 11, 15)
+    phrase_slots = (2, 3, 6, 7, 13, 14, 17) if args.stage3c_mix else (3, 6, 7, 13, 14, 17)
+    supcon_w = float(args.style_supcon_weight)
+
+    use_neat = bool(args.use_neatness_cond)
+    hw11_neat = float(args.hwdb11_neatness)
+    arch_name = (
+        "elastic_line_4x4_mono_neat"
+        if (args.use_monotonic_boundary and use_neat)
+        else "elastic_line_4x4_mono"
+        if args.use_monotonic_boundary
+        else "elastic_line_4x4"
+    )
+
     for step in range(1, args.steps + 1):
         slot = (step - 1) % 20
         opt.zero_grad(set_to_none=True)
-        if slot in (0, 2, 4, 8, 10, 12, 16, 18):  # 40% ALL 18,112 real uncrushed HWDB 2.x lines
+        if slot in real_slots:  # Real uncrushed HWDB 2.x lines
             stream = "hwdb2_real"
-            tgt, pack, ri, rc, rhc, iws = s_hwdb2.sample_unpaired_batch(args.batch_size, collator)
+            tgt, pack, ri, rc, rhc, iws, neats = s_hwdb2.sample_unpaired_batch(args.batch_size, collator)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 out = compute_line_single_flow_loss(
                     model, tgt.to(device, non_blocking=True), pack.to(device, non_blocking=True),
                     ri.to(device, non_blocking=True), rc.to(device, non_blocking=True), loss_cfg,
                     ref_has_canon=rhc.to(device, non_blocking=True), true_ink_widths=iws.to(device, non_blocking=True),
+                    neatness=neats.to(device, non_blocking=True) if use_neat else None,
                     generator=gen,
                 )
-        elif slot in (1, 5, 11, 15):  # 20% exact shared-text cross-writer real HWDB 2.x line pairs (MS-RDFM!)
+        elif slot in pair_slots:  # Exact shared-text cross-writer real HWDB 2.x line pairs (MS-RDFM + Style SupCon!)
             stream = "hwdb2_pair"
-            ta, tb, pa, pb, rai, rac, rahc, rbi, rbc, rbhc, iwa, iwb = s_hwdb2.sample_shared_pair_batch(max(4, args.batch_size // 3), collator)
+            ta, tb, pa, pb, rai, rac, rahc, rbi, rbc, rbhc, iwa, iwb, na, nb = s_hwdb2.sample_shared_pair_batch(max(4, args.batch_size // 3), collator)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 out = compute_line_pairwise_flow_loss(
                     model, ta.to(device, non_blocking=True), tb.to(device, non_blocking=True),
@@ -585,11 +708,18 @@ def main() -> None:
                     rbi.to(device, non_blocking=True), rbc.to(device, non_blocking=True), loss_cfg,
                     ref_a_has_canon=rahc.to(device, non_blocking=True), ref_b_has_canon=rbhc.to(device, non_blocking=True),
                     true_ink_widths_a=iwa.to(device, non_blocking=True), true_ink_widths_b=iwb.to(device, non_blocking=True),
-                    generator=gen,
+                    neatness_a=na.to(device, non_blocking=True) if use_neat else None,
+                    neatness_b=nb.to(device, non_blocking=True) if use_neat else None,
+                    style_supcon_weight=supcon_w, generator=gen,
                 )
-        elif slot in (3, 6, 7, 13, 14, 17):  # 30% HWDB 1.1 3,755-char full-pacing writer-matched phrases (MS-RDFM!)
-            stream = "hwdb11_phrase"
-            ta, tb, pa, pb, rai, rac, rbi, rbc, iwa, iwb = s_hwdb11.sample_pair_batch(max(4, args.batch_size // 2), collator, single_char=False)
+        elif slot in phrase_slots:  # HWDB 1.1 3,755-char full-pacing neat writer-matched phrases (MS-RDFM + Boundary + SupCon!)
+            is_long_p = bool(use_neat and slot in (6, 13, 17))
+            stream = "hwdb11_long" if is_long_p else "hwdb11_phrase"
+            bs_p = max(4, args.batch_size // 3) if is_long_p else max(4, args.batch_size // 2)
+            ta, tb, pa, pb, rai, rac, rbi, rbc, iwa, iwb, gwa, gwb = s_hwdb11.sample_pair_batch(
+                bs_p, collator, single_char=False, long_phrase=is_long_p
+            )
+            n_hw11 = torch.full((ta.shape[0],), hw11_neat, device=device, dtype=torch.float32) if use_neat else None
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 out = compute_line_pairwise_flow_loss(
                     model, ta.to(device, non_blocking=True), tb.to(device, non_blocking=True),
@@ -597,18 +727,22 @@ def main() -> None:
                     rai.to(device, non_blocking=True), rac.to(device, non_blocking=True),
                     rbi.to(device, non_blocking=True), rbc.to(device, non_blocking=True), loss_cfg,
                     true_ink_widths_a=iwa.to(device, non_blocking=True), true_ink_widths_b=iwb.to(device, non_blocking=True),
-                    pacing_loss_weight=0.0, generator=gen,
+                    gt_char_widths_a=gwa.to(device, non_blocking=True), gt_char_widths_b=gwb.to(device, non_blocking=True),
+                    neatness_a=n_hw11, neatness_b=n_hw11,
+                    pacing_loss_weight=0.0, boundary_loss_weight=0.10, style_supcon_weight=supcon_w, generator=gen,
                 )
-        else:  # 10% single-char 3,755-char replay (MS-RDFM!)
+        else:  # 10% single-char 3,755-char replay (MS-RDFM + SupCon!)
             stream = "hwdb11_char"
-            ta, tb, pa, pb, rai, rac, rbi, rbc, iwa, iwb = s_hwdb11.sample_pair_batch(args.batch_size, collator, single_char=True)
+            ta, tb, pa, pb, rai, rac, rbi, rbc, iwa, iwb, _, _ = s_hwdb11.sample_pair_batch(args.batch_size, collator, single_char=True)
+            n_ch = torch.full((ta.shape[0],), min(0.96, hw11_neat + 0.02), device=device, dtype=torch.float32) if use_neat else None
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 out = compute_line_pairwise_flow_loss(
                     model, ta.to(device, non_blocking=True), tb.to(device, non_blocking=True),
                     pa.to(device, non_blocking=True), pb.to(device, non_blocking=True),
                     rai.to(device, non_blocking=True), rac.to(device, non_blocking=True),
                     rbi.to(device, non_blocking=True), rbc.to(device, non_blocking=True), loss_cfg,
-                    pacing_loss_weight=0.0, generator=gen,
+                    neatness_a=n_ch, neatness_b=n_ch,
+                    pacing_loss_weight=0.0, boundary_loss_weight=0.0, style_supcon_weight=supcon_w, generator=gen,
                 )
 
         out.total.backward()
@@ -627,15 +761,21 @@ def main() -> None:
         if step == 1 or step % 500 == 0 or step == args.steps:
             dt = (time.time() - t0) / step
             print(
-                f"[Stage3|{args.mode}|{stream}] step {step}/{args.steps} | "
+                f"[{args.tag}|{args.mode}|{stream}] step {step}/{args.steps} | "
                 f"tot={out.metrics['loss_total']:.4f} fm={out.metrics['loss_fm']:.4f} "
-                f"diff={out.metrics['loss_diff']:.4f} pace={out.metrics['loss_pacing']:.4f} ({dt:.3f}s/step)",
+                f"diff={out.metrics['loss_diff']:.4f} pace={out.metrics['loss_pacing']:.4f} "
+                f"bnd={out.metrics.get('loss_boundary', 0.0):.4f} sup={out.metrics.get('loss_supcon', 0.0):.4f} ({dt:.3f}s/step)",
                 flush=True,
             )
 
         if step % 4000 == 0 and step < args.steps:
             torch.save(
-                {"step": step, "mode": args.mode, "arch": "elastic_line_4x4", "state_dict": {k: v.cpu() for k, v in ema_sd.items()}},
+                {
+                    "step": step,
+                    "mode": args.mode,
+                    "arch": arch_name,
+                    "state_dict": {k: v.cpu() for k, v in ema_sd.items()},
+                },
                 args.out_dir / f"{args.tag}_elastic_{args.mode}_step{step}.pt",
             )
 
@@ -644,9 +784,9 @@ def main() -> None:
     ckpt_out = args.out_dir / f"{args.tag}_elastic_{args.mode}_ema.pt"
     torch.save(
         {
-            "arch": "elastic_line_4x4",
+            "arch": arch_name,
             "mode": args.mode,
-            "stage": "stage3_elastic_lines",
+            "stage": "stage3d_elastic_neatness" if use_neat else ("stage3c_elastic_monotonic" if args.use_monotonic_boundary else "stage3_elastic_lines"),
             "preset": "base",
             "resolution": 64,
             "max_width": 1280,

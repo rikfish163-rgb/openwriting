@@ -24,6 +24,12 @@ from .line_generator import (
     compute_line_single_flow_loss,
     sample_elastic_line_ode,
 )
+from .lora_tta import (
+    LoRATTAConfig,
+    LoRATTAResult,
+    run_inkflow_lora_tta,
+    temporary_lora_adapter,
+)
 from .reference_encoder import ContentNormalizedStyleEncoder, StyleEncoderConfig
 from .sampler import measure_time_sensitivity, sample_ink_ode
 
@@ -41,6 +47,10 @@ __all__ = [
     "compute_line_single_flow_loss",
     "compute_line_pairwise_flow_loss",
     "sample_elastic_line_ode",
+    "LoRATTAConfig",
+    "LoRATTAResult",
+    "run_inkflow_lora_tta",
+    "temporary_lora_adapter",
     "EnrolledInkFlowStyle",
     "InkFlowSynthesizer",
     "render_document_graph_with_inkflow",

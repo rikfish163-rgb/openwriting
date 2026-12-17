@@ -162,13 +162,13 @@ class GlyphSequenceEncoder(nn.Module):
         patches = feat.flatten(2).transpose(1, 2).contiguous()
         return self.patch_proj(patches) + self.grid_pos
 
-    def forward(
+    def forward_with_summary(
         self,
         unique_glyphs: torch.Tensor,
         char_indices: torch.Tensor,
         char_valid: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return `[B, L * (B_v * B_h) + B_v, d_content]`."""
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return `(content_tokens [B, L*16 + 4, D], char_summary [B, L, D])`."""
         u_patches = self.encode_unique_glyphs(unique_glyphs)  # [U, P, D]
         b, l = char_indices.shape
         safe_idx = char_indices.clamp(min=0, max=max(u_patches.shape[0] - 1, 0))
@@ -184,7 +184,60 @@ class GlyphSequenceEncoder(nn.Module):
         seq_flat = seq_patches.reshape(b, l * self.tokens_per_char, self.d_content)
 
         blank = self.blank_band_tokens.expand(b, -1, -1)
-        return torch.cat([seq_flat, blank], dim=1)
+        return torch.cat([seq_flat, blank], dim=1), char_sum
+
+    def forward(
+        self,
+        unique_glyphs: torch.Tensor,
+        char_indices: torch.Tensor,
+        char_valid: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return `[B, L * (B_v * B_h) + B_v, d_content]`."""
+        tokens, _ = self.forward_with_summary(unique_glyphs, char_indices, char_valid)
+        return tokens
+
+
+class MonotonicElasticBoundaryHead(nn.Module):
+    """Differentiable character- and writer-conditioned monotonic width & center predictor (Stage 3c).
+
+    Predicts bounded per-character log-width residuals `delta_i` from 1D-RoPE contextual character
+    features `char_sum` and `style_global`, producing strictly monotonic normalized centers
+    `0 < c_1 < ... < c_L < 1` whose relative widths sum strictly to `1.0`.
+    Zero-initialized final layer ensures exact mathematical identity when warm-starting from Stage 3b.
+    """
+
+    def __init__(self, d_content: int, d_style: int, *, max_log_scale: float = 0.55) -> None:
+        super().__init__()
+        self.max_log_scale = float(max_log_scale)
+        hid = max(64, d_content // 2)
+        self.char_proj = nn.Linear(d_content, hid)
+        self.style_proj = nn.Linear(d_style, hid)
+        self.out_mlp = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(hid, 1),
+        )
+        nn.init.zeros_(self.out_mlp[-1].weight)
+        nn.init.zeros_(self.out_mlp[-1].bias)
+
+    def forward(
+        self,
+        char_summary: torch.Tensor,  # [B, L, d_content]
+        style_global: torch.Tensor,  # [B, d_style]
+        canon_widths_u: torch.Tensor,  # [B, L]
+        char_valid: torch.Tensor,  # [B, L] bool
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return `(pred_centers_u [B, L], pred_widths_u [B, L])` strictly monotonic in `(0, 1)`."""
+        h = self.char_proj(char_summary) + self.style_proj(style_global).unsqueeze(1)
+        delta = torch.tanh(self.out_mlp(h).squeeze(-1).float()) * self.max_log_scale  # [B, L]
+        valid_f = char_valid.to(dtype=torch.float32)
+        raw_w = canon_widths_u.float().clamp_min(1e-4) * torch.exp(delta) * valid_f
+        denom = raw_w.sum(dim=1, keepdim=True).clamp_min(1e-6)
+        pred_w = raw_w / denom  # strictly sums to 1.0 over valid chars
+        cum_right = torch.cumsum(pred_w, dim=1)
+        pred_c = cum_right - 0.5 * pred_w
+        pred_c = torch.where(char_valid, pred_c, torch.full_like(pred_c, 1.5))
+        pred_w = torch.where(char_valid, pred_w, torch.full_like(pred_w, 0.05))
+        return pred_c, pred_w
 
 
 # ---------------------------------------------------------------------------
@@ -549,10 +602,14 @@ class ElasticLineConfig:
     num_hbands: int = 4
     seq_layers: int = 2
     dropout: float = 0.0
+    use_monotonic_boundary: bool = False
+    use_neatness_cond: bool = False
     style: StyleEncoderConfig = field(default_factory=StyleEncoderConfig.poc)
 
     @classmethod
-    def tiny(cls) -> "ElasticLineConfig":
+    def tiny(
+        cls, *, use_monotonic_boundary: bool = False, use_neatness_cond: bool = False
+    ) -> "ElasticLineConfig":
         return cls(
             channels=(24, 48, 64, 96),
             d_cond=128,
@@ -560,14 +617,18 @@ class ElasticLineConfig:
             num_heads=4,
             num_vbands=4,
             seq_layers=1,
+            use_monotonic_boundary=use_monotonic_boundary,
+            use_neatness_cond=use_neatness_cond,
             style=StyleEncoderConfig(
                 base_channels=16, feat_dim=64, d_style=64, num_style_tokens=16, num_heads=4
             ),
         )
 
     @classmethod
-    def base(cls) -> "ElasticLineConfig":
-        """~21M parameter Stage 3 model (100% compatible with Stage 2A `poc` style encoder!)."""
+    def base(
+        cls, *, use_monotonic_boundary: bool = False, use_neatness_cond: bool = False
+    ) -> "ElasticLineConfig":
+        """~15.1M parameter Stage 3 model (100% compatible with Stage 2A `poc` style encoder!)."""
         return cls(
             channels=(48, 96, 160, 224),
             d_cond=256,
@@ -575,6 +636,8 @@ class ElasticLineConfig:
             num_heads=8,
             num_vbands=4,
             seq_layers=2,
+            use_monotonic_boundary=use_monotonic_boundary,
+            use_neatness_cond=use_neatness_cond,
             style=StyleEncoderConfig.poc(),
         )
 
@@ -599,6 +662,16 @@ class ElasticLineUNet(nn.Module):
             nn.SiLU(),
             nn.Linear(d_cond, d_cond),
         )
+        # Stage 3d continuous neatness conditioning (`neatness in [0, 1]`, zero-init for exact Stage 3c warm-start!)
+        self.neatness_mlp: Optional[nn.Sequential] = None
+        if bool(config.use_neatness_cond):
+            self.neatness_mlp = nn.Sequential(
+                nn.Linear(1, d_cond // 2),
+                nn.SiLU(),
+                nn.Linear(d_cond // 2, d_cond),
+            )
+            nn.init.zeros_(self.neatness_mlp[-1].weight)
+            nn.init.zeros_(self.neatness_mlp[-1].bias)
 
         # Input channels: [x_t, y_coord (-1..1), active_span_mask (0..1)] — ZERO rigid printed pixels!
         self.in_conv = nn.Conv2d(3, c0, kernel_size=3, padding=1)
@@ -682,14 +755,23 @@ class ElasticLineUNet(nn.Module):
         style_global: torch.Tensor,
         *,
         content_dropped: Optional[torch.Tensor] = None,
+        char_centers_u_override: Optional[torch.Tensor] = None,
+        char_widths_u_override: Optional[torch.Tensor] = None,
+        neatness: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         full_w = int(x_t.shape[-1])
         cond = self.time_mlp(t) + self.style_global_proj(style_global)
+        if self.neatness_mlp is not None:
+            if neatness is None:
+                n_in = torch.full((x_t.shape[0], 1), 0.4, device=x_t.device, dtype=cond.dtype)
+            else:
+                n_in = (neatness.to(device=x_t.device, dtype=cond.dtype).view(-1, 1).clamp(0.0, 1.0) * 2.0) - 1.0
+            cond = cond + self.neatness_mlp(n_in)
         attn_kw = dict(
             full_w_px=full_w,
             content_tokens=content_tokens,
-            char_centers_u=content_pack.char_centers_u,
-            char_widths_u=content_pack.char_widths_u,
+            char_centers_u=char_centers_u_override if char_centers_u_override is not None else content_pack.char_centers_u,
+            char_widths_u=char_widths_u_override if char_widths_u_override is not None else content_pack.char_widths_u,
             char_valid=content_pack.char_valid,
             l_eff=content_pack.l_eff,
             active_width_px=content_pack.active_width_px,
@@ -751,6 +833,12 @@ class ElasticInkFlowLineModel(nn.Module):
         nn.init.zeros_(self.pacing_head[-1].weight)
         nn.init.zeros_(self.pacing_head[-1].bias)
 
+        self.boundary_head: Optional[MonotonicElasticBoundaryHead] = (
+            MonotonicElasticBoundaryHead(self.config.d_content, d_s)
+            if self.config.use_monotonic_boundary
+            else None
+        )
+
     @staticmethod
     def density_to_flow(d: torch.Tensor) -> torch.Tensor:
         return d * 2.0 - 1.0
@@ -780,6 +868,19 @@ class ElasticInkFlowLineModel(nn.Module):
     def encode_content(self, pack: LineContentPack) -> torch.Tensor:
         return self.seq_encoder(pack.unique_glyphs, pack.char_indices, pack.char_valid)
 
+    def encode_content_with_summary(self, pack: LineContentPack) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self.seq_encoder.forward_with_summary(pack.unique_glyphs, pack.char_indices, pack.char_valid)
+
+    def predict_boundaries(
+        self,
+        char_summary: torch.Tensor,
+        style_global: torch.Tensor,
+        content_pack: LineContentPack,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.boundary_head is None:
+            return content_pack.char_centers_u, content_pack.char_widths_u
+        return self.boundary_head(char_summary, style_global, content_pack.char_widths_u, content_pack.char_valid)
+
     def predict_velocity(
         self,
         x_t: torch.Tensor,
@@ -789,9 +890,23 @@ class ElasticInkFlowLineModel(nn.Module):
         style_global: torch.Tensor,
         *,
         content_tokens: Optional[torch.Tensor] = None,
+        char_summary: Optional[torch.Tensor] = None,
         content_dropped: Optional[torch.Tensor] = None,
+        neatness: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        ct = content_tokens if content_tokens is not None else self.encode_content(content_pack)
+        if content_tokens is None:
+            ct, csum = self.encode_content_with_summary(content_pack)
+        else:
+            ct = content_tokens
+            csum = char_summary
+        pred_c, pred_w = None, None
+        if self.boundary_head is not None and csum is not None:
+            pred_c, pred_w = self.boundary_head(
+                csum, style_global, content_pack.char_widths_u, content_pack.char_valid
+            )
+            if content_dropped is not None and bool(content_dropped.any().item()):
+                pred_c = torch.where(content_dropped[:, None], content_pack.char_centers_u, pred_c)
+                pred_w = torch.where(content_dropped[:, None], content_pack.char_widths_u, pred_w)
         return self.unet(
             x_t,
             t,
@@ -800,6 +915,9 @@ class ElasticInkFlowLineModel(nn.Module):
             style_tokens,
             style_global,
             content_dropped=content_dropped,
+            char_centers_u_override=pred_c,
+            char_widths_u_override=pred_w,
+            neatness=neatness,
         )
 
     def load_style_encoder_from_stage2a(self, ckpt_path: str | object) -> int:
@@ -839,7 +957,15 @@ class ElasticInkFlowLineModel(nn.Module):
         sq = sum(p.numel() for p in self.seq_encoder.parameters())
         un = sum(p.numel() for p in self.unet.parameters())
         ph = sum(p.numel() for p in self.pacing_head.parameters())
-        return {"style_encoder": se, "seq_encoder": sq, "unet": un, "pacing_head": ph, "total": se + sq + un + ph}
+        bh = sum(p.numel() for p in self.boundary_head.parameters()) if self.boundary_head is not None else 0
+        return {
+            "style_encoder": se,
+            "seq_encoder": sq,
+            "unet": un,
+            "pacing_head": ph,
+            "boundary_head": bh,
+            "total": se + sq + un + ph + bh,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -872,6 +998,8 @@ def compute_line_single_flow_loss(
     *,
     ref_has_canon: Optional[torch.Tensor] = None,
     true_ink_widths: Optional[torch.Tensor] = None,
+    neatness: Optional[torch.Tensor] = None,
+    neatness_drop_prob: float = 0.10,
     pacing_loss_weight: float = 0.05,
     generator: Optional[torch.Generator] = None,
 ) -> FlowLossBreakdown:
@@ -899,11 +1027,20 @@ def compute_line_single_flow_loss(
         if cfg.content_cfg_drop_prob > 0.0:
             content_dropped = torch.rand((bsz,), device=device, generator=generator) < cfg.content_cfg_drop_prob
 
+    neat_in = neatness
+    if neat_in is not None:
+        neat_in = neat_in.to(device=device, dtype=torch.float32)
+        if model.training and neatness_drop_prob > 0.0:
+            drop_n = torch.rand((bsz,), device=device, generator=generator) < float(neatness_drop_prob)
+            neat_in = torch.where(drop_n, torch.full_like(neat_in, 0.5), neat_in)
+
     eps = torch.randn(x1.shape, device=device, dtype=dtype, generator=generator)
     t_view = t.view(bsz, 1, 1, 1)
     x_t = (1.0 - t_view) * eps + t_view * x1
     target_v = x1 - eps
-    pred_v = model.predict_velocity(x_t, t, content_pack, st, sg, content_dropped=content_dropped)
+    pred_v = model.predict_velocity(
+        x_t, t, content_pack, st, sg, content_dropped=content_dropped, neatness=neat_in
+    )
 
     # Conditioning-only unbiased active-span weighting (focuses 3.5x gradient on ink span vs right padding)
     span_mask = ElasticLineUNet._build_coord_channels(
@@ -926,6 +1063,51 @@ def compute_line_single_flow_loss(
     )
 
 
+def _compute_style_supcon_loss(
+    model: ElasticInkFlowLineModel,
+    ref_a_imgs: torch.Tensor,
+    ref_a_canons: Optional[torch.Tensor],
+    ref_b_imgs: torch.Tensor,
+    ref_b_canons: Optional[torch.Tensor],
+    *,
+    ref_a_has_canon: Optional[torch.Tensor] = None,
+    ref_b_has_canon: Optional[torch.Tensor] = None,
+    temperature: float = 0.15,
+) -> torch.Tensor:
+    """Two-view InfoNCE / NT-Xent writer identity contrastive loss by splitting each writer's
+    reference set into two disjoint halves (zero extra data I/O, strengthens Line Gate 2/3!)."""
+    n_ref = int(ref_a_imgs.shape[1])
+    if n_ref < 4:
+        return ref_a_imgs.new_zeros(())
+    half = n_ref // 2
+    imgs_all = torch.cat([ref_a_imgs, ref_b_imgs], dim=0)  # [2B, R, 1, 64, 64]
+    cans_all = (
+        torch.cat([ref_a_canons, ref_b_canons], dim=0)
+        if (ref_a_canons is not None and ref_b_canons is not None)
+        else None
+    )
+    hc_all = (
+        torch.cat([ref_a_has_canon, ref_b_has_canon], dim=0)
+        if (ref_a_has_canon is not None and ref_b_has_canon is not None)
+        else None
+    )
+    _, g1 = model.encode_style(
+        imgs_all[:, :half],
+        cans_all[:, :half] if cans_all is not None else None,
+        has_canon=hc_all[:, :half] if hc_all is not None else None,
+    )
+    _, g2 = model.encode_style(
+        imgs_all[:, half : 2 * half],
+        cans_all[:, half : 2 * half] if cans_all is not None else None,
+        has_canon=hc_all[:, half : 2 * half] if hc_all is not None else None,
+    )
+    z1 = F.normalize(g1.float(), dim=-1)
+    z2 = F.normalize(g2.float(), dim=-1)
+    logits = (z1 @ z2.transpose(0, 1)) / float(temperature)
+    labels = torch.arange(z1.shape[0], device=z1.device, dtype=torch.long)
+    return 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.transpose(0, 1), labels))
+
+
 def compute_line_pairwise_flow_loss(
     model: ElasticInkFlowLineModel,
     target_a: torch.Tensor,
@@ -942,7 +1124,14 @@ def compute_line_pairwise_flow_loss(
     ref_b_has_canon: Optional[torch.Tensor] = None,
     true_ink_widths_a: Optional[torch.Tensor] = None,
     true_ink_widths_b: Optional[torch.Tensor] = None,
+    gt_char_widths_a: Optional[torch.Tensor] = None,
+    gt_char_widths_b: Optional[torch.Tensor] = None,
+    neatness_a: Optional[torch.Tensor] = None,
+    neatness_b: Optional[torch.Tensor] = None,
+    neatness_drop_prob: float = 0.10,
     pacing_loss_weight: float = 0.05,
+    boundary_loss_weight: float = 0.08,
+    style_supcon_weight: float = 0.0,
     generator: Optional[torch.Generator] = None,
 ) -> FlowLossBreakdown:
     """Exact unbiased Light-Origin `MS-RDFM` pairwise Flow Matching loss for continuous lines."""
@@ -960,6 +1149,18 @@ def compute_line_pairwise_flow_loss(
         ta = (true_ink_widths_a.to(device=device, dtype=torch.float32) / pack_a.natural_width.clamp_min(16.0)).clamp(0.55, 1.55)
         tb = (true_ink_widths_b.to(device=device, dtype=torch.float32) / pack_b.natural_width.clamp_min(16.0)).clamp(0.55, 1.55)
         loss_pacing = 0.5 * (F.smooth_l1_loss(pa.float(), ta) + F.smooth_l1_loss(pb.float(), tb))
+
+    loss_supcon = x_a.new_zeros(())
+    if style_supcon_weight > 0.0 and bsz >= 2:
+        loss_supcon = _compute_style_supcon_loss(
+            model,
+            ref_a_imgs,
+            ref_a_canons,
+            ref_b_imgs,
+            ref_b_canons,
+            ref_a_has_canon=ref_a_has_canon,
+            ref_b_has_canon=ref_b_has_canon,
+        )
 
     if cfg.mode in ("rdfm", "ms_rdfm", "b3_origin") and cfg.origin_prob > 0.0:
         k_orig = max(1, min(bsz, int(round(bsz * float(cfg.origin_prob)))))
@@ -1000,13 +1201,44 @@ def compute_line_pairwise_flow_loss(
     u_a, u_b = x_a - eps_a, x_b - eps_b
 
     pack_cat = pack_a.concat(pack_b)
+    ct_cat, csum_cat = model.encode_content_with_summary(pack_cat)
+
+    loss_boundary = x_a.new_zeros(())
+    if (
+        model.boundary_head is not None
+        and gt_char_widths_a is not None
+        and gt_char_widths_b is not None
+        and boundary_loss_weight > 0.0
+    ):
+        _, pw_a = model.boundary_head(csum_cat[:bsz], sg_a, pack_a.char_widths_u, pack_a.char_valid)
+        _, pw_b = model.boundary_head(csum_cat[bsz:], sg_b, pack_b.char_widths_u, pack_b.char_valid)
+        va = pack_a.char_valid.float()
+        vb = pack_b.char_valid.float()
+        la_b = (F.l1_loss(pw_a.float(), gt_char_widths_a.to(device=device, dtype=torch.float32), reduction="none") * va).sum() / va.sum().clamp_min(1.0)
+        lb_b = (F.l1_loss(pw_b.float(), gt_char_widths_b.to(device=device, dtype=torch.float32), reduction="none") * vb).sum() / vb.sum().clamp_min(1.0)
+        loss_boundary = 0.5 * (la_b + lb_b)
+
+    neat_cat: Optional[torch.Tensor] = None
+    if neatness_a is not None and neatness_b is not None:
+        na = neatness_a.to(device=device, dtype=torch.float32)
+        nb = neatness_b.to(device=device, dtype=torch.float32)
+        if model.training and neatness_drop_prob > 0.0 and bool(allow_cfg.any().item()):
+            dna = (torch.rand((bsz,), device=device, generator=generator) < float(neatness_drop_prob)) & allow_cfg
+            dnb = (torch.rand((bsz,), device=device, generator=generator) < float(neatness_drop_prob)) & allow_cfg
+            na = torch.where(dna, torch.full_like(na, 0.5), na)
+            nb = torch.where(dnb, torch.full_like(nb, 0.5), nb)
+        neat_cat = torch.cat([na, nb], dim=0)
+
     v_cat = model.predict_velocity(
         torch.cat([xt_a, xt_b], dim=0),
         torch.cat([t, t], dim=0),
         pack_cat,
         torch.cat([st_a, st_b], dim=0),
         torch.cat([sg_a, sg_b], dim=0),
+        content_tokens=ct_cat,
+        char_summary=csum_cat,
         content_dropped=torch.cat([drop_ca, drop_cb], dim=0),
+        neatness=neat_cat,
     )
     v_a, v_b = v_cat[:bsz], v_cat[bsz:]
     span_ma = ElasticLineUNet._build_coord_channels(
@@ -1029,24 +1261,34 @@ def compute_line_pairwise_flow_loss(
         origin_frac = float(is_origin.float().mean().item())
         pd_orig = (v_b - v_a)[is_origin]
         td_orig = (u_b - u_a)[is_origin]
+        # Unbiased conditioning-only active-span union weighting focuses MS-RDFM onto real ink differences!
+        span_u = 1.0 + 3.0 * torch.maximum(span_ma[is_origin], span_mb[is_origin])
+        span_u_norm = span_u / span_u.mean().clamp_min(1e-6)
         if cfg.mode == "rdfm":
-            loss_diff = (pd_orig - td_orig).pow(2).mean()
+            loss_diff = ((pd_orig - td_orig).pow(2) * span_u_norm).mean()
         else:
             ms_loss = zero
             for sig, w_s in zip(cfg.pyramid_sigmas, cfg.pyramid_weights):
                 if float(w_s) <= 0.0:
                     continue
                 if float(sig) <= 1e-6:
-                    scale_mse = (pd_orig - td_orig).pow(2).mean()
+                    scale_mse = ((pd_orig - td_orig).pow(2) * span_u_norm).mean()
                 else:
                     scale_mse = (
-                        gaussian_blur_2d(pd_orig, float(sig)) - gaussian_blur_2d(td_orig, float(sig))
-                    ).pow(2).mean()
+                        (gaussian_blur_2d(pd_orig, float(sig)) - gaussian_blur_2d(td_orig, float(sig))).pow(2)
+                        * span_u_norm
+                    ).mean()
                 ms_loss = ms_loss + float(w_s) * scale_mse
             loss_diff = ms_loss
         diff_weight = float(cfg.lambda_origin) * origin_frac
 
-    total = loss_fm + diff_weight * loss_diff + float(pacing_loss_weight) * loss_pacing
+    total = (
+        loss_fm
+        + diff_weight * loss_diff
+        + float(pacing_loss_weight) * loss_pacing
+        + float(boundary_loss_weight) * loss_boundary
+        + float(style_supcon_weight) * loss_supcon
+    )
     return FlowLossBreakdown(
         total=total,
         loss_fm=loss_fm,
@@ -1056,6 +1298,8 @@ def compute_line_pairwise_flow_loss(
             "loss_fm": float(loss_fm.item()),
             "loss_diff": float(loss_diff.item()),
             "loss_pacing": float(loss_pacing.item()),
+            "loss_boundary": float(loss_boundary.item()),
+            "loss_supcon": float(loss_supcon.item()),
         },
     )
 
@@ -1075,6 +1319,7 @@ def sample_elastic_line_ode(
     noise: Optional[torch.Tensor] = None,
     seed: Optional[int] = None,
     time_shift: float = 2.5,
+    neatness: Optional[float | torch.Tensor] = None,
 ) -> torch.Tensor:
     """Deterministic Dual-CFG ODE sampler for `ElasticInkFlowLineModel` (ZERO GT width leakage)."""
     was_training = model.training
@@ -1099,8 +1344,8 @@ def sample_elastic_line_ode(
                 gen.manual_seed(int(seed))
             x = torch.randn((bsz, 1, 64, w_canvas), device=device, dtype=dtype, generator=gen)
 
-        # Precompute content tokens ONCE across all ODE steps (huge inference speedup!)
-        ct = model.encode_content(pack)
+        # Precompute content tokens & char summary ONCE across all ODE steps (huge inference speedup!)
+        ct, csum = model.encode_content_with_summary(pack)
         use_s = abs(float(cfg_scale) - 1.0) > 1e-5
         use_c = abs(float(content_cfg_scale) - 1.0) > 1e-5
         null_st, null_sg = model.null_style(bsz) if (use_s or use_c) else (None, None)
@@ -1109,18 +1354,34 @@ def sample_elastic_line_ode(
         pack_3 = pack.concat(pack).concat(pack) if use_c else None
         ct_2 = torch.cat([ct, ct], dim=0) if (use_s and not use_c) else None
         ct_3 = torch.cat([ct, ct, ct], dim=0) if use_c else None
+        csum_2 = torch.cat([csum, csum], dim=0) if (use_s and not use_c) else None
+        csum_3 = torch.cat([csum, csum, csum], dim=0) if use_c else None
         drop_none = torch.zeros((bsz,), device=device, dtype=torch.bool)
         drop_3 = torch.cat(
             [torch.ones((bsz,), device=device, dtype=torch.bool), drop_none, drop_none], dim=0
         ) if use_c else None
 
+        neat_t: Optional[torch.Tensor] = None
+        if neatness is not None:
+            if isinstance(neatness, torch.Tensor):
+                neat_t = neatness.to(device=device, dtype=torch.float32).view(-1)
+                if neat_t.shape[0] == 1 and bsz > 1:
+                    neat_t = neat_t.expand(bsz)
+            else:
+                neat_t = torch.full((bsz,), float(neatness), device=device, dtype=torch.float32)
+        neat_neutral = torch.full((bsz,), 0.5, device=device, dtype=torch.float32) if neat_t is not None else None
+        neat_2 = torch.cat([neat_neutral, neat_t], dim=0) if (neat_t is not None and neat_neutral is not None) else None
+        neat_3 = torch.cat([neat_neutral, neat_t, neat_t], dim=0) if (neat_t is not None and neat_neutral is not None) else None
+
         def _vel(x_cur: torch.Tensor, t_val: float) -> torch.Tensor:
             t_vec = torch.full((bsz,), float(t_val), device=device, dtype=dtype)
             if not use_s and not use_c:
-                return model.predict_velocity(x_cur, t_vec, pack, style_tokens, style_global, content_tokens=ct)
+                return model.predict_velocity(
+                    x_cur, t_vec, pack, style_tokens, style_global, content_tokens=ct, char_summary=csum, neatness=neat_t
+                )
             assert null_st is not None and null_sg is not None
             if not use_c:
-                assert pack_2 is not None and ct_2 is not None
+                assert pack_2 is not None and ct_2 is not None and csum_2 is not None
                 v_all = model.predict_velocity(
                     torch.cat([x_cur, x_cur], dim=0),
                     torch.cat([t_vec, t_vec], dim=0),
@@ -1128,10 +1389,12 @@ def sample_elastic_line_ode(
                     torch.cat([null_st, style_tokens], dim=0),
                     torch.cat([null_sg, style_global], dim=0),
                     content_tokens=ct_2,
+                    char_summary=csum_2,
+                    neatness=neat_2,
                 )
                 vu, vc = v_all[:bsz], v_all[bsz:]
                 return vu + float(cfg_scale) * (vc - vu)
-            assert pack_3 is not None and ct_3 is not None and drop_3 is not None
+            assert pack_3 is not None and ct_3 is not None and csum_3 is not None and drop_3 is not None
             v_all = model.predict_velocity(
                 torch.cat([x_cur, x_cur, x_cur], dim=0),
                 torch.cat([t_vec, t_vec, t_vec], dim=0),
@@ -1139,7 +1402,9 @@ def sample_elastic_line_ode(
                 torch.cat([null_st, null_st, style_tokens], dim=0),
                 torch.cat([null_sg, null_sg, style_global], dim=0),
                 content_tokens=ct_3,
+                char_summary=csum_3,
                 content_dropped=drop_3,
+                neatness=neat_3,
             )
             v_uu, v_cu, v_cs = v_all[:bsz], v_all[bsz : 2 * bsz], v_all[2 * bsz :]
             return v_uu + float(content_cfg_scale) * (v_cu - v_uu) + float(cfg_scale) * (v_cs - v_cu)

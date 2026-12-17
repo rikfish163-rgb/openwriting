@@ -23,7 +23,13 @@ from openwriting.app import (
     build_sample_reference_photo,
     serve_web_app,
 )
-from openwriting.app.engine import VALID_MODES, VALID_PENS, VALID_ROUTES, VALID_TEMPLATES
+from openwriting.app.engine import (
+    VALID_INKFLOW_MODES,
+    VALID_MODES,
+    VALID_PENS,
+    VALID_ROUTES,
+    VALID_TEMPLATES,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,6 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--table-csv", type=str, default=None, help="Optional path to CSV file or inline CSV string.")
     parser.add_argument("--plot-points", type=str, default=None, help="Optional path to plot points file or inline 'x,y[,err]' text.")
     parser.add_argument("--route", choices=VALID_ROUTES, default="inkflow_v2", help="Generative model route (inkflow_v2, motorfield, motorhybrid, motorflow, motorcode).")
+    parser.add_argument("--inkflow-mode", choices=VALID_INKFLOW_MODES, default="elastic", help="InkFlow v2 style mode: elastic (Stage 3 continuous lines) or neat (Stage 2A neat 行楷).")
     parser.add_argument("--ode-steps", type=int, default=16, help="Rectified-flow ODE steps for inkflow_v2/motorhybrid/motorflow.")
     parser.add_argument("--residual-scale", type=float, default=1.0, help="Bounded residual flow scale for motorhybrid.")
     parser.add_argument("--cfg-scale", type=float, default=None, help="Classifier-free style guidance scale (auto-selected per model if omitted).")
@@ -201,6 +208,7 @@ def run_cli(args: argparse.Namespace) -> dict[str, object]:
         reference_images_bytes=ref_images_bytes,
         profile_bytes=prof_bytes,
         route=args.route,
+        inkflow_mode=args.inkflow_mode,
         pen_type=args.pen,
         ink_color=args.ink_color,
         baseline_wobble=args.baseline_wobble,

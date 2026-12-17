@@ -65,6 +65,7 @@ class WriterProfileV2:
     material_preferences: Dict[str, Any] = field(
         default_factory=lambda: {"pen_type": "gel", "ink_color": "#141928"}
     )
+    lora_adapter: Dict[str, torch.Tensor] = field(default_factory=dict)
     extra_metadata: Dict[str, Any] = field(default_factory=dict)
 
     def validate(self, *, min_valid_chars: int = 1, min_quality: float = 0.10) -> None:
@@ -108,6 +109,17 @@ class WriterProfileV2:
                 f"Reference quality too low ({max_qual:.3f} < {min_quality:.3f}); "
                 "please re-upload a clearer handwriting photo."
             )
+
+        if self.lora_adapter:
+            if len(self.lora_adapter) > 512:
+                raise ValueError(f"Too many LoRA adapter tensors ({len(self.lora_adapter)} > 512).")
+            for k, t in self.lora_adapter.items():
+                if not isinstance(t, torch.Tensor):
+                    raise TypeError(f"LoRA adapter entry {k!r} must be torch.Tensor.")
+                if t.ndim not in (2, 4) or t.numel() > 262144:
+                    raise ValueError(f"Invalid LoRA adapter tensor {k!r} shape {tuple(t.shape)}.")
+                if not torch.isfinite(t).all():
+                    raise ValueError(f"Non-finite values in LoRA adapter tensor {k!r}.")
 
     def merge_script_observation(
         self,
@@ -202,6 +214,11 @@ def save_profile_v2(path: str | Path, profile: WriterProfileV2) -> Path:
         flat_tensors[f"{script}__tokens"] = tmap["tokens"].detach().to(device="cpu", dtype=torch.float32).contiguous()
         flat_tensors[f"{script}__global"] = tmap["global"].detach().to(device="cpu", dtype=torch.float32).contiguous()
 
+    lora_keys: list[str] = []
+    for lk, lt in sorted(profile.lora_adapter.items()):
+        flat_tensors[f"lora__{lk}"] = lt.detach().to(device="cpu", dtype=torch.float16).contiguous()
+        lora_keys.append(str(lk))
+
     tensor_member_name, tensor_bytes = _pack_tensors_pure_data(flat_tensors)
     manifest = {
         "schema_version": profile.schema_version,
@@ -211,6 +228,7 @@ def save_profile_v2(path: str | Path, profile: WriterProfileV2) -> Path:
         "preprocess_version": profile.preprocess_version,
         "tensor_member": tensor_member_name,
         "scripts": sorted(profile.script_memories.keys()),
+        "lora_keys": lora_keys,
         "script_stats": {k: asdict(v) for k, v in sorted(profile.script_stats.items())},
         "writing_scale_mm": float(profile.writing_scale_mm),
         "line_rhythm": {str(k): float(v) for k, v in profile.line_rhythm.items()},
@@ -291,6 +309,13 @@ def load_profile_v2(
             has_transcripts=bool(raw_st.get("has_transcripts", False)),
         )
 
+    lora_adapter: Dict[str, torch.Tensor] = {}
+    for lk in manifest.get("lora_keys", []):
+        fkey = f"lora__{lk}"
+        if fkey not in flat_tensors:
+            raise ValueError(f"Missing LoRA adapter tensor {lk!r} in profile archive.")
+        lora_adapter[str(lk)] = flat_tensors[fkey].to(device="cpu", dtype=torch.float16)
+
     prof = WriterProfileV2(
         profile_id=str(manifest["profile_id"]),
         display_name=str(manifest.get("display_name", manifest["profile_id"])),
@@ -302,6 +327,7 @@ def load_profile_v2(
         writing_scale_mm=float(manifest.get("writing_scale_mm", 6.0)),
         line_rhythm={str(k): float(v) for k, v in (manifest.get("line_rhythm") or {}).items()},
         material_preferences=dict(manifest.get("material_preferences") or {}),
+        lora_adapter=lora_adapter,
         extra_metadata=dict(manifest.get("extra_metadata") or {}),
     )
     prof.validate()

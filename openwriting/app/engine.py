@@ -60,6 +60,7 @@ from openwriting.contracts import (
 )
 
 VALID_ROUTES: tuple[str, ...] = ("inkflow_v2", "motorfield", "motorhybrid", "motorflow", "motorcode")
+VALID_INKFLOW_MODES: tuple[str, ...] = ("elastic", "neat")
 VALID_PENS: tuple[str, ...] = ("gel", "ballpoint", "fountain", "pencil")
 VALID_MODES: tuple[str, ...] = ("print", "photo")
 VALID_TEMPLATES: tuple[str, ...] = (
@@ -361,6 +362,7 @@ class GenerationRequest:
     profile_bytes: bytes | None = None
     profile_name: str | None = None
     route: str = "motorfield"
+    inkflow_mode: str = "elastic"  # "elastic" (Stage 3c/3d continuous lines) | "neat" (Stage 2A neat 行楷)
     pen_type: str = "gel"
     ink_color: str = "#141928"
     baseline_wobble: float = 0.25
@@ -382,6 +384,8 @@ class GenerationRequest:
             raise ValueError(f"template_kind must be one of {VALID_TEMPLATES}, got {self.template_kind!r}")
         if self.route not in VALID_ROUTES:
             raise ValueError(f"route must be one of {VALID_ROUTES}, got {self.route!r}")
+        if self.inkflow_mode not in VALID_INKFLOW_MODES:
+            raise ValueError(f"inkflow_mode must be one of {VALID_INKFLOW_MODES}, got {self.inkflow_mode!r}")
         if self.pen_type not in VALID_PENS:
             raise ValueError(f"pen_type must be one of {VALID_PENS}, got {self.pen_type!r}")
         if self.output_mode not in VALID_MODES:
@@ -437,6 +441,7 @@ class CheckpointRegistry:
             return None
         if component == "inkflow_v2":
             candidates = [
+                self.checkpoint_dir / "inkflow_v2_stage3" / "stage3d_elastic_ms_rdfm_ema.pt",
                 self.checkpoint_dir / "inkflow_v2_stage3" / "stage3c_elastic_ms_rdfm_ema.pt",
                 self.checkpoint_dir / "inkflow_v2_stage3" / "stage3b_elastic_ms_rdfm_ema.pt",
                 self.checkpoint_dir / "inkflow_v2_stage3" / "stage3_elastic_ms_rdfm_ema.pt",
@@ -449,6 +454,13 @@ class CheckpointRegistry:
                 self.checkpoint_dir / "inkflow_v2_poc" / "rdfm_implicit_ema.pt",
                 self.checkpoint_dir / "inkflow_v2" / "best.pt",
                 self.checkpoint_dir / "inkflow_v2.pt",
+            ]
+        elif component == "inkflow_v2_neat":
+            candidates = [
+                self.checkpoint_dir / "inkflow_v2_stage2" / "stage2a_ms_rdfm_ema.pt",
+                self.checkpoint_dir / "inkflow_v2_stage2" / "stage2a_fm_ema.pt",
+                self.checkpoint_dir / "inkflow_v2_stage2" / "ms_rdfm_ema.pt",
+                self.checkpoint_dir / "inkflow_v2_poc" / "rdfm_ema.pt",
             ]
         elif component == "motorhybrid":
             candidates = [
@@ -709,6 +721,7 @@ class OpenWritingService:
         self._stroke_bank: Any = None
         self._stroke_bank_checked: bool = False
         self._inkflow_synth: Any = None
+        self._inkflow_synth_neat: Any = None
         self._generators: dict[str, Any] = {}
         self._checkpoint_status: dict[str, dict[str, Any]] = {}
 
@@ -790,7 +803,18 @@ class OpenWritingService:
             self._verifier = model
         return self._verifier
 
-    def _get_inkflow_synthesizer(self) -> Any:
+    def _get_inkflow_synthesizer(self, *, inkflow_mode: str = "elastic") -> Any:
+        if inkflow_mode == "neat":
+            if self._inkflow_synth_neat is None:
+                from openwriting.models.inkflow import InkFlowSynthesizer
+
+                ckpt_neat = self.registry.find_checkpoint("inkflow_v2_neat")
+                if ckpt_neat is not None:
+                    self._inkflow_synth_neat = InkFlowSynthesizer.from_checkpoint(ckpt_neat, device=self.device)
+                else:
+                    return self._get_inkflow_synthesizer(inkflow_mode="elastic")
+            return self._inkflow_synth_neat
+
         if self._inkflow_synth is None:
             from openwriting.models.inkflow import InkFlowConfig, InkFlowModel, InkFlowSynthesizer
 
@@ -824,6 +848,10 @@ class OpenWritingService:
         display_name: str = "My Handwriting",
         profile_id: str | None = None,
         use_ocr: bool = True,
+        inkflow_mode: str = "elastic",
+        enable_adapt: bool = False,
+        adapt_budget_seconds: float = 20.0,
+        seed: int = 42,
     ) -> tuple[bytes, dict[str, Any]]:
         """Enroll casual photo(s) into a safe pure-data `.owprofile` v2 archive (JSON + safetensors)."""
         if not HAS_TORCH:
@@ -831,13 +859,20 @@ class OpenWritingService:
         from openwriting.enrollment.profile_v2 import save_profile_v2
 
         imgs = _coerce_reference_images(reference_photos)
-        synth = self._get_inkflow_synthesizer()
+        synth = self._get_inkflow_synthesizer(inkflow_mode=inkflow_mode)
         enrolled, prof = synth.enroll_images(
             imgs,
             use_ocr=use_ocr,
             profile_id=profile_id,
             display_name=display_name,
         )
+        if enable_adapt:
+            enrolled = synth.adapt_style_lora(
+                enrolled,
+                budget_seconds=float(adapt_budget_seconds),
+                seed=int(seed),
+                profile=prof,
+            )
         with tempfile.TemporaryDirectory(prefix="ow_prof_") as td:
             out_p = save_profile_v2(Path(td) / f"{prof.profile_id}.owprofile", prof)
             raw_bytes = out_p.read_bytes()
@@ -849,6 +884,10 @@ class OpenWritingService:
             "num_ocr_matched": enrolled.num_ocr_matched,
             "ocr_chars": enrolled.ocr_chars,
             "quality_score": round(enrolled.quality_score, 4),
+            "measured_pacing": round(enrolled.measured_pacing, 4) if enrolled.measured_pacing is not None else None,
+            "estimated_neatness": round(enrolled.estimated_neatness, 4),
+            "lora_adapted": bool(enrolled.adapted),
+            "lora_tta": enrolled.tta_metrics,
             "size_bytes": len(raw_bytes),
         }
         return raw_bytes, info
@@ -1116,7 +1155,7 @@ class OpenWritingService:
                 from openwriting.models.inkflow import render_document_graph_with_inkflow
 
                 t0 = time.perf_counter()
-                synth = self._get_inkflow_synthesizer()
+                synth = self._get_inkflow_synthesizer(inkflow_mode=req.inkflow_mode)
                 ref_imgs, user_uploaded_ref = self._load_reference_images(req)
                 profile_source = "user_upload" if user_uploaded_ref else "builtin_sample"
                 if req.profile_bytes:
@@ -1130,6 +1169,12 @@ class OpenWritingService:
                         ref_imgs,
                         display_name=req.profile_name or "Studio Session",
                     )
+                    if req.enable_adapt:
+                        enrolled_style = synth.adapt_style_lora(
+                            enrolled_style,
+                            budget_seconds=float(req.adapt_budget_seconds),
+                            seed=int(req.seed),
+                        )
                 timings["enroll_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
                 t0 = time.perf_counter()
@@ -1144,6 +1189,11 @@ class OpenWritingService:
                 else:
                     template_bg_v2 = render_template_background(graph, dpi=int(req.dpi))
 
+                # Auto-match user's photo neatness by default (`casualness == 1.0`), or obey explicit Studio slider!
+                neat_override: float | None = None
+                if abs(float(req.casualness) - 1.0) > 1e-3:
+                    neat_override = float(np.clip(1.0 - float(req.casualness) / 1.8, 0.12, 0.98))
+
                 png_bytes, pdf_bytes, ink_meta = render_document_graph_with_inkflow(
                     graph,
                     synth,
@@ -1156,6 +1206,7 @@ class OpenWritingService:
                     ode_steps=max(4, int(req.ode_steps)),
                     cfg_scale=float(req.cfg_scale) if req.cfg_scale is not None else None,
                     content_cfg_scale=float(req.content_cfg_scale) if req.content_cfg_scale is not None else None,
+                    neatness=neat_override,
                     baseline_wobble=float(req.baseline_wobble),
                     seed=int(req.seed),
                 )
@@ -1172,6 +1223,7 @@ class OpenWritingService:
                 meta = {
                     "template_kind": req.template_kind,
                     "route": req.route,
+                    "inkflow_mode": req.inkflow_mode,
                     "pen_type": req.pen_type,
                     "ink_color": req.ink_color,
                     "ink_rgb_linear": [round(v, 5) for v in ink_lin],
@@ -1179,7 +1231,7 @@ class OpenWritingService:
                     "dpi": int(req.dpi),
                     "seed": int(req.seed),
                     "casualness": float(req.casualness),
-                    "adapted": False,
+                    "adapted": bool(enrolled_style.adapted),
                     "reference_source": profile_source,
                     "reference_photo_count": len(ref_imgs) if not req.profile_bytes else 0,
                     "upload_sufficiency": None,
